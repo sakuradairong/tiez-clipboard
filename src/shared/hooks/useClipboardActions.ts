@@ -35,9 +35,9 @@ export const useClipboardActions = ({
           content,
           contentType,
           paste: true,
-          id: id,
+          id,
           deleteAfterUse: deleteAfterPaste,
-          pasteWithFormat,
+          pasteWithFormat: pasteWithFormat === true,
           moveToTop: moveToTopAfterPaste
         });
 

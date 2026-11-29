@@ -6,6 +6,41 @@ The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0
 
 ## [Unreleased]
 
+### Added
+
+- Windows performance baseline checklist in `docs/PERF-WINDOWS.md`.
+- `get_clipboard_history_summaries` command for lighter history list payloads.
+
+### Changed
+
+- Edge-docking monitor now wakes on window move/focus/resize and uses adaptive 150ms/800ms intervals instead of fixed 150ms polling.
+- Global hook path caches quick-paste modifier and batches `GetAsyncKeyState` reads per key event.
+- Rich-text list snapshots are generated lazily when items enter the viewport (`IntersectionObserver`).
+- Cloud sync requests are debounced (5s); HTTP incremental fetches use cursor-based `updated_at` filtering, while WebDAV snapshots and digest comparisons retain the complete history.
+- Clipboard pipeline is reused via a static instance; monitor mutex is released during settle delays.
+- Session image hashes are reused during image deduplication; text captures skip image decoding.
+- `get_history` no longer runs inline encrypt/decrypt migration on read.
+- Clipboard list state is provided via `ClipboardListContext` to reduce `App` subtree rerenders.
+- `clipboard-changed` history refresh is debounced (400ms).
+
+### Fixed
+
+- History summaries truncate oversized rich-text HTML for preview while keeping list payloads bounded.
+- Preview window pre-warms on Windows/Linux regardless of compact list mode; hover delay reduced to 450ms.
+- Compact hover preview hydrates truncated text and rich-text summaries via `get_clipboard_entry_preview` and uses `emitTo` for reliable cross-window delivery.
+- Restored rich-text html_content in history summaries so list rendering and hover preview work again.
+- Plain-text paste writes text-only clipboard data for text and rich-text entries while preserving native image/GIF/video/file payloads.
+- Spreadsheet sources (WPS/Excel) skip bitmap fallback capture so formulas are not stored as images.
+- Hover compact preview works outside compact list mode.
+- `AppMainContent` is wrapped in `React.memo` to reduce unnecessary list rerenders.
+- Application exit waits up to 5 seconds for pending cloud sync; failed or timed-out changes remain persisted locally for retry.
+- Cloud sync version lookup uses targeted `IN` queries in batches of 500 and avoids full-table scans for empty deltas.
+- Cloud sync incremental fetch decrypts sensitive entries before upload.
+- Edge-docking monitor now sleeps on every loop path, fixing busy-spin when docking is disabled or the window is minimized.
+- Stopping cloud sync invalidates delayed requests so the debounce timer cannot restart it.
+- Hover preview preserves the source-app visibility setting and suppresses sensitive content until it is revealed.
+- Deferred history refresh timers are canceled when the main app unmounts.
+
 ## [0.3.12] - 2026-09-17
 
 ### Fixed

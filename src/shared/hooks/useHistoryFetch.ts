@@ -97,7 +97,7 @@ export const useHistoryFetch = ({
           setHasMore(false);
         } else {
           const requestedLimit = pageSize + 1; // Use standard page size for DB limit
-          const rawData = await invoke<ClipboardEntry[]>("get_clipboard_history", {
+          const rawData = await invoke<ClipboardEntry[]>("get_clipboard_history_summaries", {
             limit: requestedLimit,
             offset: baseOffset,
             content_type: typeFilter || undefined

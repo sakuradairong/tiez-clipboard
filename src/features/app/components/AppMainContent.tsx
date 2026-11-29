@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import type { ComponentProps, RefObject, ReactNode } from "react";
 import { motion, Reorder, useDragControls } from "framer-motion";
 import type { DragControls } from "framer-motion";
@@ -10,6 +10,7 @@ import EmojiPanel from "../../emoji/components/EmojiPanel";
 import { VirtualClipboardList } from "../../clipboard/components/VirtualClipboardList";
 import type { ClipboardEntry } from "../../../shared/types";
 import type { VirtualClipboardListHandle } from "../../clipboard/types";
+import { useClipboardListContext } from "../../clipboard/context/ClipboardListContext";
 
 type SettingsPanelProps = ComponentProps<typeof SettingsPanel>;
 type RenderItem = (
@@ -35,14 +36,12 @@ interface AppMainContentProps {
   emojiPanelTab: "emoji" | "favorites";
   setEmojiPanelTab: (val: "emoji" | "favorites") => void;
   saveSetting: (key: string, val: string) => void;
-  filteredHistory: ClipboardEntry[];
   search: string;
   pinnedItems: ClipboardEntry[];
   unpinnedItems: ClipboardEntry[];
   pinnedCollapsed: boolean;
   onTogglePinnedCollapsed: () => void;
   compactMode: boolean;
-  selectedIndex: number;
   isKeyboardMode: boolean;
   virtualListRef: RefObject<VirtualClipboardListHandle | null>;
   handlePinnedReorder: (newOrderIds: number[]) => void;
@@ -110,14 +109,12 @@ const AppMainContent = ({
   emojiPanelTab,
   setEmojiPanelTab,
   saveSetting,
-  filteredHistory,
   search,
   pinnedItems,
   unpinnedItems,
   pinnedCollapsed,
   onTogglePinnedCollapsed,
   compactMode,
-  selectedIndex,
   isKeyboardMode,
   virtualListRef,
   handlePinnedReorder,
@@ -129,6 +126,8 @@ const AppMainContent = ({
   showScrollTop,
   onScrollTop
 }: AppMainContentProps) => {
+  const { filteredHistory, selectedIndex } = useClipboardListContext();
+
   const [pinnedOrderIds, setPinnedOrderIds] = useState<number[]>(
     () => pinnedItems.map((item) => item.id)
   );
@@ -368,5 +367,5 @@ const AppMainContent = ({
   );
 };
 
-export default AppMainContent;
+export default memo(AppMainContent);
 

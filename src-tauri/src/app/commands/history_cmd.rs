@@ -5,7 +5,8 @@ use crate::error::{AppError, AppResult};
 use crate::infrastructure::repository::clipboard_repo::ClipboardRepository;
 use crate::infrastructure::repository::tag_repo::TagRepository;
 use crate::services::clipboard::{
-    build_entry_preview, derive_rich_text_content, truncate_html_for_preview,
+    build_entry_preview, derive_rich_text_content, truncate_entry_for_ui,
+    truncate_html_for_preview,
 };
 use tauri::{AppHandle, Emitter, State};
 
@@ -101,6 +102,66 @@ pub fn get_clipboard_history(
 
     Ok(history)
 }
+
+
+#[tauri::command]
+pub fn get_clipboard_history_summaries(
+    state: State<'_, DbState>,
+    session: State<'_, SessionHistory>,
+    limit: i32,
+    offset: i32,
+    content_type: Option<String>,
+) -> AppResult<Vec<ClipboardEntry>> {
+    let mut history = get_clipboard_history(state, session, limit, offset, content_type)?;
+    for item in &mut history {
+        match item.content_type.as_str() {
+            "text" | "code" | "url" => {
+                item.html_content = None;
+                if item.content.chars().count() > 512 {
+                    item.content = item.content.chars().take(512).collect();
+                }
+            }
+            "rich_text" => {
+                if item.content.chars().count() > 512 {
+                    item.content = item.content.chars().take(512).collect();
+                }
+                if let Some(ref html) = item.html_content {
+                    if html.chars().count() > 5000 {
+                        item.html_content = truncate_html_for_preview(html);
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(history)
+}
+
+
+#[tauri::command]
+pub fn get_clipboard_entry_preview(
+    state: State<'_, DbState>,
+    session: State<'_, SessionHistory>,
+    id: i64,
+) -> AppResult<ClipboardEntry> {
+    if id < 0 {
+        let session_items = session.inner().0.lock().unwrap();
+        let item = session_items
+            .iter()
+            .find(|entry| entry.id == id)
+            .cloned()
+            .ok_or_else(|| AppError::Validation("Entry not found".to_string()))?;
+        return Ok(truncate_entry_for_ui(item));
+    }
+
+    let entry = state
+        .repo
+        .get_entry_by_id(id)
+        .map_err(AppError::from)?
+        .ok_or_else(|| AppError::Validation("Entry not found".to_string()))?;
+    Ok(truncate_entry_for_ui(entry))
+}
+
 
 #[tauri::command]
 pub fn search_clipboard_history(

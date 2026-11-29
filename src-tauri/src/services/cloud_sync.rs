@@ -13,7 +13,7 @@ use reqwest::{Client, Method, RequestBuilder, Response, StatusCode};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::Duration;
 use tauri::{AppHandle, Emitter, Manager};
@@ -65,6 +65,9 @@ static CLOUD_SYNC_CANCEL_REQUESTED: AtomicBool = AtomicBool::new(false);
 static CLOUD_SYNC_LAST_SYNC_AT: AtomicI64 = AtomicI64::new(0);
 static LAST_PUSHED_EMOJI_HASH: AtomicI64 = AtomicI64::new(0);
 static CLOUD_SYNC_BACKOFF_UNTIL: AtomicI64 = AtomicI64::new(0);
+static CLOUD_SYNC_DEBOUNCE_VERSION: AtomicU64 = AtomicU64::new(0);
+static CLOUD_SYNC_DISPATCHED_VERSION: AtomicU64 = AtomicU64::new(0);
+const CLOUD_SYNC_DEBOUNCE_MS: u64 = 5000;
 
 // 用于记录在本次运行中，哪些 WebDAV 目录已经确认存在，避免重复发网络请求
 static WEBDAV_KNOWN_DIRS: OnceLock<Mutex<HashSet<String>>> = OnceLock::new();
@@ -1351,18 +1354,30 @@ fn get_app_data_dir(app: &AppHandle) -> Option<std::path::PathBuf> {
 fn collect_local_syncable_items(
     app: &AppHandle,
     prefs: &CloudSyncContentPrefs,
+    since_ms: i64,
 ) -> AppResult<Vec<CloudSyncItem>> {
     let db_state = app
         .try_state::<DbState>()
         .ok_or_else(|| AppError::Internal("DB state unavailable".to_string()))?;
 
+    let mut items = collect_syncable_entries(&db_state, prefs, since_ms)?;
+    items.extend(collect_local_tombstones(app, prefs)?);
+    items.sort_by_key(item_revision);
+    Ok(items)
+}
+
+fn collect_syncable_entries(
+    db_state: &DbState,
+    prefs: &CloudSyncContentPrefs,
+    since_ms: i64,
+) -> AppResult<Vec<CloudSyncItem>> {
     let mut entries: Vec<ClipboardEntry> = Vec::new();
     let mut offset: i32 = 0;
 
     loop {
         let batch = db_state
             .repo
-            .get_history(SYNC_FETCH_PAGE_SIZE, offset, None)
+            .get_syncable_entries_since(SYNC_FETCH_PAGE_SIZE, offset, since_ms)
             .map_err(AppError::Internal)?;
 
         if batch.is_empty() {
@@ -1385,33 +1400,35 @@ fn collect_local_syncable_items(
             .conn
             .lock()
             .map_err(|e| AppError::Internal(e.to_string()))?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT id, sync_updated_at, sync_updated_by, content_hash, content_hash_version
-                 FROM clipboard_history",
-            )
-            .map_err(|e| AppError::Internal(e.to_string()))?;
-        let rows = stmt
-            .query_map([], |row| {
-                Ok((
-                    row.get(0)?,
-                    row.get(1)?,
-                    row.get(2)?,
-                    row.get(3)?,
-                    row.get(4)?,
-                ))
-            })
-            .map_err(|e| AppError::Internal(e.to_string()))?;
         let mut versions = HashMap::new();
-        for row in rows {
-            let (id, updated_at, updated_by, content_hash, hash_version) =
-                row.map_err(|e| AppError::Internal(e.to_string()))?;
-            versions.insert(id, (updated_at, updated_by, content_hash, hash_version));
+        // Stay below SQLite's parameter limit, including for a full snapshot.
+        // An empty delta should not trigger a whole-table version scan.
+        for batch in entries.chunks(500) {
+            let placeholders = vec!["?"; batch.len()].join(",");
+            let sql = format!(
+                "SELECT id, sync_updated_at, sync_updated_by, content_hash, content_hash_version
+                 FROM clipboard_history WHERE id IN ({})",
+                placeholders
+            );
+            let mut stmt = conn
+                .prepare(&sql)
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            let rows = stmt
+                .query_map(
+                    rusqlite::params_from_iter(batch.iter().map(|entry| entry.id)),
+                    |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+                )
+                .map_err(|e| AppError::Internal(e.to_string()))?;
+            for row in rows {
+                let (id, updated_at, updated_by, content_hash, hash_version) =
+                    row.map_err(|e| AppError::Internal(e.to_string()))?;
+                versions.insert(id, (updated_at, updated_by, content_hash, hash_version));
+            }
         }
         versions
     };
 
-    let mut items: Vec<CloudSyncItem> = entries
+    let items: Vec<CloudSyncItem> = entries
         .into_iter()
         .filter_map(|e| {
             let (updated_at, updated_by, persisted_hash, persisted_hash_version) = sync_versions
@@ -1448,9 +1465,6 @@ fn collect_local_syncable_items(
         })
         .collect();
 
-    let mut tombstones = collect_local_tombstones(app, prefs)?;
-    items.append(&mut tombstones);
-    items.sort_by_key(item_revision);
     Ok(items)
 }
 
@@ -1459,7 +1473,7 @@ fn collect_local_changes(
     cursor: i64,
     prefs: &CloudSyncContentPrefs,
 ) -> AppResult<Vec<CloudSyncItem>> {
-    let mut items = collect_local_syncable_items(app, prefs)?;
+    let mut items = collect_local_syncable_items(app, prefs, cursor.saturating_sub(60_000).max(0))?;
     items.retain(|e| e.timestamp > cursor);
     Ok(items)
 }
@@ -3525,7 +3539,8 @@ async fn sync_once_webdav(
         return Ok(disabled_status());
     }
     let now = now_ms();
-    let local_items = collect_local_syncable_items(app, &cfg.content_prefs)?;
+    // WebDAV digest comparison and snapshots both require the complete local state.
+    let local_items = collect_local_syncable_items(app, &cfg.content_prefs, 0)?;
     let (delta_items, collapsed_index) = collect_local_incremental_items(app, &local_items)?;
     let client = build_http_client()?;
     let paths = ensure_webdav_directories(&client, cfg).await?;
@@ -3667,7 +3682,7 @@ async fn sync_once_webdav(
         let latest_op_seq = get_local_webdav_op_seq(app);
         // Pulls above may have merged newer metadata. Re-read before publishing the
         // snapshot so this device never advertises its stale pre-pull state.
-        let snapshot_items = collect_local_syncable_items(app, &cfg.content_prefs)?;
+        let snapshot_items = collect_local_syncable_items(app, &cfg.content_prefs, 0)?;
         upload_webdav_snapshot(
             &client,
             cfg,
@@ -3965,6 +3980,36 @@ pub fn restart_cloud_sync_client(app: AppHandle) {
     CLOUD_SYNC_REQUESTED.store(true, Ordering::Relaxed);
 }
 
+pub fn flush_pending_cloud_sync(app: AppHandle) {
+    let Some(cfg) = get_config(&app) else {
+        return;
+    };
+    if !cfg.enabled || !cfg.auto_sync || !cloud_sync_target_ready(&cfg)
+        || cloud_sync_cancel_requested()
+    {
+        return;
+    }
+    if CLOUD_SYNC_DEBOUNCE_VERSION.load(Ordering::Relaxed)
+        == CLOUD_SYNC_DISPATCHED_VERSION.load(Ordering::Relaxed)
+        && !CLOUD_SYNC_REQUESTED.load(Ordering::Relaxed)
+        && get_cloud_sync_status().state != "syncing"
+    {
+        return;
+    }
+    CLOUD_SYNC_DEBOUNCE_VERSION.fetch_add(1, Ordering::Relaxed);
+    CLOUD_SYNC_CANCEL_REQUESTED.store(false, Ordering::Relaxed);
+    // RunEvent::Exit cannot just enqueue work: the runtime is about to stop.
+    // Give the actual sync a bounded chance to finish, including any active run.
+    let result = tauri::async_runtime::block_on(async {
+        tokio::time::timeout(Duration::from_secs(5), sync_once(&app, &cfg, false)).await
+    });
+    match result {
+        Ok(Ok(_)) => {}
+        Ok(Err(error)) => eprintln!("[CloudSync] Exit flush failed: {error}"),
+        Err(_) => eprintln!("[CloudSync] Exit flush timed out; local changes remain persisted"),
+    }
+}
+
 pub fn request_cloud_sync(app: AppHandle) {
     let Some(cfg) = get_config(&app) else {
         return;
@@ -3972,13 +4017,34 @@ pub fn request_cloud_sync(app: AppHandle) {
     if !cfg.enabled || !cfg.auto_sync || !cloud_sync_target_ready(&cfg) {
         return;
     }
+    // Only a new request may resume syncing; an old timer must respect stop.
     CLOUD_SYNC_CANCEL_REQUESTED.store(false, Ordering::Relaxed);
-    start_cloud_sync_client(app);
-    CLOUD_SYNC_REQUESTED.store(true, Ordering::Relaxed);
+    let version = CLOUD_SYNC_DEBOUNCE_VERSION.fetch_add(1, Ordering::Relaxed) + 1;
+    let app_clone = app.clone();
+    tauri::async_runtime::spawn(async move {
+        sleep(Duration::from_millis(CLOUD_SYNC_DEBOUNCE_MS)).await;
+        if CLOUD_SYNC_DEBOUNCE_VERSION.load(Ordering::Relaxed) != version
+            || cloud_sync_cancel_requested()
+        {
+            return;
+        }
+        let Some(cfg) = get_config(&app_clone) else {
+            return;
+        };
+        if !cfg.enabled || !cfg.auto_sync || !cloud_sync_target_ready(&cfg) {
+            return;
+        }
+        CLOUD_SYNC_DISPATCHED_VERSION.store(version, Ordering::Relaxed);
+        CLOUD_SYNC_REQUESTED.store(true, Ordering::Relaxed);
+        start_cloud_sync_client(app_clone);
+    });
 }
 
 #[tauri::command]
 pub fn stop_cloud_sync_client(app: AppHandle) {
+    let version = CLOUD_SYNC_DEBOUNCE_VERSION.fetch_add(1, Ordering::Relaxed) + 1;
+    CLOUD_SYNC_DISPATCHED_VERSION.store(version, Ordering::Relaxed);
+    CLOUD_SYNC_REQUESTED.store(false, Ordering::Relaxed);
     CLOUD_SYNC_CANCEL_REQUESTED.store(true, Ordering::Relaxed);
     emit_status(Some(&app), disabled_status());
 }
@@ -4441,6 +4507,48 @@ mod tests {
         )
         .expect("create merge schema");
         conn
+    }
+
+    #[test]
+    fn full_sync_collection_keeps_old_history_and_batches_version_queries() {
+        let conn = setup_merge_db();
+        // Cross both the history page size and the version-query batch size.
+        for id in 1..=1100 {
+            conn.execute(
+                "INSERT INTO clipboard_history
+                 (id, content, timestamp, preview, source_app, sync_updated_at, sync_updated_by)
+                 VALUES (?1, ?2, ?1, 'preview', 'Test', ?1, 'local')",
+                rusqlite::params![id, format!("clip {id}")],
+            )
+            .expect("insert history");
+        }
+        let conn = Arc::new(Mutex::new(conn));
+        let db = crate::database::DbState {
+            repo: SqliteClipboardRepository::new(conn.clone()),
+            settings_repo:
+                crate::infrastructure::repository::settings_repo::SqliteSettingsRepository::new(
+                    conn.clone(),
+                ),
+            tag_repo: crate::infrastructure::repository::tag_repo::SqliteTagRepository::new(
+                conn.clone(),
+            ),
+            conn,
+        };
+        let prefs = super::CloudSyncContentPrefs::default();
+        let delta = super::collect_syncable_entries(&db, &prefs, 1000).expect("collect delta");
+        assert_eq!(delta.len(), 101);
+        assert!(delta.iter().all(|item| item.updated_at >= 1000));
+        assert!(super::collect_syncable_entries(&db, &prefs, 2000)
+            .expect("empty delta")
+            .is_empty());
+
+        let full = super::collect_syncable_entries(&db, &prefs, 0).expect("collect full snapshot");
+        assert_eq!(
+            full.len(), 1100,
+            "a full snapshot must retain old clips after a delta"
+        );
+        assert!(full.iter().any(|item| item.content == "clip 1" && item.updated_at == 1));
+        assert!(full.iter().any(|item| item.content == "clip 1100" && item.updated_at == 1100));
     }
 
     #[test]

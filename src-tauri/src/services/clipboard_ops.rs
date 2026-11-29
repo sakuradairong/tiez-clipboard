@@ -314,12 +314,13 @@ pub async fn copy_to_clipboard(
     }
 
     // 2. Copy to system clipboard
+    let paste_with_format = paste_with_format
+        .unwrap_or(current_type == "rich_text" && html_content.as_deref().is_some());
     prepare_clipboard_payload(
         &content,
         &current_type,
         html_content.as_deref(),
-        paste_with_format
-            .unwrap_or(current_type == "rich_text" && html_content.as_deref().is_some()),
+        paste_with_format,
     )
     .await?;
 
@@ -446,12 +447,13 @@ pub async fn paste_content_transiently(
     );
     handle_window_focus_for_paste(&app_handle).await?;
 
+    let paste_with_format = paste_with_format
+        .unwrap_or(current_type == "rich_text" && html_content.as_deref().is_some());
     prepare_clipboard_payload(
         &content,
         &current_type,
         html_content.as_deref(),
-        paste_with_format
-            .unwrap_or(current_type == "rich_text" && html_content.as_deref().is_some()),
+        paste_with_format,
     )
     .await?;
     let temporary_clipboard = capture_clipboard_snapshot();

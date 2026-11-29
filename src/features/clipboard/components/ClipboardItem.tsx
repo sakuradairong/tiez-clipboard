@@ -2,7 +2,7 @@ import { useRef, useEffect, useLayoutEffect, useState, useMemo, memo } from "rea
 import { convertFileSrc, invoke } from "@tauri-apps/api/core";
 import type { WebviewWindow } from "@tauri-apps/api/webviewWindow";
 import { currentMonitor, getCurrentWindow, PhysicalPosition, PhysicalSize } from "@tauri-apps/api/window";
-import { listen } from "@tauri-apps/api/event";
+import { emitTo, listen } from "@tauri-apps/api/event";
 import {
     Pin,
     PinOff,
@@ -44,10 +44,11 @@ import {
 } from "../../../shared/lib/utils";
 import HtmlContent from "../../../shared/components/HtmlContent";
 import { toTauriLocalImageSrc } from "../../../shared/lib/localImageSrc";
-import { getRichTextSnapshotDataUrl } from "../../../shared/lib/richTextSnapshot";
+import { useDeferredRichTextSnapshot } from "../../../shared/hooks/useDeferredRichTextSnapshot";
 import { getFileIcon as getSystemFileIcon, peekFileIcon } from "../../../shared/lib/fileIcon";
 import { getSourceAppIcon, peekSourceAppIcon } from "../../../shared/lib/sourceAppIcon";
 import { registerCompactPreviewControls } from "../lib/compactPreviewControls";
+import { buildCompactPreviewPayload, resolveCompactPreviewEntry } from "../lib/compactPreviewPayload";
 
 const COMPACT_PREVIEW_LABEL = "compact-preview";
 const RICH_IMAGE_FALLBACK_PREFIX = "<!--TIEZ_RICH_IMAGE:";
@@ -81,6 +82,7 @@ const compactPreviewLog = (...args: unknown[]) => {
 const richPreviewFailureLog = (stage: string, detail?: Record<string, unknown>) => {
     console.warn("[RichTextPreview][MainList]", stage, detail || {});
 };
+
 type CompactPreviewAnchor = {
     clientX: number;
     clientY: number;
@@ -916,23 +918,14 @@ const ClipboardItem = ({
             || richTextLooksTabular
             || spreadsheetLikeRichSource
         );
-    const richTextSnapshotSrc = useMemo(() => {
-        if (!preferGeneratedRichPreview) return null;
-        if (item.content_type !== "rich_text" || !item.html_content) return null;
-        if (!richTextCleanHtml) return null;
-        return getRichTextSnapshotDataUrl(richTextCleanHtml, {
-            width: compactMode ? 360 : 560,
-            // Keep source snapshot height bounded so list-item preview does not over-shrink text.
-            maxHeight: richTextSnapshotRenderMaxHeight
-        });
-    }, [
-        preferGeneratedRichPreview,
-        item.content_type,
-        item.html_content,
+    const { rootRef: richTextSnapshotRootRef, snapshotSrc: richTextSnapshotSrc } = useDeferredRichTextSnapshot(
+        preferGeneratedRichPreview && !isSensitiveHidden,
         richTextCleanHtml,
-        compactMode,
-        richTextSnapshotRenderMaxHeight
-    ]);
+        {
+            width: compactMode ? 360 : 560,
+            maxHeight: richTextSnapshotRenderMaxHeight
+        }
+    );
     const effectiveRichTextSnapshotSrc = !snapshotFailed ? richTextSnapshotSrc : null;
     const effectiveRichImageFallbackSrc = !richImageFallbackFailed
         ? (richTextFallback?.imageSrc || null)
@@ -1023,13 +1016,16 @@ const ClipboardItem = ({
     }, [item.content_type, item.file_preview_exists, singleFilePath]);
 
     const compactPreviewEnabled =
-        compactMode &&
         COMPACT_PREVIEW_WINDOW_SUPPORTED &&
+        !isSensitiveHidden &&
         item.content_type !== "file";
+    const hoverPreviewEnabledRef = useRef(compactPreviewEnabled);
+    hoverPreviewEnabledRef.current = compactPreviewEnabled;
 
     const isHoverPreviewRequestCurrent = (requestId: number) => {
         const node = itemRef.current;
         return (
+            hoverPreviewEnabledRef.current &&
             hoverRequestIdRef.current === requestId &&
             !!hoverAnchorRef.current &&
             !!node &&
@@ -1138,14 +1134,16 @@ const ClipboardItem = ({
                 contentType: item.content_type,
                 hasHtml: !!item.html_content
             });
-            await previewWindow.emit("compact-preview-update", {
-                contentType: item.content_type,
-                content: item.content,
-                preview: item.preview,
-                htmlContent: item.html_content,
-                sourceApp: item.source_app,
+            const previewEntry = await resolveCompactPreviewEntry(item);
+            if (!isHoverPreviewRequestCurrent(requestId)) {
+                compactPreviewLog("show preview aborted: stale hover request after hydrate", {
+                    itemId: item.id,
+                    requestId
+                });
+                return;
+            }
+            const previewPayload = buildCompactPreviewPayload(previewEntry, {
                 showSourceAppIcon,
-                timestamp: item.timestamp,
                 language,
                 theme,
                 colorMode,
@@ -1153,6 +1151,7 @@ const ClipboardItem = ({
                 clipboardItemFontSize,
                 clipboardTagFontSize
             });
+            await emitTo(COMPACT_PREVIEW_LABEL, "compact-preview-update", previewPayload);
             compactPreviewLog("emit compact-preview-update done");
             if (compactPreviewPendingTimer) {
                 clearTimeout(compactPreviewPendingTimer);
@@ -1190,19 +1189,16 @@ const ClipboardItem = ({
                     compactPreviewPendingShow = true;
                     compactPreviewPendingAnchor = anchor;
                     compactPreviewLog("emit compact-preview-update after recreate");
-                    await previewWindow.emit("compact-preview-update", {
-                        contentType: item.content_type,
-                        content: item.content,
-                        preview: item.preview,
-                        htmlContent: item.html_content,
-                        sourceApp: item.source_app,
+                    const previewEntry = await resolveCompactPreviewEntry(item);
+                    if (!isHoverPreviewRequestCurrent(requestId)) return;
+                    const previewPayload = buildCompactPreviewPayload(previewEntry, {
                         showSourceAppIcon,
-                        timestamp: item.timestamp,
                         language,
                         theme,
-                        richTextSnapshotPreview,
-                        colorMode: document.documentElement.classList.contains("dark-mode") ? "dark" : "light"
+                        colorMode: document.documentElement.classList.contains("dark-mode") ? "dark" : "light",
+                        richTextSnapshotPreview
                     });
+                    await emitTo(COMPACT_PREVIEW_LABEL, "compact-preview-update", previewPayload);
                     compactPreviewLog("emit compact-preview-update after recreate done");
                     if (compactPreviewPendingTimer) {
                         clearTimeout(compactPreviewPendingTimer);
@@ -1668,7 +1664,7 @@ const ClipboardItem = ({
                     if (!anchor) return;
                     compactPreviewLog("mouseenter timer fired, show preview", { itemId: item.id });
                     void showCompactPreview(anchor, requestId);
-                }, 1000); // 1s delay
+                }, 450);
             }}
             onMouseMove={(e) => {
                 if (!compactPreviewEnabled) return;
@@ -1820,7 +1816,7 @@ const ClipboardItem = ({
                     </div>
                 )
             }
-            <div className={`content-preview-shell${overlayTagsInPreview ? ' has-overlay-tags' : ''}`}>
+            <div ref={richTextSnapshotRootRef} className={`content-preview-shell${overlayTagsInPreview ? ' has-overlay-tags' : ''}`}>
                 <div className={`content-preview ${item.content_type === 'rich_text' ? 'rich-text' : ''} ${item.content_type === 'file' ? 'file-preview' : ''} ${isSensitiveHidden ? 'sensitive-blur' : ''}`}>
                 {item.content_type === "image" ? (
                     <div style={{ position: 'relative' }}>
@@ -1914,7 +1910,7 @@ const ClipboardItem = ({
                             {language === 'zh' ? '输入补充信息后按回车提交' : 'Press Enter to submit supplementary info'}
                         </div>
                     </div>
-                ) : item.content_type === "rich_text" && item.html_content && !isSensitiveHidden ? (
+                ) : item.content_type === "rich_text" && !isSensitiveHidden ? (
                     richTextPreviewSrc ? (
                         <img
                             ref={richSnapshotImgRef}
@@ -1964,7 +1960,7 @@ const ClipboardItem = ({
                     ) : (
                         <HtmlContent
                             className="rich-text-preview"
-                            htmlContent={richTextCleanHtml || item.html_content}
+                            htmlContent={richTextCleanHtml || item.html_content || ""}
                             fallbackText={item.preview}
                             preview={true}
                             style={{
@@ -2167,6 +2163,7 @@ export default memo(ClipboardItem, (prevProps, nextProps) => {
         prevProps.item.is_external === nextProps.item.is_external &&
         prevProps.item.file_preview_exists === nextProps.item.file_preview_exists &&
         prevProps.item.tags === nextProps.item.tags &&
+        prevProps.isSensitiveHidden === nextProps.isSensitiveHidden &&
         prevProps.isRevealed === nextProps.isRevealed &&
         prevProps.isEditingTags === nextProps.isEditingTags &&
         prevProps.isAIProcessing === nextProps.isAIProcessing &&

@@ -489,6 +489,7 @@ fn setup_state(
         main_hotkey: std::sync::Mutex::new(s.main_hotkey.clone()),
         monitors: std::sync::Mutex::new(Vec::new()),
     });
+    set_quick_paste_modifier_code(&s.quick_paste_modifier);
 
     app.manage(SessionHistory(std::sync::Mutex::new(
         std::collections::VecDeque::new(),
@@ -836,18 +837,40 @@ mod win_v_startup_tests {
     }
 }
 
+
+#[cfg(target_os = "windows")]
+fn wait_for_next_edge_dock_tick(edge_docking_enabled: bool) {
+    let interval_ms = if !edge_docking_enabled {
+        1000
+    } else if IS_HIDDEN.load(Ordering::Relaxed) || EDGE_DOCK_NEAR_EDGE.load(Ordering::Relaxed) {
+        150
+    } else {
+        800
+    };
+    let steps = (interval_ms / 50).max(1);
+    for _ in 0..steps {
+        if EDGE_DOCK_WAKE.swap(false, Ordering::Acquire) {
+            return;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+}
+
 #[cfg(target_os = "windows")]
 fn start_edge_docking_monitor(app_handle: AppHandle) {
     std::thread::spawn(move || {
+        let mut edge_docking_enabled = true;
         loop {
-            std::thread::sleep(std::time::Duration::from_millis(150));
-
             let settings = match app_handle.try_state::<SettingsState>() {
                 Some(s) => s,
-                None => continue,
+                None => {
+                    wait_for_next_edge_dock_tick(false);
+                    continue;
+                }
             };
 
-            if !settings.edge_docking.load(Ordering::Relaxed) {
+            edge_docking_enabled = settings.edge_docking.load(Ordering::Relaxed);
+            if !edge_docking_enabled {
                 if IS_HIDDEN.load(Ordering::Relaxed) {
                     if let Some(window) = app_handle.get_webview_window("main") {
                         let _ = window.show();
@@ -855,12 +878,14 @@ fn start_edge_docking_monitor(app_handle: AppHandle) {
                         CURRENT_DOCK.store(0, Ordering::Relaxed);
                     }
                 }
+                wait_for_next_edge_dock_tick(edge_docking_enabled);
                 continue;
             }
 
             if let Some(window) = app_handle.get_webview_window("main") {
                 // Skip if window is minimized
                 if window.is_minimized().unwrap_or(false) {
+                    wait_for_next_edge_dock_tick(edge_docking_enabled);
                     continue;
                 }
 
@@ -869,6 +894,7 @@ fn start_edge_docking_monitor(app_handle: AppHandle) {
 
                 // Skip edge docking checks if window was hidden by other mechanisms (paste, blur, etc.)
                 if !is_window_visible && !is_hidden_by_edge {
+                    wait_for_next_edge_dock_tick(edge_docking_enabled);
                     continue;
                 }
 
@@ -884,18 +910,23 @@ fn start_edge_docking_monitor(app_handle: AppHandle) {
                     && NAVIGATION_ENABLED.load(Ordering::SeqCst)
                     && now.saturating_sub(last_show) < 800
                 {
+                    wait_for_next_edge_dock_tick(edge_docking_enabled);
                     continue;
                 }
 
                 // Grace period after showing to prevent immediate re-dock
                 if now.saturating_sub(last_show) < 500 {
+                    wait_for_next_edge_dock_tick(edge_docking_enabled);
                     continue;
                 }
 
                 let mut rect = RECT::default();
                 let hwnd = match window.hwnd() {
                     Ok(h) => h,
-                    Err(_) => continue,
+                    Err(_) => {
+                        wait_for_next_edge_dock_tick(edge_docking_enabled);
+                        continue;
+                    }
                 };
                 unsafe {
                     let _ = GetWindowRect(HWND(hwnd.0), &mut rect);
@@ -909,7 +940,10 @@ fn start_edge_docking_monitor(app_handle: AppHandle) {
                 // Get current monitor info and validate
                 let monitor = match window.current_monitor() {
                     Ok(Some(m)) => m,
-                    _ => continue,
+                    _ => {
+                        wait_for_next_edge_dock_tick(edge_docking_enabled);
+                        continue;
+                    }
                 };
                 let screen_size = monitor.size();
                 let screen_pos = monitor.position();
@@ -968,12 +1002,20 @@ fn start_edge_docking_monitor(app_handle: AppHandle) {
                         IS_HIDDEN.store(false, Ordering::Relaxed);
                         CURRENT_DOCK.store(0, Ordering::Relaxed);
                     }
+                    wait_for_next_edge_dock_tick(edge_docking_enabled);
                     continue;
                 }
 
                 let hide_size = 3;
 
                 let mut dock = DockPosition::None;
+                let near_edge = rect.top <= screen_top + threshold
+                    || rect.left <= screen_left + threshold
+                    || rect.right >= screen_right - threshold;
+                EDGE_DOCK_NEAR_EDGE.store(
+                    is_hidden_by_edge || near_edge,
+                    Ordering::Relaxed,
+                );
                 if rect.top <= screen_top + threshold {
                     dock = DockPosition::Top;
                 } else if rect.left <= screen_left + threshold {
@@ -1031,6 +1073,7 @@ fn start_edge_docking_monitor(app_handle: AppHandle) {
                     // Don't dock while dragging (Left Mouse Button down)
                     let is_lbutton_down = unsafe { (GetAsyncKeyState(0x01) as u16 & 0x8000) != 0 };
                     if is_mouse_in || is_lbutton_down {
+                        wait_for_next_edge_dock_tick(edge_docking_enabled);
                         continue;
                     }
 
@@ -1127,6 +1170,7 @@ fn start_edge_docking_monitor(app_handle: AppHandle) {
                     }
                 }
             }
+            wait_for_next_edge_dock_tick(edge_docking_enabled);
         }
     });
 }
@@ -1460,6 +1504,7 @@ pub fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
                 return;
             }
             IS_MAIN_WINDOW_FOCUSED.store(*focused, Ordering::Relaxed);
+            wake_edge_docking_monitor();
             if *focused {
                 #[cfg(target_os = "windows")]
                 unsafe {
@@ -1484,6 +1529,13 @@ pub fn handle_window_event(window: &tauri::Window, event: &tauri::WindowEvent) {
                 return;
             }
             persist_window_size(window, size.width, size.height);
+            wake_edge_docking_monitor();
+        }
+        tauri::WindowEvent::Moved(_) => {
+            if window.label() != "main" {
+                return;
+            }
+            wake_edge_docking_monitor();
         }
         tauri::WindowEvent::CloseRequested { api, .. } => {
             if window.label() != "main" {

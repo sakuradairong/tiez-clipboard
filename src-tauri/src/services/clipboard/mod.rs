@@ -9,6 +9,7 @@ use crate::database::{
 use arboard::Clipboard;
 use base64::Engine;
 use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
 
@@ -35,6 +36,12 @@ const GIF_SOURCE_FORMAT_NAMES: [&str; 13] = [
     "image/webp",
     "WebP",
 ];
+
+static CLIPBOARD_PIPELINE: OnceLock<ClipboardPipeline> = OnceLock::new();
+
+fn clipboard_pipeline() -> &'static ClipboardPipeline {
+    CLIPBOARD_PIPELINE.get_or_init(ClipboardPipeline::new)
+}
 
 fn clear_recent_image_echo_state() {
     crate::LAST_APP_SET_HASH.store(0, Ordering::SeqCst);
@@ -615,7 +622,6 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
     // Start the native Windows listener
     crate::services::clipboard_listener::listen_clipboard(Arc::new(move || {
         let app = app_clone.clone();
-        let mut monitor_state = state_lock.lock().unwrap();
 
         // 1. Check for pause
         if crate::CLIPBOARD_MONITOR_PAUSED.load(std::sync::atomic::Ordering::Relaxed) {
@@ -623,14 +629,16 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
         }
 
         // 2. Sequence check (De-bounce Windows firing multiple events for one copy)
-        let current_seq =
-            crate::infrastructure::windows_api::win_clipboard::get_clipboard_sequence_number();
-        if current_seq == monitor_state.last_seq {
-            return;
-        }
-        monitor_state.last_seq = current_seq;
-        let source_snapshot =
-            crate::infrastructure::windows_api::window_tracker::get_clipboard_source_app_info();
+        let source_snapshot = {
+            let mut monitor_state = state_lock.lock().unwrap();
+            let current_seq =
+                crate::infrastructure::windows_api::win_clipboard::get_clipboard_sequence_number();
+            if current_seq == monitor_state.last_seq {
+                return;
+            }
+            monitor_state.last_seq = current_seq;
+            crate::infrastructure::windows_api::window_tracker::get_clipboard_source_app_info()
+        };
 
         // Give source apps time to finish writing clipboard payloads before we start
         // probing formats. Snipping Tool needs a longer quiet period or its save
@@ -641,6 +649,8 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
             DEFAULT_CLIPBOARD_SETTLE_DELAY_MS
         };
         std::thread::sleep(std::time::Duration::from_millis(settle_delay_ms));
+
+        let mut monitor_state = state_lock.lock().unwrap();
 
         // Initialize clipboard for this thread
         let mut clipboard = match Clipboard::new() {
@@ -837,7 +847,8 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
                             &html,
                             clipboard_gif_data.is_some(),
                             html_animated_gif_fallback.is_some(),
-                            is_likely_rich_text_source(&source_snapshot),
+                            is_likely_rich_text_source(&source_snapshot)
+                                || is_likely_spreadsheet_source(&source_snapshot),
                             || read_clipboard_image_once(&mut cached_image).is_some(),
                         );
                         let mut html_to_store = html;
@@ -851,8 +862,13 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
                             html_to_store.to_ascii_lowercase().contains("<img ");
 
                         let conservative_wps_capture = is_wps_writer_source(&source_snapshot);
+                        let conservative_spreadsheet_capture =
+                            is_likely_spreadsheet_source(&source_snapshot);
                         if let Some(data_url) = html_animated_gif_fallback.clone().or_else(|| {
-                            if html_has_renderable_images || conservative_wps_capture {
+                            if html_has_renderable_images
+                                || conservative_wps_capture
+                                || conservative_spreadsheet_capture
+                            {
                                 None
                             } else {
                                 clipboard_image_fallback_data_url()
@@ -1349,7 +1365,7 @@ pub use utils::{
     build_entry_preview, derive_rich_text_content, extract_animated_image_data_url_from_html,
     extract_animated_image_data_url_from_text, extract_first_image_data_url_from_html,
     parse_cf_html, repair_html_fragment, split_rich_html_and_image_fallback,
-    split_rich_html_and_named_formats, truncate_html_for_preview,
+    split_rich_html_and_named_formats, truncate_entry_for_ui, truncate_html_for_preview,
 };
 
 pub fn process_new_entry(
@@ -1364,8 +1380,7 @@ pub fn process_new_entry(
         ctx.source_app_path = None;
     }
 
-    let pipeline = ClipboardPipeline::new();
-    pipeline.execute(&mut ctx);
+    clipboard_pipeline().execute(&mut ctx);
 }
 
 #[cfg(test)]

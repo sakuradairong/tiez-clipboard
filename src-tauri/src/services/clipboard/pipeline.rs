@@ -411,6 +411,16 @@ impl PipelineStage for ValidationStage {
                 } else {
                     None
                 };
+                let mut session_image_hashes = std::collections::HashMap::new();
+                if entry_image_hash.is_some() {
+                    for item in session.iter() {
+                        if item.content_type == "image" {
+                            session_image_hashes
+                                .entry(item.id)
+                                .or_insert_with(|| calc_image_hash(&item.content));
+                        }
+                    }
+                }
                 for item in session.iter() {
                     let item_normalized_hash = calc_text_hash(&item.content) as i64;
                     let rich_text_match =
@@ -426,7 +436,7 @@ impl PipelineStage for ValidationStage {
                     let image_match = entry.content_type == "image"
                         && item.content_type == "image"
                         && entry_image_hash.is_some()
-                        && calc_image_hash(&item.content) == entry_image_hash;
+                        && session_image_hashes.get(&item.id).and_then(|v| *v) == entry_image_hash;
                     let text_match = (item.content == entry.content
                         || item_normalized_hash == normalized_content_hash)
                         && rich_text_match;

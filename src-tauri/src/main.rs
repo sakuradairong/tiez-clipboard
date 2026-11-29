@@ -62,6 +62,8 @@ fn main() {
             services::clipboard_ops::paste_latest_rich,
             services::clipboard_ops::paste_latest_plain,
             app::commands::get_clipboard_history,
+            app::commands::get_clipboard_history_summaries,
+            app::commands::get_clipboard_entry_preview,
             app::commands::search_clipboard_history,
             app::commands::delete_clipboard_entry,
             app::commands::clear_clipboard_history,
@@ -190,7 +192,11 @@ fn main() {
     match app {
         Ok(app) => {
             info!(">>> [STARTUP] Tauri app built successfully.");
-            app.run(|_app_handle, _event| {});
+            app.run(|app_handle, event| {
+                if matches!(event, tauri::RunEvent::Exit) {
+                    crate::services::cloud_sync::flush_pending_cloud_sync(app_handle.clone());
+                }
+            });
         }
         Err(e) => {
             error!(">>> [STARTUP] Failed to build tauri app: {}", e);

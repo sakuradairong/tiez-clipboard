@@ -7,6 +7,7 @@ import ConfirmDialog from "./shared/components/ConfirmDialog";
 import { translations } from "./locales";
 import AppHeader from "./features/app/components/AppHeader";
 import AppMainContent from "./features/app/components/AppMainContent";
+import { ClipboardListProvider } from "./features/clipboard/context/ClipboardListContext";
 import { useAppState } from "./features/app/hooks/useAppState";
 import { useSettingsPanelProps } from "./features/settings/hooks/useSettingsPanelProps";
 import { useDebounce } from "./shared/hooks/useDebounce";
@@ -150,18 +151,12 @@ const App = () => {
     setSearchIsFocused,
     showTagFilter,
     setShowTagFilter,
-    tagInput,
-    setTagInput,
     showEmojiPanel,
     setShowEmojiPanel,
     emojiFavorites,
     setEmojiFavorites,
     aiOptionsOpenId,
     setAiOptionsOpenId,
-    editingTagsId,
-    setEditingTagsId,
-    revealedIds,
-    setRevealedIds,
     setAutoStart,
     deduplicate,
     setDeduplicate,
@@ -284,8 +279,6 @@ const App = () => {
     setCustomBackgroundOpacity,
     surfaceOpacity,
     setSurfaceOpacity,
-    selectedIndex,
-    setSelectedIndex,
     isKeyboardMode,
     setIsKeyboardMode,
     isLoadingMore,
@@ -351,7 +344,15 @@ const App = () => {
     processingAiId,
     setProcessingAiId,
     typeFilter,
-    setTypeFilter
+    setTypeFilter,
+    selectedIndex,
+    setSelectedIndex,
+    revealedIds,
+    setRevealedIds,
+    editingTagsId,
+    setEditingTagsId,
+    tagInput,
+    setTagInput
   } = appState;
 
   // --- Auto Update Logic ---
@@ -377,6 +378,12 @@ const App = () => {
   const searchInputRef = useInputFocus<HTMLInputElement>();
   const tagColors = useTagColors();
   const virtualListRef = useRef<VirtualClipboardListHandle | null>(null);
+  const clipboardChangedTimerRef = useRef<number | null>(null);
+  useEffect(() => () => {
+    if (clipboardChangedTimerRef.current !== null) {
+      window.clearTimeout(clipboardChangedTimerRef.current);
+    }
+  }, []);
   const [showScrollTop, setShowScrollTop] = useState(false);
   const [quickPasteHintsById, setQuickPasteHintsById] = useState<Record<number, QuickPasteHint>>(
     {}
@@ -797,15 +804,14 @@ const App = () => {
     showAppBorder
   });
 
-  // Pre-warm compact preview window only where warmup is safe.
-  // macOS keeps hover preview enabled but skips warmup to reduce UI stalls.
+  // Pre-warm compact preview window on supported platforms (Windows/Linux).
   useEffect(() => {
-    if (!compactMode || !isCompactPreviewWindowSupported() || !isCompactPreviewWarmupSupported()) return;
+    if (!isCompactPreviewWindowSupported() || !isCompactPreviewWarmupSupported()) return;
     const timer = setTimeout(() => {
       warmupCompactPreviewWindow();
     }, 2000); // 2s delay: avoids impacting app startup performance
     return () => clearTimeout(timer);
-  }, [compactMode]);
+  }, []);
 
   useEffect(() => {
     if (!isTauriRuntime()) return;
@@ -830,7 +836,13 @@ const App = () => {
       setHistory(prev => prev.filter(item => item.id !== id));
     },
     onChanged: () => {
-      fetchHistory(true);
+      if (clipboardChangedTimerRef.current !== null) {
+        window.clearTimeout(clipboardChangedTimerRef.current);
+      }
+      clipboardChangedTimerRef.current = window.setTimeout(() => {
+        fetchHistory(true);
+        clipboardChangedTimerRef.current = null;
+      }, 400);
     }
   });
 
@@ -1193,6 +1205,21 @@ const App = () => {
         }}
         onWheel={handleMainWheel}
       >
+        <ClipboardListProvider
+          value={{
+            history,
+            setHistory,
+            filteredHistory,
+            selectedIndex,
+            setSelectedIndex,
+            revealedIds,
+            setRevealedIds,
+            editingTagsId,
+            setEditingTagsId,
+            tagInput,
+            setTagInput
+          }}
+        >
         <AppMainContent
           t={t}
           theme={theme}
@@ -1209,14 +1236,12 @@ const App = () => {
           emojiPanelTab={emojiPanelTab}
           setEmojiPanelTab={setEmojiPanelTab}
           saveSetting={saveSetting}
-          filteredHistory={filteredHistory}
           search={search}
           pinnedItems={pinnedItems}
           unpinnedItems={unpinnedItems}
           pinnedCollapsed={pinnedCollapsed}
           onTogglePinnedCollapsed={handleTogglePinnedCollapsed}
           compactMode={compactMode}
-          selectedIndex={selectedIndex}
           isKeyboardMode={isKeyboardMode}
           virtualListRef={virtualListRef}
           handlePinnedReorder={handlePinnedReorder}
@@ -1228,6 +1253,7 @@ const App = () => {
           showScrollTop={showScrollTopVisible}
           onScrollTop={handleScrollTop}
         />
+        </ClipboardListProvider>
       </main>
 
       <ToastContainer toasts={toasts} />

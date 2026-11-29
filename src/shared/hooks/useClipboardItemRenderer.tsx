@@ -1,7 +1,7 @@
 import { useCallback } from "react";
 
 const EMPTY_TAG_SUGGESTIONS: string[] = [];
-import type { Dispatch, SetStateAction, MouseEvent, ReactNode } from "react";
+import type { Dispatch, SetStateAction, MouseEvent } from "react";
 import type { DragControls } from "framer-motion";
 import ClipboardItem from "../../features/clipboard/components/ClipboardItem";
 import type { QuickPasteHint } from "../../features/clipboard/types";
@@ -51,13 +51,6 @@ interface UseClipboardItemRendererOptions {
   handleAIAction: (id: number, content: string, actionType: string) => void;
 }
 
-type RenderItemContent = (
-  item: ClipboardEntry,
-  index: number,
-  dragControls?: DragControls,
-  disableLayout?: boolean
-) => ReactNode;
-
 export const useClipboardItemRenderer = ({
   privacyProtection,
   revealedIds,
@@ -92,7 +85,7 @@ export const useClipboardItemRenderer = ({
   setTagInput,
   handleUpdateTags,
   handleAIAction
-}: UseClipboardItemRendererOptions): { renderItemContent: RenderItemContent } => {
+}: UseClipboardItemRendererOptions) => {
   const renderItemContent = useCallback(
     (item: ClipboardEntry, index: number, dragControls?: DragControls, disableLayout?: boolean) => {
       const isSensitiveHidden =

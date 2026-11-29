@@ -1,6 +1,6 @@
 // Global state module
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicUsize};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicPtr, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 pub static GLOBAL_APP_HANDLE: std::sync::OnceLock<tauri::AppHandle> = std::sync::OnceLock::new();
 pub static HOOK_HANDLE: AtomicPtr<std::ffi::c_void> = AtomicPtr::new(null_mut());
@@ -49,3 +49,41 @@ pub static IS_MOUSE_BUTTON_DOWN: AtomicBool = AtomicBool::new(false);
 pub static NAVIGATION_ENABLED: AtomicBool = AtomicBool::new(false);
 pub static NAVIGATION_MODE_ACTIVE: AtomicBool = AtomicBool::new(false);
 pub static IS_MAIN_WINDOW_FOCUSED: AtomicBool = AtomicBool::new(false);
+/// Wakes the edge-docking monitor immediately (window move/resize/focus).
+pub static EDGE_DOCK_WAKE: AtomicBool = AtomicBool::new(false);
+/// Set by the edge-docking tick when the window is docked, hidden, or near a screen edge.
+pub static EDGE_DOCK_NEAR_EDGE: AtomicBool = AtomicBool::new(false);
+/// Cached quick-paste modifier for hook hot path: 0=disabled, 1=ctrl, 2=alt, 3=shift, 4=win.
+pub static QUICK_PASTE_MODIFIER_CODE: AtomicU8 = AtomicU8::new(0);
+
+pub fn wake_edge_docking_monitor() {
+    EDGE_DOCK_WAKE.store(true, Ordering::Release);
+}
+
+pub fn set_quick_paste_modifier_code(value: &str) {
+    let code = match value.trim().to_ascii_lowercase().as_str() {
+        "ctrl" => 1,
+        "alt" => 2,
+        "shift" => 3,
+        "win" => 4,
+        _ => 0,
+    };
+    QUICK_PASTE_MODIFIER_CODE.store(code, Ordering::Relaxed);
+}
+
+pub fn quick_paste_modifier_code_active(
+    code: u8,
+    ctrl_down: bool,
+    alt_down: bool,
+    shift_down: bool,
+    win_down: bool,
+) -> bool {
+    match code {
+        0 => false,
+        1 => ctrl_down && !alt_down && !shift_down && !win_down,
+        2 => alt_down && !ctrl_down && !shift_down && !win_down,
+        3 => shift_down && !ctrl_down && !alt_down && !win_down,
+        4 => win_down && !ctrl_down && !alt_down && !shift_down,
+        _ => false,
+    }
+}

@@ -573,7 +573,7 @@ const CompactPreviewWindow = () => {
             );
         }
         return payload.content || payload.preview || "";
-    }, [payload, effectiveRichImageFallbackSrc, effectiveRichTextSnapshotSrc]);
+    }, [payload, effectiveRichImageFallbackSrc, effectiveRichTextSnapshotSrc, useSnapshotPreviewImage, useRichImageFallback]);
 
     return (
         <div className="compact-preview-root">

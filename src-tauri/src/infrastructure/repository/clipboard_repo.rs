@@ -896,7 +896,6 @@ impl SqliteClipboardRepository {
                             .map_err(|e| e.to_string())?;
                         rows.filter_map(|r| r.ok()).collect()
                     };
-                    // Actually delete records (and files if needed)
                     for id in &deleted_ids {
                         self.delete_with_conn(conn, *id, data_dir)?;
                     }
@@ -1147,6 +1146,58 @@ impl SqliteClipboardRepository {
             Ok(None)
         }
     }
+
+    pub fn get_syncable_entries_since(
+        &self,
+        limit: i32,
+        offset: i32,
+        since_ms: i64,
+    ) -> Result<Vec<ClipboardEntry>, String> {
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let sql = if since_ms > 0 {
+            "SELECT id, content_type, content, html_content, source_app, timestamp, preview, is_pinned, tags, use_count, is_external, pinned_order, source_app_path
+             FROM clipboard_history
+             WHERE sync_updated_at >= ?1
+             ORDER BY is_pinned DESC, pinned_order DESC, timestamp DESC, id DESC
+             LIMIT ?2 OFFSET ?3"
+        } else {
+            "SELECT id, content_type, content, html_content, source_app, timestamp, preview, is_pinned, tags, use_count, is_external, pinned_order, source_app_path
+             FROM clipboard_history
+             ORDER BY is_pinned DESC, pinned_order DESC, timestamp DESC, id DESC
+             LIMIT ?1 OFFSET ?2"
+        };
+        let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+        let map_entry = |row: &rusqlite::Row| -> Result<ClipboardEntry, rusqlite::Error> {
+            let tags_str: String = row.get(8).unwrap_or_else(|_| "[]".to_string());
+            let tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
+            let content_raw: String = row.get(2)?;
+            let html_raw: Option<String> = row.get(3).ok();
+            let preview_raw: String = row.get(6)?;
+            Ok(ClipboardEntry {
+                id: row.get(0)?,
+                content_type: row.get(1)?,
+                content: self.maybe_decrypt_text(&content_raw),
+                html_content: html_raw.as_ref().map(|value| self.maybe_decrypt_text(value)),
+                source_app: row.get(4)?,
+                timestamp: row.get(5)?,
+                preview: self.maybe_decrypt_text(&preview_raw),
+                is_pinned: row.get::<_, i32>(7)? == 1,
+                tags,
+                use_count: row.get(9).unwrap_or(0),
+                is_external: row.get::<_, i32>(10)? == 1,
+                pinned_order: row.get(11).unwrap_or(0),
+                source_app_path: row.get(12).ok(),
+                file_preview_exists: true,
+            })
+        };
+        let rows = if since_ms > 0 {
+            stmt.query_map(rusqlite::params![since_ms, limit, offset], map_entry)
+        } else {
+            stmt.query_map(rusqlite::params![limit, offset], map_entry)
+        }
+        .map_err(|e| e.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|e| e.to_string())
+    }
 }
 
 impl ClipboardRepository for SqliteClipboardRepository {
@@ -1232,34 +1283,7 @@ impl ClipboardRepository for SqliteClipboardRepository {
             }
         }
 
-        let mut history = Vec::new();
-        for (entry, content_raw, preview_raw, html_raw) in mapped_rows {
-            #[cfg(not(feature = "portable"))]
-            {
-                let is_sensitive = has_sensitive_tag(&entry.tags);
-                let content_encrypted = content_raw.starts_with(ENCRYPT_PREFIX);
-                let preview_encrypted = preview_raw.starts_with(ENCRYPT_PREFIX);
-                let html_encrypted = html_raw
-                    .as_ref()
-                    .map(|h| h.starts_with(ENCRYPT_PREFIX))
-                    .unwrap_or(false);
-                let html_needs_encrypt = html_raw
-                    .as_ref()
-                    .map(|h| !h.starts_with(ENCRYPT_PREFIX))
-                    .unwrap_or(false);
-
-                if is_sensitive && (!content_encrypted || !preview_encrypted || html_needs_encrypt)
-                {
-                    let _ = self.encrypt_entry_with_conn(&conn, entry.id);
-                } else if !is_sensitive
-                    && (content_encrypted || preview_encrypted || html_encrypted)
-                {
-                    let _ = self.decrypt_entry_with_conn(&conn, entry.id);
-                }
-            }
-
-            history.push(entry);
-        }
+        let history = mapped_rows.into_iter().map(|(entry, _, _, _)| entry).collect();
         Ok(history)
     }
 
@@ -1678,6 +1702,9 @@ impl ClipboardRepository for SqliteClipboardRepository {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         self.get_entry_content_with_html_with_conn(&conn, id)
     }
+
+
+
 }
 
 #[cfg(test)]

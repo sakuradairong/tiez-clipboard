@@ -282,6 +282,7 @@ pub fn save_setting(
             if let Ok(mut guard) = settings_state.quick_paste_modifier.lock() {
                 *guard = value.clone();
             }
+            crate::global_state::set_quick_paste_modifier_code(&value);
         }
         "app.quick_paste_when_edge_hidden" => {
             settings_state

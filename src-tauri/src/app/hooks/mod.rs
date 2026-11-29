@@ -39,39 +39,6 @@ fn quick_paste_index_from_vk(vk: u32) -> Option<usize> {
     }
 }
 
-#[cfg(target_os = "windows")]
-fn quick_paste_modifier_from_settings() -> String {
-    if let Some(handle) = GLOBAL_APP_HANDLE.get() {
-        let settings = handle.state::<SettingsState>();
-        return settings
-            .quick_paste_modifier
-            .lock()
-            .unwrap()
-            .clone()
-            .to_ascii_lowercase();
-    }
-
-    "disabled".to_string()
-}
-
-#[cfg(target_os = "windows")]
-fn quick_paste_modifier_active(
-    modifier: &str,
-    ctrl_down: bool,
-    alt_down: bool,
-    shift_down: bool,
-    win_down: bool,
-) -> bool {
-    match modifier {
-        "disabled" => false,
-        "ctrl" => ctrl_down && !alt_down && !shift_down && !win_down,
-        "alt" => alt_down && !ctrl_down && !shift_down && !win_down,
-        "shift" => shift_down && !ctrl_down && !alt_down && !win_down,
-        "win" => win_down && !ctrl_down && !alt_down && !shift_down,
-        _ => ctrl_down && !alt_down && !shift_down && !win_down,
-    }
-}
-
 #[tauri::command]
 pub fn set_recording_mode(app_handle: AppHandle, enabled: bool) -> Result<(), String> {
     IS_RECORDING.store(enabled, Ordering::SeqCst);
@@ -143,6 +110,20 @@ pub fn set_recording_mode(app_handle: AppHandle, enabled: bool) -> Result<(), St
     Ok(())
 }
 
+
+#[cfg(target_os = "windows")]
+fn read_modifier_keys() -> (bool, bool, bool, bool) {
+    unsafe {
+        (
+            (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0,
+            (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0,
+            (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0,
+            (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000 != 0)
+                || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000 != 0),
+        )
+    }
+}
+
 // Low-level Keyboard Hook Procedure
 #[cfg(target_os = "windows")]
 pub unsafe extern "system" fn keyboard_proc(
@@ -157,15 +138,10 @@ pub unsafe extern "system" fn keyboard_proc(
     if n_code >= 0 && (is_down || is_up) {
         let kbd_struct = *(l_param.0 as *const KBDLLHOOKSTRUCT);
         let vk = kbd_struct.vkCode;
+        let (ctrl_down, alt_down, shift_down, win_down) = read_modifier_keys();
 
         // Handle Recording Mode - Black Hole Logic
         if IS_RECORDING.load(Ordering::SeqCst) {
-            let ctrl_down = GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000 != 0;
-            let shift_down = GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000 != 0;
-            let alt_down = GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000 != 0;
-            let win_down = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000 != 0)
-                || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000 != 0);
-
             // ESC to cancel
             if vk == 0x1B && is_down {
                 IS_RECORDING.store(false, Ordering::SeqCst);
@@ -245,18 +221,12 @@ pub unsafe extern "system" fn keyboard_proc(
 
         // 3. Global Paste Sound Trigger (Ctrl+V)
         {
-            let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-            let alt_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
-            let shift_down = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-            let win_down = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000 != 0)
-                || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000 != 0);
-
             if vk == 0x56 && ctrl_down && !alt_down && !shift_down && !win_down {
                 if is_down {
                     if let Some(handle) = GLOBAL_APP_HANDLE.get() {
                         let settings = handle.state::<SettingsState>();
                         if settings.sound_enabled.load(Ordering::Relaxed) {
-                            std::thread::spawn(move || {
+                            tauri::async_runtime::spawn(async move {
                                 let _ = handle.emit("play-sound", "paste");
                             });
                         }
@@ -267,12 +237,7 @@ pub unsafe extern "system" fn keyboard_proc(
 
         // 4. Quick Paste by Modifier+Number
         {
-            let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-            let alt_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
-            let shift_down = (GetAsyncKeyState(VK_SHIFT.0 as i32) as u16 & 0x8000) != 0;
-            let win_down = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000 != 0)
-                || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000 != 0);
-            let quick_paste_modifier = quick_paste_modifier_from_settings();
+            let quick_paste_modifier = QUICK_PASTE_MODIFIER_CODE.load(Ordering::Relaxed);
 
             if is_up
                 && matches!(
@@ -294,8 +259,8 @@ pub unsafe extern "system" fn keyboard_proc(
                 }
 
                 if is_down
-                    && quick_paste_modifier_active(
-                        &quick_paste_modifier,
+                    && quick_paste_modifier_code_active(
+                        quick_paste_modifier,
                         ctrl_down,
                         alt_down,
                         shift_down,
@@ -375,11 +340,6 @@ pub unsafe extern "system" fn keyboard_proc(
                 if is_enter && !NAVIGATION_MODE_ACTIVE.load(Ordering::Relaxed) {
                     return CallNextHookEx(None, n_code, w_param, l_param);
                 }
-                let ctrl_down = (GetAsyncKeyState(VK_CONTROL.0 as i32) as u16 & 0x8000) != 0;
-                let alt_down = (GetAsyncKeyState(VK_MENU.0 as i32) as u16 & 0x8000) != 0;
-                let win_down = (GetAsyncKeyState(VK_LWIN.0 as i32) as u16 & 0x8000 != 0)
-                    || (GetAsyncKeyState(VK_RWIN.0 as i32) as u16 & 0x8000 != 0);
-
                 if !ctrl_down && !alt_down && !win_down {
                     if let Some(handle) = GLOBAL_APP_HANDLE.get() {
                         let action = match vk {
