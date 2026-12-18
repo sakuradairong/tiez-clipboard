@@ -6223,7 +6223,6 @@ dependencies = [
  "rayon",
  "regex",
  "reqwest 0.12.28",
- "rqrr",
  "rumqttc",
  "rusqlite",
  "rustls",
@@ -6244,6 +6243,7 @@ dependencies = [
  "tauri-plugin-sql",
  "tauri-plugin-updater",
  "tauri-plugin-window-state",
+ "tiez-core",
  "tokio",
  "tokio-util",
  "urlencoding",
@@ -6253,6 +6253,32 @@ dependencies = [
  "windows 0.61.3",
  "windows-core 0.61.2",
  "windows-version",
+ "winreg 0.55.0",
+]
+
+[[package]]
+name = "tiez-core"
+version = "0.1.0"
+dependencies = [
+ "arboard",
+ "base64 0.22.1",
+ "chrono",
+ "clipboard-rs",
+ "image",
+ "objc2",
+ "objc2-app-kit",
+ "objc2-foundation",
+ "regex",
+ "reqwest 0.12.28",
+ "rqrr",
+ "rusqlite",
+ "serde",
+ "serde_json",
+ "sha2",
+ "tokio",
+ "urlencoding",
+ "uuid",
+ "windows 0.61.3",
  "winreg 0.55.0",
  "zip 2.4.2",
 ]

@@ -5,27 +5,27 @@ use std::fs::File;
 use std::io::{Cursor, Read};
 use std::path::{Path, PathBuf};
 
-pub(crate) struct LocalImageResource {
+pub struct LocalImageResource {
     pub bytes: Vec<u8>,
     pub extension: &'static str,
     pub mime: &'static str,
 }
 
-pub(crate) fn managed_image_roots(data_dir: &Path) -> [PathBuf; 2] {
+pub fn managed_image_roots(data_dir: &Path) -> [PathBuf; 2] {
     [
         data_dir.join("attachments"),
         data_dir.join("emoji_favorites"),
     ]
 }
 
-pub(crate) fn clipboard_image_roots(data_dir: &Path) -> Vec<PathBuf> {
+pub fn clipboard_image_roots(data_dir: &Path) -> Vec<PathBuf> {
     let mut roots = managed_image_roots(data_dir).to_vec();
     // Office and chat applications publish delayed images from temporary caches.
     roots.push(std::env::temp_dir());
     roots
 }
 
-pub(crate) fn read_local_image(
+pub fn read_local_image(
     path: &Path,
     trusted_roots: &[PathBuf],
     max_bytes: usize,

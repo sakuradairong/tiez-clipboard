@@ -1,7 +1,6 @@
 mod pipeline;
 mod utils;
 
-use crate::app_state::SettingsState;
 pub use crate::database::DbState;
 use crate::database::{
     calc_image_hash, calc_image_hash_from_bytes, calc_image_hash_from_rgba, calc_text_hash,
@@ -10,11 +9,11 @@ use arboard::Clipboard;
 use base64::Engine;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Manager};
 
 use utils::*;
 
-pub(crate) use utils::is_animated_webp_payload;
+pub use utils::is_animated_webp_payload;
+pub(crate) use utils::set_image_data_dir;
 
 const DEFAULT_CLIPBOARD_SETTLE_DELAY_MS: u64 = 100;
 const SNIPPING_TOOL_SETTLE_DELAY_MS: u64 = 1200;
@@ -606,7 +605,7 @@ pub fn clipboard_image_fallback_data_url() -> Option<String> {
 }
 
 #[cfg(target_os = "windows")]
-pub fn start_clipboard_monitor(app_handle: AppHandle) {
+pub fn start_clipboard_monitor(core: crate::Core) {
     use std::sync::{Arc, Mutex};
 
     // Initial state for deduplication and self-copy detection
@@ -652,7 +651,7 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
         last_process_time: 0,
     }));
 
-    let app_clone = app_handle.clone();
+    let app_clone = core.clone();
     let state_lock = state.clone();
 
     // Start the native Windows listener
@@ -746,14 +745,13 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
                 let is_new = content != monitor_state.last_text;
                 let mut should_process = is_new;
                 if !is_new {
-                    if let Some(db_state) = app.try_state::<DbState>() {
-                        if let Ok(conn) = db_state.conn.lock() {
-                            if let Ok(None) = db_state
-                                .repo
-                                .find_by_content_with_conn(&conn, &content, None)
-                            {
-                                should_process = true;
-                            }
+                    let db_state = &app.db;
+                    if let Ok(conn) = db_state.conn.lock() {
+                        if let Ok(None) = db_state
+                            .repo
+                            .find_by_content_with_conn(&conn, &content, None)
+                        {
+                            should_process = true;
                         }
                     }
                 }
@@ -784,7 +782,7 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
                         crate::LAST_APP_SET_HASH_ALT.store(0, Ordering::SeqCst);
                         monitor_state.last_text = content.clone();
 
-                        let settings = app.state::<SettingsState>();
+                        let settings = &app.settings;
                         if let Some(data) = file_clipboard_data(
                             files,
                             settings.capture_files.load(Ordering::Relaxed),
@@ -809,7 +807,7 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
         };
 
         if !handled {
-            let settings = app.state::<SettingsState>();
+            let settings = &app.settings;
             let rich_text_enabled = settings.capture_rich_text.load(Ordering::Relaxed);
             let initial_text = read_clipboard_text_once(&mut clipboard, &mut cached_text)
                 .filter(|text| !text.trim().is_empty());
@@ -1180,7 +1178,7 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
 }
 
 #[cfg(not(target_os = "windows"))]
-pub fn start_clipboard_monitor(app_handle: AppHandle) {
+pub fn start_clipboard_monitor(core: crate::Core) {
     use std::hash::{Hash, Hasher};
     use std::sync::{Arc, Mutex};
 
@@ -1193,7 +1191,7 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
         last_content_hash: 0,
         last_process_time: 0,
     }));
-    let app_clone = app_handle.clone();
+    let app_clone = core.clone();
     let state_lock = state.clone();
 
     crate::services::clipboard_listener::listen_clipboard(Arc::new(move || {
@@ -1215,7 +1213,7 @@ pub fn start_clipboard_monitor(app_handle: AppHandle) {
         };
         let source_snapshot =
             crate::infrastructure::windows_api::window_tracker::get_clipboard_source_app_info();
-        let settings = app.state::<SettingsState>();
+        let settings = &app.settings;
 
         let files = clipboard
             .get()
@@ -1388,12 +1386,12 @@ pub use utils::{
 };
 
 pub fn process_new_entry(
-    app_handle: &AppHandle,
+    core: &crate::Core,
     data: ClipboardData,
     source_override: Option<String>,
     source_snapshot: Option<crate::infrastructure::windows_api::window_tracker::ActiveAppInfo>,
 ) {
-    let mut ctx = PipelineContext::new(app_handle.clone(), data, source_snapshot);
+    let mut ctx = PipelineContext::new(core.clone(), data, source_snapshot);
     if let Some(source) = source_override {
         ctx.source_app = source;
         ctx.source_app_path = None;

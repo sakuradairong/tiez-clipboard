@@ -1,5 +1,3 @@
-use crate::app_state::{AppDataDir, PasteQueue, SessionHistory, SettingsState};
-use crate::database::DbState;
 use crate::database::{calc_image_hash, calc_text_hash, is_text_type};
 use crate::domain::models::ClipboardEntry;
 use crate::infrastructure::windows_api::window_tracker::{
@@ -9,7 +7,6 @@ use crate::services::clipboard::utils::*;
 use base64::Engine;
 use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
-use tauri::{AppHandle, Emitter, Manager};
 
 fn normalize_text_preserving_edge_whitespace(content: &str) -> String {
     content.replace("\r\n", "\n").replace('\r', "\n")
@@ -25,7 +22,7 @@ pub enum ClipboardData {
 
 pub struct PipelineContext {
     pub data: ClipboardData,
-    pub app_handle: AppHandle,
+    pub core: crate::Core,
     pub source_app: String,
     pub source_app_path: Option<String>,
     pub timestamp: i64,
@@ -37,7 +34,7 @@ pub struct PipelineContext {
 
 impl PipelineContext {
     pub fn new(
-        app_handle: AppHandle,
+        core: crate::Core,
         data: ClipboardData,
         source_snapshot: Option<ActiveAppInfo>,
     ) -> Self {
@@ -49,7 +46,7 @@ impl PipelineContext {
 
         Self {
             data,
-            app_handle,
+            core,
             source_app: active_app.app_name,
             source_app_path: active_app.process_path,
             timestamp,
@@ -202,7 +199,7 @@ pub struct TransformationStage;
 impl PipelineStage for TransformationStage {
     fn process(&self, ctx: &mut PipelineContext) {
         let entry = ctx.entry.as_mut().unwrap();
-        let settings = ctx.app_handle.state::<SettingsState>();
+        let settings = &ctx.core.settings;
 
         // Normalize line endings, but preserve meaningful leading/trailing whitespace.
         entry.content = normalize_text_preserving_edge_whitespace(&entry.content);
@@ -273,7 +270,7 @@ impl PipelineStage for TransformationStage {
 
         // Rich Text Image Processing
         if let Some(html) = &entry.html_content {
-            let app_data_dir = ctx.app_handle.state::<AppDataDir>();
+            let app_data_dir = &ctx.core.data_dir;
             let data_dir = app_data_dir.0.lock().unwrap().clone();
 
             entry.html_content = if settings.persistent.load(Ordering::Relaxed) {
@@ -293,12 +290,12 @@ impl PipelineStage for TransformationStage {
 pub struct ValidationStage;
 impl PipelineStage for ValidationStage {
     fn process(&self, ctx: &mut PipelineContext) {
-        let settings = ctx.app_handle.state::<SettingsState>();
+        let settings = &ctx.core.settings;
 
         // Recent paste echo check
         {
             let entry = ctx.entry.as_ref().unwrap();
-            let queue_state = ctx.app_handle.state::<PasteQueue>();
+            let queue_state = &ctx.core.paste_queue;
             let queue = queue_state.0.lock().unwrap();
             if queue.last_action_was_paste {
                 let now_ms = SystemTime::now()
@@ -307,7 +304,7 @@ impl PipelineStage for ValidationStage {
                     .as_millis() as u64;
                 if now_ms.saturating_sub(queue.last_paste_timestamp_ms) >= 10_000 {
                     drop(queue);
-                    crate::services::clipboard_ops::clear_recent_paste_marker(&ctx.app_handle);
+                    crate::services::clipboard_ops::clear_recent_paste_marker(&ctx.core);
                 } else {
                     let entry_fingerprint = build_clipboard_text_fingerprint(
                         &entry.content_type,
@@ -321,7 +318,7 @@ impl PipelineStage for ValidationStage {
                     if exact_match || fingerprint_match {
                         println!("Ignoring echo paste from recent paste marker");
                         drop(queue);
-                        crate::services::clipboard_ops::clear_recent_paste_marker(&ctx.app_handle);
+                        crate::services::clipboard_ops::clear_recent_paste_marker(&ctx.core);
                         ctx.should_stop = true;
                         return;
                     }
@@ -332,7 +329,7 @@ impl PipelineStage for ValidationStage {
         // Deduplication
         if settings.deduplicate.load(Ordering::Relaxed) {
             let persistent_enabled = settings.persistent.load(Ordering::Relaxed);
-            let db_state = ctx.app_handle.state::<DbState>();
+            let db_state = &ctx.core.db;
             let conn = db_state.conn.lock().unwrap();
 
             let mut existing_id = None;
@@ -415,7 +412,7 @@ impl PipelineStage for ValidationStage {
             }
 
             // Session history cleanup
-            let session_history = ctx.app_handle.state::<SessionHistory>();
+            let session_history = &ctx.core.session;
             let mut removed_ids = Vec::new();
             let mut reuse_session_id: Option<i64> = None;
             {
@@ -495,11 +492,11 @@ pub struct PersistenceStage;
 impl PipelineStage for PersistenceStage {
     fn process(&self, ctx: &mut PipelineContext) {
         let entry = ctx.entry.as_mut().unwrap();
-        let settings = ctx.app_handle.state::<SettingsState>();
-        let db_state = ctx.app_handle.state::<DbState>();
+        let settings = &ctx.core.settings;
+        let db_state = &ctx.core.db;
 
         if settings.persistent.load(Ordering::Relaxed) {
-            let app_data_dir = ctx.app_handle.state::<AppDataDir>();
+            let app_data_dir = &ctx.core.data_dir;
             let data_dir = app_data_dir.0.lock().unwrap().clone();
             let conn = db_state.conn.lock().unwrap();
 
@@ -510,14 +507,14 @@ impl PipelineStage for PersistenceStage {
                     .enforce_limit_with_conn(&conn, Some(&data_dir))
                 {
                     for rid in deleted_ids {
-                        let _ = ctx.app_handle.emit("clipboard-removed", rid);
+                        ctx.core.host.publish(crate::Event::ClipboardRemoved(rid));
                     }
                 }
             }
         } else {
             // Session-only items
             if let Some(reuse_id) = ctx.reuse_session_id {
-                let session_history = ctx.app_handle.state::<SessionHistory>();
+                let session_history = &ctx.core.session;
                 let mut updated_entry: Option<ClipboardEntry> = None;
                 {
                     let mut session = session_history.0.lock().unwrap();
@@ -562,12 +559,12 @@ impl PipelineStage for PersistenceStage {
                 .as_micros() as i64
                 / 1000);
             entry.id = id;
-            let session_history = ctx.app_handle.state::<SessionHistory>();
+            let session_history = &ctx.core.session;
             let mut session = session_history.0.lock().unwrap();
             session.push_back(entry.clone());
             if session.len() > 500 {
                 if let Some(removed) = session.pop_front() {
-                    let _ = ctx.app_handle.emit("clipboard-removed", removed.id);
+                    ctx.core.host.publish(crate::Event::ClipboardRemoved(removed.id));
                 }
             }
         }
@@ -579,7 +576,7 @@ pub struct DistributionStage;
 impl PipelineStage for DistributionStage {
     fn process(&self, ctx: &mut PipelineContext) {
         let entry = ctx.entry.as_ref().unwrap();
-        let settings = ctx.app_handle.state::<SettingsState>();
+        let settings = &ctx.core.settings;
 
         if entry.id == 0 && settings.persistent.load(Ordering::Relaxed) {
             return; // Failed to save
@@ -591,19 +588,19 @@ impl PipelineStage for DistributionStage {
             if !pending.is_empty() {
                 let unique: std::collections::HashSet<i64> = pending.into_iter().collect();
                 {
-                    let session_history = ctx.app_handle.state::<SessionHistory>();
+                    let session_history = &ctx.core.session;
                     let mut session = session_history.0.lock().unwrap();
                     session.retain(|item| !unique.contains(&item.id));
                 }
                 for rid in unique {
-                    let _ = ctx.app_handle.emit("clipboard-removed", rid);
+                    ctx.core.host.publish(crate::Event::ClipboardRemoved(rid));
                 }
             }
         }
 
         // Sequential Queue updates
         if settings.sequential_mode.load(Ordering::Relaxed) {
-            let queue_state = ctx.app_handle.state::<PasteQueue>();
+            let queue_state = &ctx.core.paste_queue;
             let mut queue = queue_state.0.lock().unwrap();
             if queue.last_action_was_paste {
                 queue.items.clear();
@@ -617,16 +614,14 @@ impl PipelineStage for DistributionStage {
 
         // Sound
         if settings.sound_enabled.load(Ordering::Relaxed) {
-            let _ = ctx.app_handle.emit("play-sound", "copy");
+            ctx.core.host.publish(crate::Event::PlaySound("copy"));
         }
 
         // Notify
-        let _ = ctx
-            .app_handle
-            .emit("clipboard-updated", truncate_entry_for_ui(entry.clone()));
+        ctx.core.host.publish(crate::Event::ClipboardUpdated(truncate_entry_for_ui(entry.clone())));
 
         if settings.persistent.load(Ordering::Relaxed) && entry.id > 0 {
-            crate::services::cloud_sync::request_cloud_sync(ctx.app_handle.clone());
+            ctx.core.host.publish(crate::Event::SyncRequested);
         }
     }
 }

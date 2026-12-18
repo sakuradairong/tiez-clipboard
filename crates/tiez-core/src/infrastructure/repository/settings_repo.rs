@@ -14,13 +14,33 @@ pub trait SettingsRepository {
     fn clear(&self) -> Result<()>;
 }
 
+type ChangeObserver = dyn Fn(&[&str]) + Send + Sync;
+
 pub struct SqliteSettingsRepository {
     conn: Arc<Mutex<Connection>>,
+    on_change: Option<Arc<ChangeObserver>>,
 }
 
 impl SqliteSettingsRepository {
     pub fn new(conn: Arc<Mutex<Connection>>) -> Self {
-        Self { conn }
+        Self {
+            conn,
+            on_change: None,
+        }
+    }
+
+    pub(crate) fn with_observer(
+        mut self,
+        notify: impl Fn(&[&str]) + Send + Sync + 'static,
+    ) -> Self {
+        self.on_change = Some(Arc::new(notify));
+        self
+    }
+
+    fn notify(&self, keys: &[&str]) {
+        if let Some(notify) = &self.on_change {
+            notify(keys);
+        }
     }
 
     fn strip_plain_prefixes<'a>(mut value: &'a str) -> &'a str {
@@ -131,6 +151,8 @@ impl SettingsRepository for SqliteSettingsRepository {
             "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
             params![key, final_value],
         )?;
+        drop(conn);
+        self.notify(&[key]);
         Ok(())
     }
 
@@ -145,7 +167,10 @@ impl SettingsRepository for SqliteSettingsRepository {
                 params![key, self.maybe_encrypt(key, value)],
             )?;
         }
-        transaction.commit()
+        transaction.commit()?;
+        drop(conn);
+        self.notify(&settings.keys().map(String::as_str).collect::<Vec<_>>());
+        Ok(())
     }
 
     fn get(&self, key: &str) -> Result<Option<String>> {
@@ -223,6 +248,8 @@ impl SettingsRepository for SqliteSettingsRepository {
     fn clear(&self) -> Result<()> {
         let conn = self.conn.lock().unwrap();
         conn.execute("DELETE FROM settings", [])?;
+        drop(conn);
+        self.notify(&[]);
         // Note: seed_defaults should probably be called by the caller or we move it here
         Ok(())
     }

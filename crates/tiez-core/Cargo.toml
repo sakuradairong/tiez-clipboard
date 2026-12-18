@@ -1,0 +1,44 @@
+[package]
+name = "tiez-core"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.88"
+publish = false
+
+[features]
+portable = []
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+chrono = "0.4"
+base64 = "0.22"
+rusqlite = { version = "0.31", features = ["bundled"] }
+arboard = { version = "3", features = ["wayland-data-control"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
+rqrr = "0.10"
+tokio = { version = "1", features = ["time", "sync", "rt"] }
+regex = "1.12.2"
+uuid = { version = "1.19.0", features = ["v4"] }
+urlencoding = "2.1.3"
+sha2 = "0.10"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "blocking"] }
+
+[target.'cfg(not(target_os = "windows"))'.dependencies]
+clipboard-rs = "0.2"
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6.3"
+objc2-foundation = { version = "0.3.2", features = ["NSData", "NSDictionary", "NSObject", "NSString", "NSArray", "NSURL"] }
+objc2-app-kit = { version = "0.3.2", features = ["NSBitmapImageRep", "NSImage", "NSImageRep", "NSWorkspace", "NSPasteboard", "NSRunningApplication", "NSWindow"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.61", features = [
+    "Foundation", "Globalization", "Graphics_Imaging", "Media_Ocr", "Storage", "Storage_Streams",
+    "Win32_Foundation", "Win32_Graphics_Gdi", "Win32_Storage_FileSystem", "Win32_System_DataExchange",
+    "Win32_System_LibraryLoader", "Win32_System_Memory", "Win32_System_ProcessStatus",
+    "Win32_System_Threading", "Win32_System_WinRT", "Win32_UI_Accessibility",
+    "Win32_UI_Input_Ime", "Win32_UI_Input_KeyboardAndMouse", "Win32_UI_WindowsAndMessaging",
+] }
+winreg = "0.55.0"

@@ -9,7 +9,7 @@ default-run = "tiez-app"
 # See more keys and their definitions at https://doc.rust-lang.org/cargo/reference/manifest.html
 
 [features]
-portable = []
+portable = ["tiez-core/portable"]
 devtools = ["tauri/devtools"]
 
 [lib]
@@ -23,6 +23,7 @@ crate-type = ["staticlib", "cdylib", "rlib"]
 tauri-build = { version = "2", features = [] }
 
 [dependencies]
+tiez-core = { path = "../crates/tiez-core" }
 tauri = { version = "2.10", features = ["tray-icon", "image-png", "protocol-asset"] }
 tauri-plugin-opener = "2"
 tauri-plugin-updater = "2"
@@ -38,7 +39,6 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 arboard = { version = "3", features = ["wayland-data-control"] }
 clipboard-rs = "0.2"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
-rqrr = "0.10"
 tokio = { version = "1", features = ["time"] }
 tauri-plugin-dialog = "2.6"
 tauri-plugin-global-shortcut = "2.3.1"
@@ -67,7 +67,6 @@ sha2 = "0.10"
 chacha20poly1305 = "0.10"
 keyring = { version = "=4.1.5", default-features = false, features = ["v1"] }
 hex = "0.4"
-zip = { version = "2.2", default-features = false, features = ["deflate"] }
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "blocking", "stream"] }
 windows-version = "0.1.1"
 dotenvy = "0.15"

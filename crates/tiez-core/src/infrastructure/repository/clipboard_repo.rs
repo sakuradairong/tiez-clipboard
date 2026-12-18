@@ -415,7 +415,7 @@ impl SqliteClipboardRepository {
         }
     }
 
-    pub(crate) fn collect_attachment_paths_for_cleanup(
+    pub fn collect_attachment_paths_for_cleanup(
         &self,
         content_raw: &str,
         html_raw: Option<&str>,
@@ -448,7 +448,7 @@ impl SqliteClipboardRepository {
         paths.into_iter().collect()
     }
 
-    pub(crate) fn cleanup_unreferenced_attachment_paths_with_conn(
+    pub fn cleanup_unreferenced_attachment_paths_with_conn(
         &self,
         conn: &Connection,
         cleanup_paths: impl IntoIterator<Item = PathBuf>,
@@ -1234,6 +1234,8 @@ impl ClipboardRepository for SqliteClipboardRepository {
 
         let mut history = Vec::new();
         for (entry, content_raw, preview_raw, html_raw) in mapped_rows {
+            #[cfg(feature = "portable")]
+            let _ = (content_raw, preview_raw, html_raw);
             #[cfg(not(feature = "portable"))]
             {
                 let is_sensitive = has_sensitive_tag(&entry.tags);

@@ -118,7 +118,7 @@ pub fn get_clipboard_source_app_info() -> ActiveAppInfo {
     unknown_app_info()
 }
 
-pub fn start_window_tracking(_app_handle: tauri::AppHandle) {
+pub fn start_window_tracking() {
     std::thread::spawn(move || {
         unsafe {
             // Register hook to monitor window foreground changes

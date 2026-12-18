@@ -2,13 +2,14 @@
 
 pub mod app;
 pub mod app_state;
-pub mod database;
-pub mod domain;
-pub mod error;
+pub mod core_bridge;
+pub use tiez_core::{domain, error, info, logger, migration};
+pub mod database {
+    pub use tiez_core::database::*;
+    pub type DbState = std::sync::Arc<tiez_core::database::DbState>;
+}
 pub mod global_state;
 pub mod infrastructure;
-pub mod logger;
-pub mod migration;
 pub mod services;
 
 use crate::app::setup;

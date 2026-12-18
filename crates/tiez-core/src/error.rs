@@ -61,12 +61,6 @@ impl From<arboard::Error> for AppError {
     }
 }
 
-impl From<tauri::Error> for AppError {
-    fn from(err: tauri::Error) -> Self {
-        AppError::Internal(err.to_string())
-    }
-}
-
 impl From<image::ImageError> for AppError {
     fn from(err: image::ImageError) -> Self {
         AppError::IO(err.to_string())

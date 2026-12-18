@@ -518,7 +518,7 @@ pub fn start_mqtt_client(app: AppHandle) {
                                                 Err(_) => {}
                                             }
                                             crate::services::clipboard::process_new_entry(
-                                                &app_handle_for_clipboard,
+                                                &app_handle_for_clipboard.state::<tiez_core::Core>(),
                                                 crate::services::clipboard::ClipboardData::Text(
                                                     payload_owned,
                                                 ),

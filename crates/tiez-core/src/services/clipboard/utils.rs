@@ -9,7 +9,6 @@ use std::io::Read;
 use std::path::Path;
 use std::sync::OnceLock;
 use std::time::Duration;
-use tauri::Manager;
 use urlencoding::decode;
 
 const HTML_PREVIEW_MAX_CHARS: usize = 5000;
@@ -72,7 +71,7 @@ pub(crate) fn is_webp_payload(data: &[u8]) -> bool {
 
 /// True for extended WebP with the animation flag, or an ANIM/ANMF chunk.
 /// Simple `VP8 `/`VP8L` files are still images and must keep the PNG fallback.
-pub(crate) fn is_animated_webp_payload(data: &[u8]) -> bool {
+pub fn is_animated_webp_payload(data: &[u8]) -> bool {
     if !is_webp_payload(data) {
         return false;
     }
@@ -313,18 +312,23 @@ fn image_data_url_from_bytes(bytes: &[u8]) -> Option<String> {
     Some(format!("data:{};base64,{}", image_mime_by_ext(ext), b64))
 }
 
+// Clipboard reads are process-wide. Keep only a weak reference so dropping the
+// runtime revokes access to its managed attachment directories.
+use crate::app_state::AppDataDir;
+use std::sync::{Arc, Mutex, Weak};
+static IMAGE_DIR: Mutex<Weak<AppDataDir>> = Mutex::new(Weak::new());
+
+pub(crate) fn set_image_data_dir(dir: &Arc<AppDataDir>) {
+    *IMAGE_DIR.lock().unwrap() = Arc::downgrade(dir);
+}
+
 fn current_clipboard_image_roots() -> Vec<std::path::PathBuf> {
-    let mut roots = vec![std::env::temp_dir()];
-    if let Some(app) = crate::global_state::GLOBAL_APP_HANDLE.get() {
-        if let Some(state) = app.try_state::<crate::app_state::AppDataDir>() {
-            if let Ok(data_dir) = state.0.lock() {
-                roots.extend(crate::services::local_image_resource::managed_image_roots(
-                    &data_dir,
-                ));
-            }
+    if let Some(state) = IMAGE_DIR.lock().unwrap().upgrade() {
+        if let Ok(dir) = state.0.lock() {
+            return clipboard_image_roots(&dir);
         }
     }
-    roots
+    vec![std::env::temp_dir()]
 }
 
 fn resolve_image_src_to_data_url(src: &str) -> Option<String> {

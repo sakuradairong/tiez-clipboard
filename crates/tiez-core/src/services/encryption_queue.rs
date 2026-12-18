@@ -1,7 +1,7 @@
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use tauri::{AppHandle, Manager};
 
 use crate::database::{has_sensitive_tag, DbState};
 use crate::infrastructure::repository::clipboard_repo::SqliteClipboardRepository;
@@ -30,13 +30,13 @@ impl EncryptionQueue {
     }
 }
 
-pub fn init_encryption_queue(app_handle: AppHandle) -> EncryptionQueue {
+pub fn init_encryption_queue(db_state: Arc<DbState>) -> EncryptionQueue {
     let (tx, rx) = mpsc::channel::<EncryptionJob>();
-    thread::spawn(move || worker(app_handle, rx));
+    thread::spawn(move || worker(db_state, rx));
     EncryptionQueue { sender: tx }
 }
 
-fn worker(app_handle: AppHandle, rx: Receiver<EncryptionJob>) {
+fn worker(db_state: Arc<DbState>, rx: Receiver<EncryptionJob>) {
     while let Ok(job) = rx.recv() {
         let mut jobs = vec![job];
         while let Ok(next) = rx.try_recv() {
@@ -44,7 +44,6 @@ fn worker(app_handle: AppHandle, rx: Receiver<EncryptionJob>) {
         }
 
         for job in jobs {
-            let db_state = app_handle.state::<DbState>();
             let conn = match db_state.conn.lock() {
                 Ok(c) => c,
                 Err(_) => {

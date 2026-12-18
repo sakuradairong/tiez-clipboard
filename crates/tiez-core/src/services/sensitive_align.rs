@@ -1,16 +1,15 @@
+use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use tauri::{AppHandle, Manager};
 
 use crate::database::{DbState, ENCRYPT_PREFIX, SENSITIVE_TAGS};
 use crate::infrastructure::repository::settings_repo::SettingsRepository;
 
-pub fn spawn_sensitive_alignment(app_handle: AppHandle) {
-    thread::spawn(move || run_alignment(app_handle));
+pub fn spawn_sensitive_alignment(db_state: Arc<DbState>) {
+    thread::spawn(move || run_alignment(db_state));
 }
 
-fn run_alignment(app_handle: AppHandle) {
-    let db_state = app_handle.state::<DbState>();
+fn run_alignment(db_state: Arc<DbState>) {
     let done = db_state
         .settings_repo
         .get("db.sensitive_alignment_done")

@@ -9,6 +9,7 @@ dist/
 
 # Tauri / Rust build outputs
 src-tauri/target/
+crates/tiez-core/target/
 target-codex-*/
 
 # Tauri signer keys (PRIVATE)
