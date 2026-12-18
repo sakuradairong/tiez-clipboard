@@ -6,6 +6,10 @@ The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0
 
 ## [Unreleased]
 
+### Changed
+
+- 将剪贴板管线、SQLite 存储、设置、备份及原生粘贴抽到独立的 `crates/tiez-core`。Tauri 通过适配层继续使用原有命令和事件。贡献者需分别检查两个 Cargo 项目，详见[核心接入说明](docs/stage1-core-handoff.md)。本阶段仅验证 Windows。
+
 ## [0.3.13] - 2026-10-03
 
 ### Added
