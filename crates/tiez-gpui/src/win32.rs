@@ -1,0 +1,1008 @@
+//! Win32 integration for the TieZ GPUI panel: global hotkey, multi-monitor
+//! panel placement, `WS_EX_NOACTIVATE` pinned mode, focus restore, modifier
+//! release, clipboard helpers used by the smoke suite, and the standalone
+//! paste-target helper window.
+//!
+//! Clipboard writes for the real paste loop live in `tiez-core`
+//! (`core.copy_entry`); this module only injects/inspects the system
+//! clipboard for testing. Foreground tracking also lives in `tiez-core`
+//! (`start_window_tracking` → `LAST_ACTIVE_HWND`).
+
+#![cfg(windows)]
+
+use std::sync::atomic::Ordering;
+use std::sync::OnceLock;
+
+use windows::core::{w, PCWSTR};
+pub use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::POINT;
+use windows::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
+};
+use windows::Win32::System::DataExchange::{
+    CloseClipboard, GetClipboardData, OpenClipboard, RegisterClipboardFormatW,
+};
+use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+use windows::Win32::System::ProcessStatus::{
+    GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcess};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    MapVirtualKeyW, RegisterHotKey, SendInput, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD,
+    KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
+    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
+    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    BringWindowToTop, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
+    GetWindowLongPtrW, GetWindowThreadProcessId, HMENU, IsIconic, IsWindowVisible,
+    SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    GWL_EXSTYLE, HWND_TOPMOST, MSG,
+    SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
+    SW_RESTORE, SWP_NOACTIVATE, SWP_SHOWWINDOW, WM_HOTKEY, WS_EX_NOACTIVATE,
+};
+
+// ---------------------------------------------------------------------------
+// Global hotkey
+// ---------------------------------------------------------------------------
+
+const HOTKEY_ID_TOGGLE: i32 = 1;
+
+/// A parsed hotkey combo: modifier flags plus a virtual-key code.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotkeyCombo {
+    pub modifiers: u32, // MOD_* bits (HOT_KEY_MODIFIERS-compatible)
+    pub key: u32,       // virtual-key code
+}
+
+/// Parse TieZ-style hotkey strings ("Win+V", "Ctrl+Shift+Space", "Alt+F1").
+pub fn parse_hotkey(spec: &str) -> Option<HotkeyCombo> {
+    let mut modifiers = 0u32;
+    let mut key: Option<u32> = None;
+    for part in spec.split('+') {
+        let part = part.trim();
+        if part.is_empty() {
+            return None;
+        }
+        let upper = part.to_ascii_uppercase();
+        match upper.as_str() {
+            "WIN" | "SUPER" | "META" => modifiers |= MOD_WIN.0,
+            "CTRL" | "CONTROL" => modifiers |= MOD_CONTROL.0,
+            "ALT" => modifiers |= MOD_ALT.0,
+            "SHIFT" => modifiers |= MOD_SHIFT.0,
+            _ => {
+                if key.is_some() {
+                    return None; // two non-modifier keys
+                }
+                key = Some(vk_from_name(&upper)?);
+            }
+        }
+    }
+    Some(HotkeyCombo { modifiers, key: key? })
+}
+
+fn vk_from_name(name: &str) -> Option<u32> {
+    // Letters / digits (VK_A..VK_Z and VK_0..VK_9 are ASCII codes)
+    let bytes = name.as_bytes();
+    if bytes.len() == 1 {
+        let c = bytes[0];
+        if c.is_ascii_alphabetic() {
+            return Some(c as u32);
+        }
+        if c.is_ascii_digit() {
+            return Some(c as u32);
+        }
+    }
+    if let Some(rest) = name.strip_prefix('F') {
+        if let Ok(n) = rest.parse::<u32>() {
+            if (1..=24).contains(&n) {
+                return Some(0x70 + n - 1); // VK_F1 = 0x70
+            }
+        }
+    }
+    match name {
+        "SPACE" | "SPACEBAR" => Some(0x20),
+        "TAB" => Some(0x09),
+        "ENTER" | "RETURN" => Some(0x0D),
+        "ESC" | "ESCAPE" => Some(0x1B),
+        "BACKSPACE" | "BACK" => Some(0x08),
+        "DELETE" | "DEL" => Some(0x2E),
+        "INSERT" | "INS" => Some(0x2D),
+        "HOME" => Some(0x24),
+        "END" => Some(0x23),
+        "PAGEUP" | "PGUP" => Some(0x21),
+        "PAGEDOWN" | "PGDN" => Some(0x22),
+        "UP" => Some(0x26),
+        "DOWN" => Some(0x28),
+        "LEFT" => Some(0x25),
+        "RIGHT" => Some(0x27),
+        "`" | "OEM_3" => Some(0xC0),
+        "-" | "OEM_MINUS" => Some(0xBD),
+        "=" | "OEM_PLUS" => Some(0xBB),
+        "[" | "OEM_4" => Some(0xDB),
+        "]" | "OEM_6" => Some(0xDD),
+        ";" | "OEM_1" => Some(0xBA),
+        "'" | "OEM_7" => Some(0xDE),
+        "," | "OEM_COMMA" => Some(0xBC),
+        "." | "OEM_PERIOD" => Some(0xBE),
+        "/" | "OEM_2" => Some(0xBF),
+        "\\" | "OEM_5" => Some(0xDC),
+        _ => None,
+    }
+}
+
+/// Human-readable combo label for logs and the footer.
+pub fn hotkey_label(combo: HotkeyCombo) -> String {
+    let mut parts = Vec::new();
+    if combo.modifiers & MOD_CONTROL.0 != 0 { parts.push("Ctrl"); }
+    if combo.modifiers & MOD_ALT.0 != 0 { parts.push("Alt"); }
+    if combo.modifiers & MOD_SHIFT.0 != 0 { parts.push("Shift"); }
+    if combo.modifiers & MOD_WIN.0 != 0 { parts.push("Win"); }
+    let key = match combo.key {
+        0x20 => "Space".to_string(),
+        0x09 => "Tab".to_string(),
+        0x0D => "Enter".to_string(),
+        0x08 => "Backspace".to_string(),
+        0x2E => "Del".to_string(),
+        0x2D => "Ins".to_string(),
+        k if (0x70..=0x87).contains(&k) => format!("F{}", k - 0x70 + 1),
+        k if (65..=90).contains(&k) || (97..=122).contains(&k) => (k as u8 as char).to_string(),
+        k if (48..=57).contains(&k) => (k as u8 as char).to_string(),
+        0xC0 => "`".to_string(),
+        0xBD => "-".to_string(),
+        0xBB => "=".to_string(),
+        0xDB => "[".to_string(),
+        0xDD => "]".to_string(),
+        0xBA => ";".to_string(),
+        0xDE => "'".to_string(),
+        0xBC => ",".to_string(),
+        0xBE => ".".to_string(),
+        0xBF => "/".to_string(),
+        0xDC => "\\".to_string(),
+        k => format!("VK_{k:#04X}"),
+    };
+    parts.push(&key);
+    parts.join("+")
+}
+
+const FALLBACK_HOTKEY_STR: &str = "Alt+Shift+V";
+
+/// Resolve the toggle hotkey: CLI `--hotkey` first, then the `app.hotkey`
+/// setting, then the debug fallback. Registration is attempted in that
+/// order on the integration thread so a combo held by the production TieZ
+/// never leaves this panel without a working hotkey.
+pub fn resolve_hotkey(cli: Option<&str>, setting: Option<&str>) -> HotkeyCombo {
+    if let Some(spec) = cli {
+        if let Some(combo) = parse_hotkey(spec) {
+            return combo;
+        }
+        eprintln!("[hotkey] could not parse --hotkey {spec:?}; falling back");
+    }
+    if let Some(spec) = setting {
+        if let Some(combo) = parse_hotkey(spec) {
+            return combo;
+        }
+        eprintln!("[hotkey] could not parse setting app.hotkey={spec:?}; falling back");
+    }
+    parse_hotkey(FALLBACK_HOTKEY_STR).expect("fallback hotkey parses")
+}
+
+static REGISTERED_LABEL: OnceLock<String> = OnceLock::new();
+
+// ---------------------------------------------------------------------------
+// Integration thread (hotkey message pump)
+// ---------------------------------------------------------------------------
+
+static INTEGRATION_STARTED: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+/// Spawn the integration thread that registers the global hotkey and pumps
+/// its message loop, emitting `UiMsg::Win` events into the UI channel.
+/// gpui's run callback can fire twice on Windows; start it only once.
+pub fn spawn_integration(
+    combo: HotkeyCombo,
+    fallback: HotkeyCombo,
+    tx: smol::channel::Sender<crate::UiMsg>,
+) {
+    if INTEGRATION_STARTED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::Builder::new()
+        .name("tiez-gpui-win32".into())
+        .spawn(move || unsafe { integration_thread(combo, fallback, tx) })
+        .expect("spawn win32 integration thread");
+}
+
+unsafe fn integration_thread(
+    combo: HotkeyCombo,
+    fallback: HotkeyCombo,
+    tx: smol::channel::Sender<crate::UiMsg>,
+) {
+    let register = |combo: HotkeyCombo| {
+        RegisterHotKey(
+            None,
+            HOTKEY_ID_TOGGLE,
+            HOT_KEY_MODIFIERS(combo.modifiers),
+            combo.key,
+        )
+        .is_ok()
+    };
+
+    let (label, ok) = if register(combo) {
+        (hotkey_label(combo), true)
+    } else if register(fallback) {
+        (
+            hotkey_label(fallback),
+            true,
+        )
+    } else {
+        (String::new(), false)
+    };
+
+    if ok {
+        let _ = REGISTERED_LABEL.set(label.clone());
+        println!("[hotkey] registered global hotkey: {label}");
+    } else {
+        println!(
+            "[hotkey] RegisterHotKey failed for {} and fallback {}; panel stays reachable via taskbar-less focus (no toggle hotkey this run)",
+            hotkey_label(combo),
+            hotkey_label(fallback)
+        );
+    }
+    let _ = tx.send_blocking(crate::UiMsg::Win(crate::WinEvent::HotkeyReady {
+        label: if ok { label } else { FALLBACK_HOTKEY_STR.to_string() },
+        ok,
+    }));
+
+    if !ok {
+        // Nothing to pump; keep the thread alive but dormant so late
+        // SendInput-based smoke hooks (send_toggle_hotkey) stay harmless.
+        std::thread::park();
+        return;
+    }
+
+    let mut msg = MSG::default();
+    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        if msg.message == WM_HOTKEY && msg.wParam.0 == HOTKEY_ID_TOGGLE as usize {
+            // Never block the message loop; channel is unbounded.
+            let _ = tx.send_blocking(crate::UiMsg::Win(crate::WinEvent::HotkeyToggle));
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Panel window placement & focus (multi-monitor, HiDPI physical pixels)
+// ---------------------------------------------------------------------------
+
+/// Physical work-area rectangle of the monitor containing `pt`.
+pub fn monitor_work_area(pt: POINT) -> (i32, i32, i32, i32) {
+    unsafe {
+        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        work_area_of(monitor)
+    }
+}
+
+unsafe fn work_area_of(monitor: HMONITOR) -> (i32, i32, i32, i32) {
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if GetMonitorInfoW(monitor, &mut info).as_bool() {
+        let rc = info.rcWork;
+        (rc.left, rc.top, rc.right, rc.bottom)
+    } else {
+        // Fallback: virtual screen bounds (no taskbar exclusion).
+        let left = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let top = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        (
+            left,
+            top,
+            left + GetSystemMetrics(SM_CXVIRTUALSCREEN),
+            top + GetSystemMetrics(SM_CYVIRTUALSCREEN),
+        )
+    }
+}
+
+/// Compute the panel top-left for a summon near `pt`, clamped into the work
+/// area of `pt`'s monitor. Returned as (x, y, work_rect) so tests can assert
+/// the containment math without a live window.
+pub fn place_near_point(pt: POINT, width: i32, height: i32) -> (i32, i32, (i32, i32, i32, i32)) {
+    let (wl, wt, wr, wb) = monitor_work_area(pt);
+    let mut x = pt.x - width / 2;
+    let mut y = pt.y + 12;
+    if x < wl + 4 {
+        x = wl + 4;
+    }
+    if x + width > wr - 4 {
+        x = wr - width - 4;
+    }
+    if x < wl {
+        x = wl;
+    }
+    if y + height > wb - 4 {
+        let above = pt.y - height - 12;
+        y = if above >= wt { above } else { wb - height - 4 };
+    }
+    if y < wt {
+        y = wt + 4;
+    }
+    (x, y, (wl, wt, wr, wb))
+}
+
+/// Reposition the panel near the cursor (TieZ-style: below the cursor,
+/// clamped into the cursor monitor's work area) and show it.
+/// `activate` = take OS focus (keyboard nav + IME); false shows it without
+/// stealing focus (`WS_EX_NOACTIVATE` pinned mode).
+pub fn show_panel_near_cursor(hwnd: HWND, width: i32, height: i32, activate: bool) {
+    unsafe {
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let (x, y, _) = place_near_point(pt, width, height);
+        show_panel_at(hwnd, x, y, width, height, activate);
+    }
+}
+
+/// Show the panel at an explicit physical position (x, y in the cursor
+/// monitor's coordinate space) without stealing focus unless `activate`.
+pub fn show_panel_at(hwnd: HWND, x: i32, y: i32, width: i32, height: i32, activate: bool) {
+    unsafe {
+        set_noactivate(hwnd, !activate);
+        let _ = SetWindowPos(
+            hwnd,
+            Some(HWND_TOPMOST),
+            x,
+            y,
+            width,
+            height,
+            SWP_SHOWWINDOW | SWP_NOACTIVATE,
+        );
+        if activate {
+            restore_hwnd_focus(hwnd, false);
+        }
+    }
+}
+
+pub fn hide_panel_window(hwnd: HWND) {
+    unsafe {
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        // Re-arm NOACTIVATE so the next summon never steals focus.
+        set_noactivate(hwnd, true);
+    }
+    release_modifier_keys();
+}
+
+/// Send key-up events for every modifier (TieZ `release_win_keys` analog):
+/// avoids a stuck Ctrl/Alt/Shift/Win after paste while the user still holds it.
+pub fn release_modifier_keys() {
+    unsafe {
+        let vks = [
+            VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU,
+            VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN,
+        ];
+        let inputs: Vec<INPUT> = vks
+            .iter()
+            .map(|vk| make_key_input(vk.0 as u16, 0, KEYEVENTF_KEYUP.0))
+            .collect();
+        if !inputs.is_empty() {
+            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+        }
+    }
+}
+
+pub fn set_noactivate(hwnd: HWND, on: bool) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let next = if on {
+            ex | WS_EX_NOACTIVATE.0 as isize
+        } else {
+            ex & !(WS_EX_NOACTIVATE.0 as isize)
+        };
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+    }
+}
+
+/// Does the window carry WS_EX_NOACTIVATE right now?
+pub fn ex_style_has_noactivate(hwnd: HWND) -> bool {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        (ex & WS_EX_NOACTIVATE.0 as isize) != 0
+    }
+}
+
+/// Force-activate the panel window (keyboard/IME can then reach it). Used by
+/// pinned mode when the user clicks the search box.
+pub fn activate_panel(hwnd: HWND) {
+    restore_hwnd_focus(hwnd, false);
+}
+
+/// Used by `Host::disable_panel_focus`: give focus back to the last external
+/// window when the panel currently holds it, leaving the panel visible.
+pub fn deactivate_panel(hwnd: HWND) {
+    unsafe {
+        if GetForegroundWindow().0 == hwnd.0 {
+            restore_last_focus();
+        }
+    }
+}
+
+/// Restore OS focus to `target` (AttachThreadInput dance, TieZ-style).
+/// When `validate` is set, returns whether the foreground ended up on `target`.
+pub fn restore_hwnd_focus(target: HWND, validate: bool) -> bool {
+    if target.0.is_null() {
+        return false;
+    }
+    unsafe {
+        if !IsWindowVisible(target).as_bool() {
+            return false;
+        }
+        let fg = GetForegroundWindow();
+        if fg.0 == target.0 {
+            return true;
+        }
+        let fg_thread = GetWindowThreadProcessId(fg, None);
+        let target_thread = GetWindowThreadProcessId(target, None);
+        if fg_thread != 0 && target_thread != 0 && fg_thread != target_thread {
+            let _ = AttachThreadInput(fg_thread, target_thread, true);
+            let _ = SetForegroundWindow(target);
+            if IsIconic(target).as_bool() {
+                let _ = ShowWindow(target, SW_RESTORE);
+            }
+            let _ = BringWindowToTop(target);
+            let _ = AttachThreadInput(fg_thread, target_thread, false);
+        } else {
+            let _ = SetForegroundWindow(target);
+            if IsIconic(target).as_bool() {
+                let _ = ShowWindow(target, SW_RESTORE);
+            }
+            let _ = BringWindowToTop(target);
+        }
+        if validate {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            GetForegroundWindow().0 == target.0
+        } else {
+            true
+        }
+    }
+}
+
+/// Restore focus to the last external foreground window tracked by
+/// `tiez-core` (updated by `start_window_tracking`).
+pub fn restore_last_focus() -> bool {
+    let hwnd = tiez_core::global_state::LAST_ACTIVE_HWND.load(Ordering::SeqCst);
+    if hwnd == 0 {
+        return false;
+    }
+    restore_hwnd_focus(HWND(hwnd as _), true)
+}
+
+/// Physical bounds of the monitor the panel window is on (for smoke checks).
+pub fn window_monitor_work_area(hwnd: HWND) -> (i32, i32, i32, i32) {
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        work_area_of(monitor)
+    }
+}
+
+/// HWND of the current foreground window (0 when none), for diagnostics.
+pub fn foreground_hwnd() -> usize {
+    unsafe { GetForegroundWindow().0 as usize }
+}
+
+/// Bring the panel to the foreground with retries — a single
+/// SetForegroundWindow can be denied when the summoning process does not
+/// currently own the foreground. Returns once `hwnd` is foreground (or the
+/// attempts are exhausted).
+pub fn ensure_panel_foreground(hwnd: HWND, attempts: u32) -> bool {
+    for _ in 0..attempts {
+        if unsafe { GetForegroundWindow().0 == hwnd.0 } {
+            return true;
+        }
+        restore_hwnd_focus(hwnd, false);
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    unsafe { GetForegroundWindow().0 == hwnd.0 }
+}
+
+/// Current physical window rect: (left, top, right, bottom).
+pub fn window_rect(hwnd: HWND) -> Option<(i32, i32, i32, i32)> {
+    unsafe {
+        let mut rect = std::mem::zeroed();
+        if windows::Win32::UI::WindowsAndMessaging::GetWindowRect(hwnd, &mut rect).is_ok() {
+            Some((rect.left, rect.top, rect.right, rect.bottom))
+        } else {
+            None
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Clipboard helpers (smoke injection + verification only)
+// ---------------------------------------------------------------------------
+
+
+unsafe fn register_format(name: &str) -> u32 {
+    let wide: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
+    RegisterClipboardFormatW(PCWSTR(wide.as_ptr()))
+}
+
+/// Does the clipboard currently carry an "HTML Format" (CF_HTML) payload?
+pub fn clipboard_has_html() -> bool {
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return false;
+        }
+        let id = register_format("HTML Format");
+        let has = id != 0 && GetClipboardData(id).is_ok();
+        let _ = CloseClipboard();
+        has
+    }
+}
+
+/// (has CF_DIB, has "PNG") — image paste coverage check.
+pub fn clipboard_has_image() -> (bool, bool) {
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return (false, false);
+        }
+        let png_id = register_format("PNG");
+        let dib = GetClipboardData(8 /* CF_DIB */).is_ok();
+        let png = png_id != 0 && GetClipboardData(png_id).is_ok();
+        let _ = CloseClipboard();
+        (dib, png)
+    }
+}
+
+/// Send Unicode text into whatever window has keyboard focus, using
+/// `KEYEVENTF_UNICODE` (VK_PACKET) packets — the same text-entry path IME
+/// commits take, so it exercises the real input pipeline.
+pub fn send_unicode_text(text: &str) {
+    unsafe {
+        let mut inputs = Vec::new();
+        for ch in text.encode_utf16() {
+            inputs.push(make_key_input(0, ch, KEYEVENTF_UNICODE.0));
+            inputs.push(make_key_input(
+                0,
+                ch,
+                KEYEVENTF_UNICODE.0 | KEYEVENTF_KEYUP.0,
+            ));
+        }
+        SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+/// Inject the registered global hotkey chord through the OS. Only works for
+/// the Alt+Shift+V fallback (registered via RegisterHotKey, so it reaches the
+/// integration thread regardless of focus). Used by smoke.
+pub fn send_toggle_hotkey() {
+    unsafe {
+        let v_scan = MapVirtualKeyW(VK_V.0 as u32, MAPVK_VK_TO_VSC) as u16;
+        let mk = |vk: u16, scan: u16, flags: u32| make_key_input(vk, scan, flags);
+        let seq = [
+            mk(VK_SHIFT.0 as u16, 0, 0),
+            mk(VK_MENU.0 as u16, 0, 0),
+            mk(VK_V.0 as u16, v_scan, 0),
+            mk(VK_V.0 as u16, v_scan, KEYEVENTF_KEYUP.0),
+            mk(VK_MENU.0 as u16, 0, KEYEVENTF_KEYUP.0),
+            mk(VK_SHIFT.0 as u16, 0, KEYEVENTF_KEYUP.0),
+        ];
+        SendInput(&seq, std::mem::size_of::<INPUT>() as i32);
+    }
+}
+
+pub fn make_key_input(vk: u16, scan: u16, flags: u32) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY(vk),
+                wScan: scan,
+                dwFlags: windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(flags),
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Paste-target helper (standalone verification window)
+// ---------------------------------------------------------------------------
+/// Note: the production paste keystroke (Ctrl+V / Shift+Insert per the
+/// `app.paste_method` setting) is sent by `tiez-core`'s paste flow.
+
+/// Result file the `--paste-target` helper writes after the simulated paste.
+pub fn paste_result_path() -> std::path::PathBuf {
+    std::env::temp_dir().join("tiez-gpui-paste-result.txt")
+}
+
+/// Read the paste-target's Edit control content directly (by class name),
+/// bypassing the result-file dump — decisive for "did the simulated
+/// keystroke land in the target window?".
+pub fn paste_target_edit_text() -> Option<String> {
+    unsafe {
+        let hwnd = find_paste_target_window()?;
+        let edit = windows::Win32::UI::WindowsAndMessaging::GetDlgItem(Some(hwnd), 100)
+            .unwrap_or_default();
+        let mut buf = [0u16; 512];
+        let len = windows::Win32::UI::WindowsAndMessaging::GetWindowTextW(edit, &mut buf);
+        Some(String::from_utf16_lossy(&buf[..len as usize]))
+    }
+}
+
+/// Find the paste-target top-level window by enumerating windows (the
+/// sandbox passes EnumWindows through while FindWindowW is blocked).
+fn find_paste_target_window() -> Option<HWND> {
+    use windows::Win32::Foundation::LPARAM;
+    use windows::Win32::UI::WindowsAndMessaging::EnumWindows;
+
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> windows::core::BOOL {
+        let mut pid = 0u32;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid != 0 && pid as isize == lparam.0 {
+            let mut buf = [0u16; 64];
+            let len = windows::Win32::UI::WindowsAndMessaging::GetClassNameW(hwnd, &mut buf);
+            let class = String::from_utf16_lossy(&buf[..len as usize]);
+            if class == "TieZGpuiPasteTarget" {
+                FOUND_TARGET.with(|slot| *slot.borrow_mut() = Some(hwnd));
+                return windows::core::BOOL(0); // stop enumeration
+            }
+        }
+        windows::core::BOOL(1)
+    }
+
+    thread_local! {
+        static FOUND_TARGET: std::cell::RefCell<Option<HWND>> = const { std::cell::RefCell::new(None) };
+    }
+
+    // The paste target is a SEPARATE process: match the pid recorded at
+    // spawn time, not the caller's own pid.
+    let target_pid = PASTE_TARGET_PID.load(Ordering::SeqCst) as isize;
+    if target_pid == 0 {
+        return None;
+    }
+    FOUND_TARGET.with(|slot| *slot.borrow_mut() = None);
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(target_pid));
+    }
+    FOUND_TARGET.with(|slot| *slot.borrow())
+}
+
+/// (target_hwnd, hwnd_currently_focused_inside_target_thread) for the
+/// paste-target process — shows whether the Edit control actually owns
+/// keyboard focus when the simulated keystrokes arrive.
+pub fn paste_target_focus_info() -> (usize, usize) {
+    use windows::Win32::UI::WindowsAndMessaging::{GetGUIThreadInfo, GUITHREADINFO};
+    unsafe {
+        let Some(hwnd) = find_paste_target_window() else {
+            return (0, 0);
+        };
+        let thread = GetWindowThreadProcessId(hwnd, None);
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        if GetGUIThreadInfo(thread, &mut info).is_ok() {
+            (hwnd.0 as usize, info.hwndFocus.0 as usize)
+        } else {
+            (hwnd.0 as usize, 0)
+        }
+    }
+}
+
+/// Pid of the spawned `--paste-target` child (matched via EnumWindows).
+static PASTE_TARGET_PID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Launch `self --paste-target`: a tiny native window with an Edit control
+/// that becomes the foreground window, receives the simulated Ctrl+V, and
+/// writes its content to `paste_result_path()` before exiting.
+pub fn spawn_paste_target() -> bool {
+    let exe = match std::env::current_exe() {
+        Ok(e) => e,
+        Err(_) => return false,
+    };
+    match std::process::Command::new(exe).arg("--paste-target").spawn() {
+        Ok(child) => {
+            PASTE_TARGET_PID.store(child.id() as usize, Ordering::SeqCst);
+            true
+        }
+        Err(e) => {
+            eprintln!("[smoke] failed to spawn paste target: {e}");
+            false
+        }
+    }
+}
+
+/// Run the paste-target helper (blocking; own process).
+pub fn run_paste_target() -> i32 {
+    unsafe { paste_target_impl() }
+}
+
+unsafe fn paste_target_impl() -> i32 {
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DispatchMessageW, GetDlgItem, RegisterClassW, SetTimer, TranslateMessage,
+        WINDOW_STYLE, WINDOW_EX_STYLE, WNDCLASSW, WS_BORDER, WS_CHILD, WS_EX_TOPMOST,
+        WS_OVERLAPPEDWINDOW, WS_VISIBLE, CW_USEDEFAULT, ES_AUTOHSCROLL,
+    };
+
+    let class_name = w!("TieZGpuiPasteTarget");
+    let hinstance = GetModuleHandleW(None).unwrap_or_default();
+    let wc = WNDCLASSW {
+        lpfnWndProc: Some(paste_target_wndproc),
+        hInstance: hinstance.into(),
+        lpszClassName: class_name,
+        ..Default::default()
+    };
+    RegisterClassW(&wc);
+
+    let hwnd = CreateWindowExW(
+        WS_EX_TOPMOST,
+        class_name,
+        w!("TieZ GPUI Paste Target"),
+        WS_OVERLAPPEDWINDOW | WS_VISIBLE,
+        CW_USEDEFAULT,
+        CW_USEDEFAULT,
+        420,
+        140,
+        None,
+        None,
+        Some(hinstance.into()),
+        None,
+    )
+    .expect("CreateWindowExW (paste target)");
+
+    // The Edit control the simulated Ctrl+V will land in.
+    CreateWindowExW(
+        WINDOW_EX_STYLE::default(),
+        w!("EDIT"),
+        w!(""),
+        WS_CHILD | WS_VISIBLE | WS_BORDER | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        10,
+        40,
+        390,
+        36,
+        Some(hwnd),
+        Some(HMENU(100 as *mut _)),
+        Some(hinstance.into()),
+        None,
+    )
+    .expect("CreateWindowExW (edit)");
+
+    let _ = ShowWindow(hwnd, SW_RESTORE);
+    // The helper may be spawned from a parent that no longer owns the
+    // foreground (panel auto-hid), so Windows can deny a plain
+    // SetForegroundWindow. Use the AttachThreadInput dance with retries.
+    let _ = SetForegroundWindow(hwnd);
+    for _ in 0..40 {
+        unsafe {
+            if GetForegroundWindow().0 == hwnd.0 {
+                break;
+            }
+            let fg = GetForegroundWindow();
+            let fg_thread = GetWindowThreadProcessId(fg, None);
+            let this_thread = GetWindowThreadProcessId(hwnd, None);
+            if fg_thread != 0 && this_thread != 0 && fg_thread != this_thread {
+                let _ = AttachThreadInput(fg_thread, this_thread, true);
+                let _ = SetForegroundWindow(hwnd);
+                let _ = BringWindowToTop(hwnd);
+                let _ = AttachThreadInput(fg_thread, this_thread, false);
+            } else {
+                let _ = SetForegroundWindow(hwnd);
+                let _ = BringWindowToTop(hwnd);
+            }
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    let edit = GetDlgItem(Some(hwnd), 100).unwrap_or_default();
+    let _ = SetFocus(Some(edit));
+    // Stay alive for the whole smoke paste phase (past(es) land 5-15s after
+    // spawn); EN_CHANGE dumps land the result file immediately, the timer
+    // only covers the nothing-pasted case.
+    SetTimer(Some(hwnd), 1, 15000, None);
+
+    let mut msg = MSG::default();
+    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+        let _ = TranslateMessage(&msg);
+        DispatchMessageW(&msg);
+    }
+    0
+}
+
+unsafe extern "system" fn paste_target_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::UI::Input::KeyboardAndMouse::SetFocus;
+    use windows::Win32::UI::WindowsAndMessaging::{
+        DefWindowProcW, GetDlgItem, GetWindowTextW, PostQuitMessage, WM_ACTIVATE, WM_COMMAND,
+        WM_DESTROY, WM_KEYDOWN, WM_TIMER,
+    };
+
+    const EDIT_ID: i32 = 100;
+    // Handle the simulated Shift+Insert at the TOP-LEVEL window too: focus
+    // within the target may sit on the main window after the panel's
+    // activate/restore cycles, and the paste must still be observable.
+    if msg == WM_KEYDOWN && wparam.0 as u32 == 0x2D /* VK_INSERT */ {
+        let shift_down = unsafe {
+            windows::Win32::UI::Input::KeyboardAndMouse::GetKeyState(
+                windows::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT.0 as i32,
+            ) < 0
+        };
+        if shift_down {
+            if let Some(text) = clipboard_text_now() {
+                let _ = std::fs::write(paste_result_path(), &text);
+                let edit = GetDlgItem(Some(hwnd), EDIT_ID).unwrap_or_default();
+                let mut wide: Vec<u16> = text.encode_utf16().collect();
+                wide.push(0);
+                let _ = windows::Win32::UI::WindowsAndMessaging::SetWindowTextW(
+                    edit,
+                    windows::core::PCWSTR(wide.as_ptr()),
+                );
+            }
+        }
+    }
+    // Re-focus the Edit on every activation: the panel steals and restores
+    // foreground repeatedly, and child focus is not reliably restored
+    // through the AttachThreadInput dance.
+    if msg == WM_ACTIVATE && (wparam.0 & 0xFFFF) != 0 {
+        let edit = GetDlgItem(Some(hwnd), EDIT_ID).unwrap_or_default();
+        let _ = SetFocus(Some(edit));
+    }
+    // WM_COMMAND dump: the Edit content as soon as the simulated paste lands
+    // (the process itself stays alive for later paste steps).
+    let ctrl = (wparam.0 & 0xFFFF) as i32; // LOWORD: control id
+    // Dump on ANY Edit notification (EN_UPDATE 0x0300 / EN_CHANGE 0x0301 /
+    // EN_MAXTEXT …): GetWindowTextW always returns the current content.
+    if msg == WM_COMMAND && ctrl == EDIT_ID {
+        let edit = GetDlgItem(Some(hwnd), EDIT_ID).unwrap_or_default();
+        let mut buf = [0u16; 512];
+        let len = GetWindowTextW(edit, &mut buf);
+        let _ = std::fs::write(
+            paste_result_path(),
+            String::from_utf16_lossy(&buf[..len as usize]),
+        );
+        // fall through to DefWindowProc
+    }
+    if msg == WM_TIMER {
+        let edit = GetDlgItem(Some(hwnd), EDIT_ID).unwrap_or_default();
+        let mut buf = [0u16; 512];
+        let len = GetWindowTextW(edit, &mut buf);
+        let text = String::from_utf16_lossy(&buf[..len as usize]);
+        let _ = std::fs::write(paste_result_path(), &text);
+        PostQuitMessage(0);
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    if msg == WM_DESTROY {
+        let edit = GetDlgItem(Some(hwnd), EDIT_ID).unwrap_or_default();
+        let mut buf = [0u16; 512];
+        let len = GetWindowTextW(edit, &mut buf);
+        let _ = std::fs::write(
+            paste_result_path(),
+            String::from_utf16_lossy(&buf[..len as usize]),
+        );
+        PostQuitMessage(0);
+        return windows::Win32::Foundation::LRESULT(0);
+    }
+    DefWindowProcW(hwnd, msg, wparam, lparam)
+}
+
+/// Clipboard read helper used by the smoke test.
+pub fn clipboard_text_now() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let mut out = None;
+        if let Ok(h) = GetClipboardData(13 /* CF_UNICODETEXT */) {
+            let h = HGLOBAL(h.0);
+            let p = GlobalLock(h) as *const u16;
+            if !p.is_null() {
+                let mut len = 0usize;
+                while *p.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(p, len);
+                out = Some(String::from_utf16_lossy(slice));
+                let _ = GlobalUnlock(h);
+            }
+        }
+        let _ = CloseClipboard();
+        out
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Process memory reporting (working set / private bytes)
+// ---------------------------------------------------------------------------
+
+/// (working set bytes, private bytes). Private bytes come from
+/// PROCESS_MEMORY_COUNTERS_EX.PrivateUsage.
+pub fn memory_usage() -> (u64, u64) {
+    unsafe {
+        let mut pmc = PROCESS_MEMORY_COUNTERS_EX {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            ..Default::default()
+        };
+        let ok = GetProcessMemoryInfo(
+            GetCurrentProcess(),
+            &mut pmc as *mut PROCESS_MEMORY_COUNTERS_EX as *mut _,
+            pmc.cb,
+        )
+        .is_ok();
+        if ok {
+            (pmc.WorkingSetSize as u64, pmc.PrivateUsage as u64)
+        } else {
+            (0, 0)
+        }
+    }
+}
+
+/// Print current memory usage with a tag (used by smoke and startup).
+pub fn log_memory(tag: &str) {
+    let (ws, priv_bytes) = memory_usage();
+    println!(
+        "[memory] {tag}: working_set={ws} bytes ({:.1} MiB), private={priv_bytes} bytes ({:.1} MiB)",
+        ws as f64 / (1024.0 * 1024.0),
+        priv_bytes as f64 / (1024.0 * 1024.0)
+    );
+}
+
+/// Does the OS report light app theme? Reads the Windows personalization
+/// registry value; defaults to dark when unavailable.
+pub fn system_prefers_light() -> bool {
+    unsafe {
+        let mut value: u32 = 0;
+        let mut size = std::mem::size_of::<u32>() as u32;
+        let key = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Themes\\Personalize");
+        let value_name = w!("AppsUseLightTheme");
+        let ok = RegGetValueW(
+            HKEY_CURRENT_USER,
+            key,
+            value_name,
+            RRF_RT_REG_DWORD,
+            None,
+            Some(&mut value as *mut u32 as *mut _),
+            Some(&mut size),
+        )
+        .is_ok();
+        ok && value == 1
+    }
+}
+
+use windows::Win32::UI::Input::KeyboardAndMouse::{MOD_ALT, MOD_CONTROL, MOD_SHIFT, MOD_WIN};
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_parse_roundtrip() {
+        let combo = parse_hotkey("Ctrl+Shift+Space").unwrap();
+        assert_eq!(combo.key, 0x20);
+        assert_eq!(combo.modifiers & MOD_CONTROL.0, MOD_CONTROL.0);
+        assert_eq!(hotkey_label(combo), "Ctrl+Shift+Space");
+
+        let win_v = parse_hotkey("Win+V").unwrap();
+        assert_eq!(win_v.key, 'V' as u32);
+        assert_eq!(hotkey_label(win_v), "Win+V");
+
+        assert!(parse_hotkey("F12").is_some());
+        assert!(parse_hotkey("Bogus+X").is_none());
+        assert!(parse_hotkey("Ctrl++").is_none(), "'+' is not a mapped key name");
+    }
+
+    #[test]
+    fn place_clamps_into_work_area() {
+        let pt = POINT { x: -50_000, y: -50_000 }; // far off-screen → nearest monitor
+        let (x, y, work) = place_near_point(pt, 400, 600);
+        let (wl, wt, wr, wb) = work;
+        assert!(x >= wl && x + 400 <= wr, "x={x} work={work:?}");
+        assert!(y >= wt && y + 600 <= wb, "y={y} work={work:?}");
+    }
+}

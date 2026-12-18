@@ -1,0 +1,274 @@
+//! TieZ GPUI main clipboard panel — stage 2 vertical slice.
+//!
+//! Boots `tiez-core` (real clipboard monitoring + SQLite), renders the main
+//! panel with gpui, and bridges core events / background ops / Win32
+//! integration into one UI message loop.
+//!
+//! Debug & safety flags:
+//! - `--data-dir <path>`   isolated storage (dev/tests/smoke; NEVER touches
+//!                          the production TieZ database)
+//! - `--no-monitor`        skip clipboard listener (offline UI debugging)
+//! - `--hotkey <combo>`    override the toggle hotkey (e.g. "Ctrl+Shift+Space")
+//! - `--smoke`             automated end-to-end verification (forces the
+//!                          Alt+Shift+V fallback hotkey), then exits
+//! - `--paste-target`      internal helper window used by --smoke
+//!
+//! Without `--data-dir`, storage resolves exactly like production TieZ
+//! (`%APPDATA%\com.tiez` + portable/redirect rules via
+//! `tiez_core::startup::resolve_data_dir`).
+
+mod host;
+mod model;
+mod ops;
+mod smoke;
+mod ui;
+
+#[cfg(windows)]
+mod win32;
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use gpui::{
+    App, AppContext as _, Bounds, TitlebarOptions, WindowBounds, WindowKind, WindowOptions, px,
+    size,
+};
+
+#[cfg(windows)]
+use crate::host::{HostShared, PanelHost};
+use tiez_core::Core;
+
+/// Everything the UI loop consumes, from any producer thread.
+pub enum UiMsg {
+    Core(tiez_core::Event),
+    Win(WinEvent),
+    Op(ops::OpReply),
+}
+
+pub enum WinEvent {
+    HotkeyToggle,
+    HotkeyReady { label: String, ok: bool },
+    /// The core hid the panel (paste flow) — sync the model's `visible`.
+    PanelHidden,
+    /// TieZ clears navigation state after a paste.
+    ResetNav,
+}
+
+fn main() {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let arg_value = |name: &str| -> Option<String> {
+        args.iter()
+            .position(|a| a == name)
+            .and_then(|i| args.get(i + 1).cloned())
+    };
+    let data_dir_arg = arg_value("--data-dir");
+    let hotkey_arg = arg_value("--hotkey");
+    let no_monitor = args.iter().any(|a| a == "--no-monitor");
+    let smoke = args.iter().any(|a| a == "--smoke");
+
+    #[cfg(windows)]
+    if args.iter().any(|a| a == "--paste-target") {
+        std::process::exit(win32::run_paste_target());
+    }
+
+    #[cfg(not(windows))]
+    {
+        let _ = (data_dir_arg, hotkey_arg, no_monitor, smoke);
+        eprintln!("tiez-gpui: this panel targets Windows; on this platform only the storage layer (tiez-core) is supported.");
+        std::process::exit(2);
+    }
+
+    #[cfg(windows)]
+    windows_main(data_dir_arg, hotkey_arg, no_monitor, smoke);
+}
+
+#[cfg(windows)]
+fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_monitor: bool, smoke: bool) {
+    // Refuse to run the smoke suite against anything but an isolated dir.
+    if smoke && data_dir_arg.is_none() {
+        eprintln!("--smoke requires --data-dir <temp path> to guarantee isolation from the production TieZ database.");
+        std::process::exit(2);
+    }
+
+    // Tokio runtime with the time driver: the core's paste flow sleeps via
+    // tokio::time, and the GPUI executor provides no Tokio time driver.
+    // Runtime input (builder config) → OnceLock, per global-state rules.
+    let runtime: &'static tokio::runtime::Runtime = {
+        static RUNTIME: std::sync::OnceLock<tokio::runtime::Runtime> = std::sync::OnceLock::new();
+        RUNTIME.get_or_init(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .enable_all()
+                .build()
+                .expect("tokio runtime")
+        })
+    };
+
+    let (ui_tx, ui_rx) = smol::channel::unbounded::<UiMsg>();
+
+    // ------------------------------------------------------------------
+    // Data directory: isolated override or the production resolution chain.
+    // ------------------------------------------------------------------
+    let data_dir: PathBuf = match data_dir_arg {
+        Some(dir) => PathBuf::from(dir),
+        None => {
+            let base = std::env::var_os("APPDATA")
+                .map(PathBuf::from)
+                .unwrap_or_else(|| PathBuf::from("."))
+                .join("com.tiez");
+            // Legacy-directory confirmation without a GUI dialog: never
+            // block startup; keep the legacy dir untouched and use the
+            // default one (logged loudly). Stage 3B adds the real dialog.
+            startup::resolve_data_dir(&base, &|legacy, default| {
+                eprintln!(
+                    "[startup] legacy data dir conflict: legacy={} default={} -> choosing default (legacy data left untouched)",
+                    legacy.display(),
+                    default.display()
+                );
+                false
+            })
+            .expect("resolve data dir")
+        }
+    };
+
+    // ------------------------------------------------------------------
+    // Core + host
+    // ------------------------------------------------------------------
+    let shared = Arc::new(HostShared::new());
+    let host = Arc::new(PanelHost::new(ui_tx.clone(), shared.clone()));
+    let core = Core::open(data_dir.clone(), host).expect("open tiez-core");
+    println!(
+        "[startup] data dir: {} (smoke={smoke}, no_monitor={no_monitor})",
+        data_dir.display()
+    );
+
+    // Settings snapshot before the window exists (sync DB read at boot).
+    let settings = tiez_core::services::settings::get_settings(&core.db).unwrap_or_default();
+    let color_mode = settings.get("app.color_mode").cloned().unwrap_or_else(|| "system".into());
+    let start_light = match color_mode.as_str() {
+        "light" => true,
+        "dark" => false,
+        _ => win32::system_prefers_light(),
+    };
+    let start_pinned = settings.get("app.window_pinned").map(|v| v == "true").unwrap_or(false);
+    let hotkey_setting = settings.get("app.hotkey").cloned();
+    let width = settings
+        .get("app.window_width")
+        .and_then(|v| v.parse::<u32>().ok())
+        .map(|v| (v as f32).clamp(360., 900.))
+        .unwrap_or(420.);
+    let height = settings
+        .get("app.window_height")
+        .and_then(|v| v.parse::<u32>().ok())
+        .map(|v| (v as f32).clamp(480., 1200.))
+        .unwrap_or(640.);
+
+    // Hotkey: CLI > app.hotkey setting > Alt+Shift+V fallback. Smoke forces
+    // the fallback so the injected chord always matches the registered one.
+    let fallback = win32::parse_hotkey("Alt+Shift+V").expect("fallback hotkey");
+    let combo = if smoke {
+        fallback
+    } else {
+        win32::resolve_hotkey(hotkey_arg.as_deref(), hotkey_setting.as_deref())
+    };
+    win32::spawn_integration(combo, fallback, ui_tx.clone());
+
+    // Ops worker thread owns all core DB access; paste runs on Tokio.
+    let (ops_tx, ops_rx) = ops::channel();
+    ops::spawn_worker(core.clone(), ops_rx, ui_tx.clone(), runtime);
+
+    win32::log_memory("startup");
+
+    gpui_platform::application().run(move |cx: &mut App| {
+        gpui_component::init(cx);
+        model::install_keybindings(cx);
+
+        let options = WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds {
+                origin: gpui::Point::default(),
+                size: size(px(width), px(height)),
+            })),
+            titlebar: Some(TitlebarOptions {
+                title: Some("TieZ GPUI".into()),
+                appears_transparent: true,
+                traffic_light_position: None,
+            }),
+            focus: true,
+            show: false, // shown via show_panel near the cursor
+            kind: WindowKind::PopUp,
+            is_movable: true,
+            is_resizable: true,
+            window_min_size: Some(size(px(320.), px(360.))),
+            ..WindowOptions::default()
+        };
+
+        let config = model::PanelConfig {
+            light: start_light,
+            pinned: start_pinned,
+            hotkey_label: win32::hotkey_label(combo),
+            data_dir: data_dir.display().to_string(),
+            width,
+            height,
+            smoke,
+        };
+
+        cx.spawn(async move |cx| {
+            let opened = cx
+                .open_window(options, move |window, cx| {
+                    let input = cx.new(|cx| {
+                        gpui_component::input::InputState::new(window, cx)
+                            .placeholder("搜索剪贴板 / search…")
+                    });
+                    cx.new(|cx| {
+                        model::PanelModel::new(
+                            window,
+                            cx,
+                            config,
+                            shared.clone(),
+                            ops_tx.clone(),
+                            input,
+                        )
+                    })
+                })
+                .await;
+            let handle = match opened {
+                Ok(h) => h,
+                Err(e) => {
+                    log::error!("open_window failed: {e}");
+                    return;
+                }
+            };
+
+            // Window callbacks are installed; safe to start the native
+            // clipboard listener + foreground tracker (once per process).
+            if !no_monitor {
+                core.start_monitoring();
+                println!("[startup] clipboard monitoring started");
+            } else {
+                println!("[startup] --no-monitor: clipboard listener disabled");
+            }
+
+            #[cfg(windows)]
+            if smoke {
+                let smoke_handle = handle.clone();
+                cx.spawn(async move |cx| smoke::run(smoke_handle, cx).await).detach();
+            }
+            #[cfg(not(windows))]
+            let _ = smoke;
+
+            // Single UI bridge loop: core events, Win32 integration events
+            // and op replies all funnel through here.
+            while let Ok(msg) = ui_rx.recv().await {
+                let dispatch = handle.update(cx, |model, window, cx| {
+                    model.handle_ui_msg(msg, window, cx);
+                });
+                if dispatch.is_err() {
+                    break; // window closed
+                }
+            }
+        })
+        .detach();
+    });
+}
+
+// Re-export for the handoff docs: the startup helper comes from tiez-core.
+use tiez_core::startup;

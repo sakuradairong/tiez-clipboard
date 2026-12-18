@@ -1,0 +1,42 @@
+[package]
+name = "tiez-gpui"
+version = "0.2.0"
+edition = "2021"
+description = "TieZ GPUI main clipboard panel (stage 2 vertical slice), powered by tiez-core"
+publish = false
+
+[[bin]]
+name = "tiez-gpui"
+path = "src/main.rs"
+
+[dependencies]
+tiez-core = { path = "../tiez-core" }
+tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+base64 = "0.22"
+gpui = "0.3"
+gpui_platform = "0.3"
+gpui-component = "1"
+raw-window-handle = "0.6"
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
+smol = "2"
+smallvec = "1"
+log = "0.4"
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_UI_Accessibility",
+    "Win32_System_DataExchange",
+    "Win32_System_Memory",
+    "Win32_System_Threading",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Registry",
+    "Win32_Graphics_Gdi",
+] }
+
+[profile.release]
+lto = false
+codegen-units = 16
+strip = true
