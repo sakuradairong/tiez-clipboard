@@ -556,7 +556,6 @@ impl Render for SettingsModel {
 
         let mut root = v_flex()
             .id("settings-root")
-            .window_control_area(gpui::WindowControlArea::Drag)
             .track_focus(&self.focus_handle)
             .w_full().flex_1().min_h_0()
             .bg(cx.theme().background)
@@ -716,7 +715,7 @@ impl Render for SettingsModel {
                 .child(div().text_size(px(11.)).child(SharedString::from(self.data_dir.replace('\\', "\\\u{200b}"))))
                 .child(section_title("备份与恢复"))
                 .child(div().text_size(px(12.)).child("填写完整备份文件路径。创建备份使用新文件名；恢复会在下次启动替换当前数据，先保留自己的备份。备份可能包含私人记录，请妥善保存。"))
-                .child(div().occlude().capture_any_mouse_down(cx.listener(|_, e: &gpui::MouseDownEvent, window, _| {
+                .child(div().block_mouse_except_scroll().capture_any_mouse_down(cx.listener(|_, e: &gpui::MouseDownEvent, window, _| {
                     #[cfg(windows)]
                     if e.button == gpui::MouseButton::Left {
                         if let Some(hwnd) = crate::model::hwnd_of(window) { crate::win32::activate_panel(crate::win32::HWND(hwnd as *mut _)); }
@@ -789,7 +788,7 @@ impl SettingsModel {
             row = row.child(
                 div()
                     .id(SharedString::from(format!("theme-{}", meta.id)))
-                    .occlude().cursor_pointer()
+                    .block_mouse_except_scroll().cursor_pointer()
                     .px_2()
                     .py_1()
                     .rounded(px(6.))
@@ -825,7 +824,7 @@ impl SettingsModel {
             row = row.child(
                 div()
                     .id(SharedString::from(format!("mode-{mode}")))
-                    .occlude().cursor_pointer()
+                    .block_mouse_except_scroll().cursor_pointer()
                     .px_2()
                     .py_1()
                     .rounded(px(6.))
@@ -863,7 +862,7 @@ impl SettingsModel {
         let border = cx.theme().border;
         h_flex()
             .id(SharedString::from(format!("toggle-{key}")))
-            .occlude().cursor_pointer()
+            .block_mouse_except_scroll().cursor_pointer()
             .w_full().items_center().gap_2()
             .justify_between()
             .py_1()
@@ -1022,7 +1021,7 @@ impl SettingsModel {
                     .child(
                         div()
                             .id("bg-pick")
-                            .occlude().cursor_pointer()
+                            .block_mouse_except_scroll().cursor_pointer()
                             .px_2()
                             .py_0p5()
                             .rounded(px(6.))
@@ -1040,7 +1039,7 @@ impl SettingsModel {
                         row.child(
                             div()
                                 .id("bg-clear")
-                                .occlude().cursor_pointer()
+                                .block_mouse_except_scroll().cursor_pointer()
                                 .px_2()
                                 .py_0p5()
                                 .rounded(px(6.))
@@ -1163,7 +1162,7 @@ impl SettingsModel {
                     .bg(cx.theme().input)
                     .px_1()
                     .flex_1().min_w(px(140.))
-                    .occlude().capture_any_mouse_down(|event, window, _| {
+                    .block_mouse_except_scroll().capture_any_mouse_down(|event, window, _| {
                         if event.button == gpui::MouseButton::Left {
                             if let Some(hwnd) = crate::model::hwnd_of(window) { crate::win32::activate_panel(crate::win32::HWND(hwnd as *mut _)); }
                         }
@@ -1172,7 +1171,7 @@ impl SettingsModel {
             .child(
                 div()
                     .id("accent-apply")
-                    .occlude().cursor_pointer()
+                    .block_mouse_except_scroll().cursor_pointer()
                     .px_2()
                     .py_0p5()
                     .rounded(px(6.))
@@ -1189,7 +1188,7 @@ impl SettingsModel {
             .child(
                 div()
                     .id("accent-clear")
-                    .occlude().cursor_pointer()
+                    .block_mouse_except_scroll().cursor_pointer()
                     .px_2()
                     .py_0p5()
                     .rounded(px(6.))
@@ -1206,7 +1205,7 @@ impl SettingsModel {
                 // Old "恢复主题默认": drop the whole customization override.
                 div()
                     .id("customization-reset")
-                    .occlude().cursor_pointer()
+                    .block_mouse_except_scroll().cursor_pointer()
                     .px_2()
                     .py_0p5()
                     .rounded(px(6.))
@@ -1247,7 +1246,7 @@ impl SettingsModel {
                         .bg(cx.theme().input)
                         .px_1()
                         .flex_1().min_w(px(140.))
-                        .occlude().capture_any_mouse_down(|event, window, _| {
+                        .block_mouse_except_scroll().capture_any_mouse_down(|event, window, _| {
                             if event.button == gpui::MouseButton::Left {
                                 if let Some(hwnd) = crate::model::hwnd_of(window) { crate::win32::activate_panel(crate::win32::HWND(hwnd as *mut _)); }
                             }
@@ -1256,7 +1255,7 @@ impl SettingsModel {
                 .child(
                     div()
                         .id("preset-save")
-                        .occlude().cursor_pointer()
+                        .block_mouse_except_scroll().cursor_pointer()
                         .px_2()
                         .py_0p5()
                         .rounded(px(6.))
@@ -1307,7 +1306,7 @@ impl SettingsModel {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("preset-apply-{id}")))
-                                    .occlude().cursor_pointer()
+                                    .block_mouse_except_scroll().cursor_pointer()
                                     .px_2()
                                     .py_0p5()
                                     .rounded(px(6.))
@@ -1324,7 +1323,7 @@ impl SettingsModel {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("preset-del-{id_for_delete}")))
-                                    .occlude().cursor_pointer()
+                                    .block_mouse_except_scroll().cursor_pointer()
                                     .px_2()
                                     .py_0p5()
                                     .rounded(px(6.))
@@ -1353,7 +1352,7 @@ fn stepper_btn(
 ) -> AnyElement {
     div()
         .id(SharedString::from(id))
-        .occlude().cursor_pointer()
+        .block_mouse_except_scroll().cursor_pointer()
         .w(px(22.))
         .h(px(20.))
         .flex()
@@ -1382,20 +1381,24 @@ fn section_title(title: &'static str) -> AnyElement {
 fn nav_card(id: &'static str, title: &'static str, detail: &'static str,
     listener: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
     cx: &Context<SettingsModel>) -> AnyElement {
-    ui::keyboard_button(h_flex().id(id).w_full().flex_none().min_h(px(if detail.is_empty() { 44. } else { 78. })).px_3().py_2().gap_2()
+    ui::keyboard_button(h_flex().id(id).relative().w_full().flex_none().min_h(px(if detail.is_empty() { 44. } else { 78. })).px_3().py_2().gap_2()
         .items_center().rounded(px(10.)).bg(cx.theme().secondary)
-        .border_1().border_color(cx.theme().border.opacity(0.5)).occlude().cursor_pointer()
+        .border_1().border_color(cx.theme().border.opacity(0.5)).block_mouse_except_scroll().cursor_pointer()
         .hover(|s| s.bg(cx.theme().secondary_hover)), cx.theme().accent, listener)
         .child(v_flex().flex_1().min_w_0().gap_1()
             .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
             .when(!detail.is_empty(), |d| d.child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).child(detail))))
-        .child(div().flex_none().child("›")).into_any_element()
+        .child(div().flex_none().child("›"))
+        // The gap is its own caption region. The scroll container itself
+        // stays a client region so controls can pass wheel events through.
+        .child(div().id("settings-gap-drag").absolute().left_0().right_0().bottom(px(-10.)).h(px(10.))
+            .window_control_area(gpui::WindowControlArea::Drag)).into_any_element()
 }
 
 fn footer_button(id: &'static str, icon: &'static str, title: &'static str,
     listener: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
     cx: &Context<SettingsModel>) -> AnyElement {
-    ui::keyboard_button(h_flex().id(id).flex_none().h(px(40.)).px_3().gap_2().items_center().occlude()
+    ui::keyboard_button(h_flex().id(id).flex_none().h(px(40.)).px_3().gap_2().items_center().block_mouse_except_scroll()
         .rounded(px(10.)).bg(cx.theme().secondary).border_1().border_color(cx.theme().border.opacity(0.5)).cursor_pointer()
         .hover(|s| s.bg(cx.theme().secondary_hover)), cx.theme().accent, listener)
         .child(gpui::svg().path(SharedString::from(format!("ui/{icon}.svg"))).size(px(16.)).text_color(cx.theme().foreground))
