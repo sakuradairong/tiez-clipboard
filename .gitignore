@@ -1,23 +1,19 @@
 # Environment files
 .env
 .env.*
-!.env.example
 
-# Node / frontend
-node_modules/
+# Local build output
 dist/
 
-# Tauri / Rust build outputs
-src-tauri/target/
+# Rust build outputs
 crates/tiez-core/target/
+crates/tiez-gpui/target/
 target-codex-*/
 
-# Tauri signer keys (PRIVATE)
+# Signing material (PRIVATE)
 signer.key
 signer.key.pub
 .tauri/
-src-tauri/signer.key
-src-tauri/signer.key.pub
 
 # Local builds
 *.exe

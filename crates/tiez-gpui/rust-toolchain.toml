@@ -1,4 +1,3 @@
 [toolchain]
-# The GPUI stack requires a newer rustc than the repository root (1.88.0).
-# This pin is local to crates/tiez-gpui and never affects src-tauri.
+# Keep aligned with the repository toolchain used for native packaging.
 channel = "1.100.1"

@@ -19,22 +19,35 @@ Large feature work is welcome, but please discuss it in an issue first so it doe
 
 ### Prerequisites
 
-- Node.js LTS
-- Rust stable toolchain
-- Tauri 2 prerequisites for your platform
+- Windows x64 and PowerShell 7
+- Rust 1.100.1 (`x86_64-pc-windows-msvc`)
+- Visual Studio 2022 Build Tools: C++ desktop tools and Windows SDK
+- Unicode NSIS 3 for packaging (standard includes and System plugin)
 
 ### Local development
 
-```bash
-npm install
-npm run tauri:dev
+```powershell
+./scripts/build-windows.ps1
 ```
+
+The GPUI host and shared core are separate Cargo projects under `crates/`, with
+committed lockfiles. The build script uses `--locked`. It does not launch the app
+or installer. The former Node/React/Tauri host is absent on this branch.
 
 ### Build check
 
-```bash
-npm run build
+```powershell
+./scripts/build-windows.ps1 -Package -MakeNsis 'C:\path\to\NSIS\makensis.exe'
 ```
+
+See [upgrade/rollback instructions](docs/GPUI-UPGRADE.md) and
+[stage 4 evidence](docs/stage4-gpui-packaging-report.md). This stage permits only
+static inspection, normal compilation and local packaging: do not run tests,
+smoke suites, hashes, GitNexus/hooks, applications or installers, access real
+user data/services, change system settings, sign or publish. Commits must use
+command-level `git -c core.hooksPath=NUL`; do not change global Git settings.
+Both update-policy confirmations stay false until key ownership and release
+acceptance are established. The release workflow deliberately refuses publishing.
 
 ## Pull request guidelines
 
@@ -44,7 +57,7 @@ Before opening a PR:
 
 1. Make sure the change has a clear purpose.
 2. Keep the diff as small as reasonably possible.
-3. Run the most relevant validation you can on your platform.
+3. Record the allowed build/static evidence and distinguish it from runtime acceptance.
 4. Update docs when behavior, setup, or release expectations change.
 5. Add a changelog entry when the change affects users or contributors.
 

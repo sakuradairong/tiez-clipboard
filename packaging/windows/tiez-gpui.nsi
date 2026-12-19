@@ -1,0 +1,240 @@
+; Independent, per-user GPUI package. Never invoke the legacy uninstaller:
+; its old hooks can kill processes or change Windows Clipboard settings.
+Unicode true
+ManifestDPIAware true
+RequestExecutionLevel user
+SetCompressor /SOLID lzma
+!include "MUI2.nsh"
+!include "FileFunc.nsh"
+!include "LogicLib.nsh"
+!include "x64.nsh"
+
+!define PRODUCT "TieZ GPUI"
+!define KEY "Software\TieZ\GPUI"
+!define UNINSTALL_KEY "Software\Microsoft\Windows\CurrentVersion\Uninstall\TieZ GPUI"
+Name "${PRODUCT} ${VERSION}"
+OutFile "${OUTPUT}"
+InstallDir "$LOCALAPPDATA\Programs\TieZ GPUI"
+InstallDirRegKey HKCU "${KEY}" "InstallDir"
+Icon "${REPO}\assets\icons\icon.ico"
+UninstallIcon "${REPO}\assets\icons\icon.ico"
+VIProductVersion "${VERSION}.0"
+VIAddVersionKey /LANG=1033 "ProductName" "${PRODUCT}"
+VIAddVersionKey /LANG=1033 "FileDescription" "TieZ GPUI offline installer (unsigned)"
+VIAddVersionKey /LANG=1033 "FileVersion" "${VERSION}"
+VIAddVersionKey /LANG=1033 "LegalCopyright" "TieZ contributors; GPL-3.0"
+
+Var Parameters
+Var UpdateMode
+Var ParentPid
+Var RestartArgs
+Var InstanceMutex
+Var SetupMutex
+
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_LICENSE "${REPO}\LICENSE"
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+; Normal installs never launch the app. Update mode restarts only after success.
+!insertmacro MUI_PAGE_FINISH
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+!insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_LANGUAGE "SimpChinese"
+
+!macro CheckLegacy NAME
+  System::Call 'kernel32::OpenMutexW(i 0x100000, i 0, w "${NAME}") p.r0 ?e'
+  Pop $1
+  ${If} $0 P<> 0
+    System::Call 'kernel32::CloseHandle(p r0)'
+    MessageBox MB_ICONSTOP "Exit the legacy TieZ host from its tray menu before installing GPUI."
+    Abort
+  ${ElseIf} $1 != 2
+    MessageBox MB_ICONSTOP "Cannot establish that the legacy TieZ host is closed."
+    Abort
+  ${EndIf}
+!macroend
+
+Function .onInit
+  SetShellVarContext current
+  ${IfNot} ${RunningX64}
+    MessageBox MB_ICONSTOP "This package requires 64-bit Windows."
+    Abort
+  ${EndIf}
+  IfSilent 0 +3
+    MessageBox MB_ICONSTOP "Silent installation is disabled for this unsigned package."
+    Abort
+  StrCpy $UpdateMode 0
+  ${GetParameters} $Parameters
+  ClearErrors
+  ${GetOptions} $Parameters "/UPDATE" $0
+  ${IfNot} ${Errors}
+    StrCpy $UpdateMode 1
+    ${GetOptions} $Parameters "/PARENT_PID=" $ParentPid
+    ${GetOptions} $Parameters "/ARGS " $RestartArgs
+    ${If} $ParentPid == ""
+    ${OrIf} $RestartArgs == ""
+      MessageBox MB_ICONSTOP "Incomplete GPUI update handoff."
+      Abort
+    ${EndIf}
+    ; The launcher keeps /ARGS last. Parse the *whole* remainder, preserving
+    ; slash-containing data paths and Windows command-line quotes.
+    StrLen $1 $Parameters
+    StrCpy $2 0
+    find_args:
+      StrCpy $0 $Parameters 6 $2
+      ${If} $0 == "/ARGS "
+        IntOp $2 $2 + 6
+        StrCpy $RestartArgs $Parameters "" $2
+        Goto args_found
+      ${EndIf}
+      IntOp $2 $2 + 1
+      ${If} $2 < $1
+        Goto find_args
+      ${EndIf}
+      Abort
+    args_found:
+    StrCpy $0 $RestartArgs 13
+    ${If} $0 != '$\"--data-dir$\" '
+      MessageBox MB_ICONSTOP "Only an explicit data directory may be passed to the restart."
+      Abort
+    ${EndIf}
+    ; OpenProcess SYNCHRONIZE: no termination, no writes to the parent.
+    System::Call 'kernel32::OpenProcess(i 0x100000, i 0, i $ParentPid) p.r0'
+    ${If} $0 P<> 0
+      System::Call 'kernel32::WaitForSingleObject(p r0, i 15000) i.r1'
+      System::Call 'kernel32::CloseHandle(p r0)'
+      ${If} $1 != 0
+        MessageBox MB_ICONSTOP "The GPUI host has not exited. Installation was cancelled."
+        Abort
+      ${EndIf}
+    ${Else}
+      ; Only ERROR_INVALID_PARAMETER (already exited PID) is acceptable.
+      System::Call 'kernel32::GetLastError() i.r1'
+      ${If} $1 != 87
+        MessageBox MB_ICONSTOP "Cannot confirm that the previous GPUI host exited."
+        Abort
+      ${EndIf}
+    ${EndIf}
+  ${EndIf}
+  System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\TieZ.GPUI.Setup") p.r0 ?e'
+  Pop $1
+  StrCpy $SetupMutex $0
+  ${If} $0 P= 0
+  ${OrIf} $1 == 183
+    MessageBox MB_ICONSTOP "Another GPUI installer is active."
+    Abort
+  ${EndIf}
+  System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\TieZ.GPUI.Instance") p.r0 ?e'
+  Pop $1
+  StrCpy $InstanceMutex $0
+  ${If} $0 P= 0
+  ${OrIf} $1 == 183
+    MessageBox MB_ICONSTOP "Exit TieZ GPUI from its tray menu before installing. No process will be killed."
+    Abort
+  ${EndIf}
+  ; Refuse a live legacy host. We do not uninstall it or touch its settings.
+  !insertmacro CheckLegacy "com.tiez-sim"
+  !insertmacro CheckLegacy "com.tiez.app-sim"
+FunctionEnd
+
+Section "TieZ GPUI" SEC_MAIN
+  ; Fixed separate product directory. Do not overlay an old TieZ install.
+  ${If} ${FileExists} "$INSTDIR\TieZ.exe"
+  ${OrIf} ${FileExists} "$INSTDIR\tiez-app.exe"
+    MessageBox MB_ICONSTOP "Choose a separate GPUI directory. Legacy installations are kept for rollback."
+    Abort
+  ${EndIf}
+  SetOutPath "$INSTDIR"
+  ClearErrors
+  File /oname=tiez-gpui.new.exe "${APP_EXE}"
+  ${If} ${Errors}
+    Abort "Unable to stage the GPUI executable."
+  ${EndIf}
+  CreateDirectory "$INSTDIR\rollback"
+  ${If} ${FileExists} "$INSTDIR\tiez-gpui.exe"
+    ; Keep the most recent GPUI executable for manual binary rollback.
+    Delete "$INSTDIR\rollback\tiez-gpui.previous.exe"
+    ClearErrors
+    Rename "$INSTDIR\tiez-gpui.exe" "$INSTDIR\rollback\tiez-gpui.previous.exe"
+    ${If} ${Errors}
+      Delete "$INSTDIR\tiez-gpui.new.exe"
+      Abort "Unable to preserve the previous executable; no upgrade was applied."
+    ${EndIf}
+  ${EndIf}
+  ClearErrors
+  Rename "$INSTDIR\tiez-gpui.new.exe" "$INSTDIR\tiez-gpui.exe"
+  ${If} ${Errors}
+    Rename "$INSTDIR\rollback\tiez-gpui.previous.exe" "$INSTDIR\tiez-gpui.exe"
+    Abort "Unable to activate the new executable."
+  ${EndIf}
+  File "${REPO}\LICENSE"
+  File "${REPO}\THIRD-PARTY-NOTICES.md"
+  File /oname=UPGRADE.md "${REPO}\docs\GPUI-UPGRADE.md"
+  File /oname=DEPENDENCY-LICENSES.txt "${DEPENDENCY_LICENSES}"
+  WriteUninstaller "$INSTDIR\uninstall.exe"
+  WriteRegStr HKCU "${KEY}" "InstallDir" "$INSTDIR"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${PRODUCT}"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayVersion" "${VERSION}"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${UNINSTALL_KEY}" "UninstallString" '$\"$INSTDIR\uninstall.exe$\"'
+  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoModify" 1
+  WriteRegDWORD HKCU "${UNINSTALL_KEY}" "NoRepair" 1
+  CreateDirectory "$SMPROGRAMS\TieZ GPUI"
+  CreateShortcut "$SMPROGRAMS\TieZ GPUI\TieZ GPUI.lnk" "$INSTDIR\tiez-gpui.exe"
+  CreateShortcut "$SMPROGRAMS\TieZ GPUI\Uninstall.lnk" "$INSTDIR\uninstall.exe"
+  ; No data copy, schema edit, legacy auto-start edit, Clipboard policy edit,
+  ; service, elevation, network access, signer or automatic normal launch.
+SectionEnd
+
+Function .onInstSuccess
+  ${If} $UpdateMode == 1
+    System::Call 'kernel32::CloseHandle(p $InstanceMutex)'
+    StrCpy $InstanceMutex 0
+    ClearErrors
+    Exec '$\"$INSTDIR\tiez-gpui.exe$\" $RestartArgs'
+    ${If} ${Errors}
+      MessageBox MB_ICONEXCLAMATION "Installation finished; restart GPUI manually with the same --data-dir."
+    ${EndIf}
+  ${EndIf}
+FunctionEnd
+
+Function un.onInit
+  SetShellVarContext current
+  System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\TieZ.GPUI.Instance") p.r0 ?e'
+  Pop $1
+  ${If} $0 P= 0
+  ${OrIf} $1 == 183
+    MessageBox MB_ICONSTOP "Exit TieZ GPUI from the tray before uninstalling."
+    Abort
+  ${EndIf}
+  ; Keep the handle until the uninstaller process exits.
+FunctionEnd
+
+Section "Uninstall"
+  ; Remove only known package files. Never recursively remove $INSTDIR.
+  Delete "$INSTDIR\tiez-gpui.exe"
+  Delete "$INSTDIR\LICENSE"
+  Delete "$INSTDIR\THIRD-PARTY-NOTICES.md"
+  Delete "$INSTDIR\DEPENDENCY-LICENSES.txt"
+  Delete "$INSTDIR\UPGRADE.md"
+  Delete "$INSTDIR\uninstall.exe"
+  Delete "$SMPROGRAMS\TieZ GPUI\TieZ GPUI.lnk"
+  Delete "$SMPROGRAMS\TieZ GPUI\Uninstall.lnk"
+  RMDir "$SMPROGRAMS\TieZ GPUI"
+  ; Preserve a changed/foreign Run value. Legacy Run values are never touched.
+  ReadRegStr $0 HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TieZ GPUI"
+  StrLen $1 '$\"$INSTDIR\tiez-gpui.exe$\" --minimized'
+  StrCpy $2 $0 $1
+  ${If} $2 == '$\"$INSTDIR\tiez-gpui.exe$\" --minimized'
+    StrCpy $2 $0 1 $1
+    ${If} $2 == ""
+    ${OrIf} $2 == " "
+      DeleteRegValue HKCU "Software\Microsoft\Windows\CurrentVersion\Run" "TieZ GPUI"
+    ${EndIf}
+  ${EndIf}
+  DeleteRegKey HKCU "${UNINSTALL_KEY}"
+  DeleteRegKey HKCU "${KEY}"
+  ; rollback/, data/, custom paths and unknown files are intentionally retained.
+  RMDir "$INSTDIR"
+SectionEnd

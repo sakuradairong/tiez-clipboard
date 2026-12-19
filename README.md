@@ -1,102 +1,53 @@
-<div align="center">
-  <img src="docs/images/icon-512x512.png" alt="TieZ icon" width="128" />
-  <h1>TieZ</h1>
-  <p>A fast, local-first clipboard manager for Windows, Linux, and macOS.</p>
-  <p>
-    <img src="https://img.shields.io/badge/status-community%20maintained-4CAF50" alt="Community maintained" />
-    <a href="https://www.gnu.org/licenses/gpl-3.0"><img src="https://img.shields.io/badge/license-GPL--3.0-FF9800" alt="GPL-3.0 license" /></a>
-    <img src="https://img.shields.io/badge/platform-Windows%20%7C%20Linux%20%7C%20macOS-f44336" alt="Windows, Linux, and macOS" />
-    <img src="https://img.shields.io/badge/stack-Tauri%202%20%7C%20React%20%7C%20Rust-2196F3" alt="Tauri 2, React, and Rust" />
-  </p>
-  <p>
-    <a href="./README.md">English</a> | <a href="./README.zh-CN.md">简体中文</a>
-  </p>
-  <p>
-    <a href="../../releases"><strong>Download</strong></a>
-    · <a href="./CHANGELOG.md">Changelog</a>
-    · <a href="./CONTRIBUTING.md">Contributing</a>
-  </p>
-</div>
+# TieZ GPUI
 
----
+[简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
-TieZ keeps frequently used clipboard content close at hand without moving your history into a hosted service. It captures common clipboard formats, makes them searchable, and provides focused workflows for organizing, syncing, and pasting content.
+TieZ is a community-maintained, local-first clipboard manager. This branch uses
+GPUI and the shared Rust `tiez-core` on **Windows x64**. The former React/Tauri
+host and its Node/Vite/WebView2 build chain have been removed on this branch.
+Linux and macOS application packages are not supported here.
 
-## Highlights
+The native host includes clipboard history, search, tags, pinning, paste actions,
+settings and preview windows, tray controls, themes, WebDAV/HTTP sync, LAN transfer,
+emoji and OCR. These are source capabilities, not a claim of release acceptance.
+See the [stage 3 integration report](docs/stage3-integration-report.md) and
+[stage 4 packaging report](docs/stage4-gpui-packaging-report.md) for limitations.
+Native transparent materials, store-theme rendering and rich HTML preview remain
+limited. MQTT and other legacy-only integrations were not ported to GPUI.
 
-| Area | Capabilities |
-| :--- | :--- |
-| **Capture and paste** | Text, rich HTML, images, files, clipboard history, quick paste, and sequential paste |
-| **Organize and find** | Full-text search, source filtering, pinned items, multi-color tags, and configurable cleanup rules |
-| **Sync and transfer** | WebDAV history sync, MQTT connectivity, and LAN content or file transfer |
-| **Productivity** | Emoji library, external-editor round trips, QR-code recognition, and global shortcuts |
-| **Privacy** | Local-first storage and automatic masking of sensitive preview content |
-| **Desktop experience** | Edge docking, light and dark modes, and four visual themes |
+## Build locally
 
-## Theme Preview
+Use Windows x64, Visual Studio 2022 Build Tools (C++ desktop/MSVC and Windows SDK),
+Rust **1.100.1** (`x86_64-pc-windows-msvc`), and PowerShell 7. Packaging additionally
+needs Unicode NSIS 3 with the bundled `System` plugin and standard includes.
+Node.js, Tauri CLI, WebView2 SDK/runtime and private signing keys are not needed.
+Rust dependencies must already be cached for an offline build.
+The explicit MSVC target uses static CRT linking from `.cargo/config.toml`.
+Runtime graphics/ICU/Windows APIs still depend on the operating system; supported
+Windows 10/11 versions and GPU behavior require separate runtime acceptance.
 
-<div align="center">
-  <table>
-    <tr>
-      <td align="center"><b>Frosted Glass</b><br><img src="docs/images/毛玻璃.png" alt="Frosted Glass theme" width="220" /></td>
-      <td align="center"><b>Notebook</b><br><img src="docs/images/书.png" alt="Notebook theme" width="220" /></td>
-      <td align="center"><b>Sticky Note</b><br><img src="docs/images/便利贴.png" alt="Sticky Note theme" width="220" /></td>
-      <td align="center"><b>3D</b><br><img src="docs/images/3d.png" alt="3D theme" width="220" /></td>
-    </tr>
-  </table>
-</div>
-
-## Install
-
-Download the latest build from the [Releases page](../../releases), then choose the package for your platform.
-
-| Platform | Requirement | Packages |
-| :--- | :--- | :--- |
-| **Windows** | Windows 10 or 11, x64 | NSIS `.exe`, MSI `.msi` |
-| **Linux** | Ubuntu 22.04 or a compatible x64 desktop | DEB `.deb`, AppImage |
-| **macOS** | macOS 11+, Apple Silicon or Intel | DMG `.dmg` |
-
-### Platform Notes
-
-- **Linux clipboard capture:** Supports X11/XWayland and Wayland compositors that implement the data-control protocol.
-- **Linux automatic paste:** Uses `xdotool` on X11 or `wtype` on Wayland. If neither is available, TieZ leaves the requested content on the clipboard for manual paste.
-- **macOS permissions:** Clipboard history and automatic paste may require Pasteboard and Accessibility access in System Settings.
-- **macOS distribution:** Current builds are not signed or notarized with an Apple Developer certificate, so Gatekeeper may require manual approval on first launch.
-- **OCR:** System OCR uses Windows Runtime and is available on Windows only. QR-code recognition is cross-platform.
-- **Portable builds:** A portable ZIP is not currently published.
-
-## Development
-
-Install [Node.js LTS](https://nodejs.org/), the [Rust toolchain](https://www.rust-lang.org/tools/install), and the [Tauri 2 prerequisites](https://v2.tauri.app/start/prerequisites/) for your platform.
-
-```bash
-npm install
-npm run tauri:dev
+```powershell
+./scripts/build-windows.ps1
+./scripts/build-windows.ps1 -Package -MakeNsis 'C:\path\to\NSIS\makensis.exe'
 ```
 
-Run the main validation commands before submitting a change:
+These commands compile and optionally package; they do not run the application,
+installer, tests, hashes or signing tools. Outputs are in `artifacts/windows/`.
+Version comes from `crates/tiez-gpui/Cargo.toml` and its lockfile. The installed
+application is `tiez-gpui.exe`; the NSIS product and uninstall entry are **TieZ GPUI**.
+The generated dependency license bundle accompanies the installer.
 
-```bash
-npm test
-npm run build
-npm run test:rust
-```
+## Upgrade and rollback
 
-See [CONTRIBUTING.md](./CONTRIBUTING.md) for contribution scope and pull request guidance.
+Read [GPUI upgrade instructions](docs/GPUI-UPGRADE.md) before switching a real
+installation. Exit legacy TieZ and disable its auto-start explicitly. The installer
+keeps the legacy installation, uses a separate per-user directory, never starts
+GPUI on a normal install, and never removes user data during uninstall.
+Default storage and redirect/portable resolution remain in the shared core.
+Installed files do not include a database or a default `data/` directory.
 
-## Project Status
+Automatic download and installation remain blocked. The inherited public key's
+ownership and the full installation/restart behavior have not been confirmed;
+both release-policy flags stay false. No production publishing workflow is enabled.
 
-TieZ is maintained as a community fork. Current priorities are reproducible builds, reliable releases, cross-platform compatibility, and focused bug fixes. Large feature proposals should be discussed in an issue before implementation.
-
-- Report bugs and request features through [Issues](../../issues).
-- Review release changes in [CHANGELOG.md](./CHANGELOG.md).
-- Follow [SECURITY.md](./SECURITY.md) for responsible disclosure.
-- Review legacy updater endpoints, signing credentials, and distribution infrastructure before publishing binaries from a new fork.
-
-## License
-
-TieZ is distributed under the [GNU General Public License v3.0](./LICENSE).
-
-<div align="center">
-  <strong>If TieZ is useful to you, consider leaving a Star.</strong>
-</div>
+GPL-3.0; see [LICENSE](LICENSE) and [third-party notices](THIRD-PARTY-NOTICES.md).
