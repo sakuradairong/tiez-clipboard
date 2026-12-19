@@ -195,7 +195,7 @@ fn palette(theme_id: &str, light: bool) -> Palette {
             element: c(0xffffff),
             fg: c(0x0f172a),
             fg_secondary: c(0x475569),
-            fg_muted: c(0x94a3b8),
+            fg_muted: c(0x64748b),
             accent: c(0x2563eb),
             line_strong: ca(0x0f172a, 0.18),
         },
@@ -206,8 +206,8 @@ fn palette(theme_id: &str, light: bool) -> Palette {
             element: c(0x161a22),
             fg: c(0xf8fafc),
             fg_secondary: c(0x94a3b8),
-            fg_muted: c(0x64748b),
-            accent: c(0x60a5fa),
+            fg_muted: c(0x94a3b8),
+            accent: c(0x7b9bd1),
             line_strong: ca(0xffffff, 0.18),
         },
         (Kind::Retro, true) => Palette {
@@ -217,7 +217,7 @@ fn palette(theme_id: &str, light: bool) -> Palette {
             element: c(0xf3f3f3),
             fg: c(0x373737),
             fg_secondary: c(0x707070),
-            fg_muted: c(0x999999),
+            fg_muted: c(0x737373),
             accent: c(0x487bdb),
             // CSS uses solid #373737 lines; soften for flat GPUI rendering.
             line_strong: ca(0x1f1f1f, 0.9),
@@ -262,20 +262,15 @@ fn palette(theme_id: &str, light: bool) -> Palette {
             element: ca(0xffffff, 0.62),
             fg: c(0x1a2435),
             fg_secondary: c(0x607188),
-            fg_muted: c(0x8c97ab),
+            fg_muted: c(0x657188),
             accent: c(0x4f7dff),
             line_strong: ca(0x283854, 0.2),
         },
         (Kind::Mica, false) => Palette {
-            window: c(0x181818),
-            panel: c(0x242424),
-            input: ca(0xffffff, 0.12),
-            element: c(0x2d2d2d),
-            fg: c(0xe8e8e8),
-            fg_secondary: c(0xa8a8a8),
-            fg_muted: c(0x8b8b8b),
-            accent: c(0x4f7dff),
-            line_strong: ca(0xffffff, 0.16),
+            window: c(0x111419), panel: c(0x181c22), input: c(0x1d222a),
+            element: c(0x181d24), fg: c(0xe8edf4), fg_secondary: c(0xb6c1cf),
+            fg_muted: c(0x95a3b5), accent: c(0x7b9bd1),
+            line_strong: ca(0xb9c6d8, 0.18),
         },
         (Kind::Acrylic, true) => Palette {
             window: c(0xfcfcfc),
@@ -284,7 +279,7 @@ fn palette(theme_id: &str, light: bool) -> Palette {
             element: ca(0xffffff, 0.26),
             fg: c(0x162234),
             fg_secondary: c(0x607188),
-            fg_muted: c(0x8c97ab),
+            fg_muted: c(0x657188),
             accent: c(0x4f7dff),
             // CSS glass edges are white-on-translucent; darken for contrast
             // on the opaque GPUI surface.
@@ -308,7 +303,7 @@ fn palette(theme_id: &str, light: bool) -> Palette {
             element: c(0xf9f3e4),
             fg: c(0x3c3836),
             fg_secondary: c(0x7c6f64),
-            fg_muted: c(0xa89984),
+            fg_muted: c(0x7c6f64),
             accent: c(0x8b5a2b),
             line_strong: ca(0x8b5a2b, 0.25),
         },
@@ -330,7 +325,7 @@ fn palette(theme_id: &str, light: bool) -> Palette {
             element: ca(0xffebf0, 0.5),
             fg: c(0x4a343a),
             fg_secondary: c(0x946c78),
-            fg_muted: c(0xb89ca4),
+            fg_muted: c(0x8c6472),
             accent: c(0xff85a1),
             line_strong: ca(0xff85a1, 0.3),
         },
@@ -393,12 +388,15 @@ pub fn apply(
         t.colors.border = p.line_strong.hsla();
         t.colors.input = p.input.hsla();
         t.colors.secondary = p.element.hsla();
-        t.colors.secondary_hover = p.element.hsla().opacity(0.8);
+        // An opaque hover surface remains visible in both color modes.
+        t.colors.secondary_hover = p.element.hsla().blend(if light { gpui::black().opacity(0.05) } else { gpui::white().opacity(0.06) });
         t.colors.secondary_foreground = p.fg_secondary.hsla();
         t.colors.muted_foreground = p.fg_muted.hsla();
         t.colors.accent = p.accent.hsla();
         t.colors.popover = p.panel.hsla();
         t.colors.popover_foreground = p.fg.hsla();
+        t.colors.ring = p.accent.hsla();
+        t.colors.selection = p.accent.hsla().opacity(0.22);
         // User customization wins over the palette (old inline-token
         // behavior): accent color and general corner radius.
         if let Some(hex) = customization.accent_hex {
