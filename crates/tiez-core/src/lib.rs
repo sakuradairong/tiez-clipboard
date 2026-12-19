@@ -8,6 +8,7 @@ pub mod infrastructure;
 pub mod logger;
 pub mod migration;
 mod panel;
+mod shutdown;
 pub mod relocate;
 pub mod services;
 pub mod startup;
@@ -56,6 +57,8 @@ pub struct Core {
     pub paste_queue: Arc<PasteQueue>,
     pub host: Arc<dyn Host>,
     encryption: EncryptionQueue,
+    shutdown: Arc<shutdown::WriteLifecycle>,
+    alignment_completed: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl Core {
@@ -68,8 +71,8 @@ impl Core {
         let conn = database::init_db(&dir.join("clipboard.db").to_string_lossy())?;
         let conn = Arc::new(Mutex::new(conn));
         let settings = startup::load_settings(&SqliteSettingsRepository::new(conn.clone()));
-        let core = Self::from_connection(conn, dir, &settings, host);
-        services::sensitive_align::spawn_sensitive_alignment(core.db.clone());
+        let mut core = Self::from_connection(conn, dir, &settings, host);
+        core.alignment_completed = services::sensitive_align::spawn_sensitive_alignment(core.db.clone());
         Ok(core)
     }
 
@@ -102,6 +105,8 @@ impl Core {
         let data_dir = Arc::new(AppDataDir(Mutex::new(dir)));
         services::clipboard::set_image_data_dir(&data_dir);
         Self {
+            shutdown: Arc::default(),
+            alignment_completed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             encryption: init_encryption_queue(db.clone()),
             db,
             data_dir,

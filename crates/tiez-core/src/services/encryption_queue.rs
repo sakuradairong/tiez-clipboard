@@ -21,45 +21,60 @@ pub struct EncryptionJob {
 
 #[derive(Clone)]
 pub struct EncryptionQueue {
-    sender: Sender<EncryptionJob>,
+    sender: Sender<QueueMessage>,
+}
+
+enum QueueMessage {
+    Job(EncryptionJob),
+    Barrier(Sender<Result<(), String>>),
 }
 
 impl EncryptionQueue {
     pub fn enqueue(&self, job: EncryptionJob) {
-        let _ = self.sender.send(job);
+        let _ = self.sender.send(QueueMessage::Job(job));
+    }
+
+    /// Wait only for jobs enqueued before this FIFO barrier. Never block forever.
+    pub fn flush(&self, timeout: Duration) -> Result<(), String> {
+        let (tx, rx) = mpsc::channel();
+        self.sender.send(QueueMessage::Barrier(tx)).map_err(|_| "加密队列已停止".to_string())?;
+        rx.recv_timeout(timeout).map_err(|_| "等待加密队列收尾超时".to_string())?
     }
 }
 
 pub fn init_encryption_queue(db_state: Arc<DbState>) -> EncryptionQueue {
-    let (tx, rx) = mpsc::channel::<EncryptionJob>();
+    let (tx, rx) = mpsc::channel::<QueueMessage>();
     thread::spawn(move || worker(db_state, rx));
     EncryptionQueue { sender: tx }
 }
 
-fn worker(db_state: Arc<DbState>, rx: Receiver<EncryptionJob>) {
-    while let Ok(job) = rx.recv() {
-        let mut jobs = vec![job];
-        while let Ok(next) = rx.try_recv() {
-            jobs.push(next);
-        }
-
-        for job in jobs {
-            let conn = match db_state.conn.lock() {
-                Ok(c) => c,
-                Err(_) => {
-                    thread::sleep(Duration::from_millis(30));
-                    continue;
-                }
-            };
-
-            let result = apply_current_encryption_job(&db_state.repo, &conn, job);
-
-            if let Err(err) = result {
-                eprintln!("encryption queue job failed (id={}): {}", job.id, err);
+fn worker(db_state: Arc<DbState>, rx: Receiver<QueueMessage>) {
+    let mut failure = None;
+    while let Ok(message) = rx.recv() {
+        match message {
+            QueueMessage::Barrier(reply) => {
+                // An earlier failed privacy write is never reported as flushed.
+                let _ = reply.send(failure.clone().map_or(Ok(()), Err));
             }
+            QueueMessage::Job(job) => {
+                let conn = match db_state.conn.lock() {
+                    Ok(c) => c,
+                    Err(_) => {
+                        failure = Some("加密队列数据库锁已损坏".into());
+                        continue;
+                    }
+                };
 
-            drop(conn);
-            thread::sleep(Duration::from_millis(30));
+                let result = apply_current_encryption_job(&db_state.repo, &conn, job);
+
+                if let Err(err) = result {
+                    eprintln!("encryption queue job failed (id={}): {}", job.id, err);
+                    failure = Some(err);
+                }
+
+                drop(conn);
+                thread::sleep(Duration::from_millis(30));
+            }
         }
     }
 }

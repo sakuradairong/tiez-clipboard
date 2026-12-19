@@ -1391,6 +1391,7 @@ pub fn process_new_entry(
     source_override: Option<String>,
     source_snapshot: Option<crate::infrastructure::windows_api::window_tracker::ActiveAppInfo>,
 ) {
+    let Some(_capture) = core.begin_capture() else { return; };
     let mut ctx = PipelineContext::new(core.clone(), data, source_snapshot);
     if let Some(source) = source_override {
         ctx.source_app = source;

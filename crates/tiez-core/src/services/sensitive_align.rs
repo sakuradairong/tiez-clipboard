@@ -1,12 +1,19 @@
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::database::{DbState, ENCRYPT_PREFIX, SENSITIVE_TAGS};
 use crate::infrastructure::repository::settings_repo::SettingsRepository;
 
-pub fn spawn_sensitive_alignment(db_state: Arc<DbState>) {
-    thread::spawn(move || run_alignment(db_state));
+pub fn spawn_sensitive_alignment(db_state: Arc<DbState>) -> Arc<AtomicBool> {
+    let completed = Arc::new(AtomicBool::new(false));
+    let signal = completed.clone();
+    thread::spawn(move || {
+        run_alignment(db_state);
+        signal.store(true, Ordering::Release);
+    });
+    completed
 }
 
 fn run_alignment(db_state: Arc<DbState>) {
