@@ -15,6 +15,7 @@ The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0
 
 ### Changed
 
+- 阶段4后续核对 14 项 Windows 构建依赖，纳入同版本 rust-i18n 根许可、可适用标准条款、原始作者/源码版权声明及机器可读来源目录；AccessKit 的 Chromium 许可、SeaHash/Taffy 专属声明与未取得的原始 NOTICE 证据继续列为发布缺项。新增按用户 SID 的跨会话 GPUI/安装器互斥和只读 WTS 启动准入；观察到本用户另一会话或核对不可靠时不打开数据，不终止进程、不提权，未来旧宿主竞态和跨用户共享仍受限制。仅静态核对、正常编译和本地打包，见[补充报告](docs/stage4-license-session-followup.md)。
 - 阶段4将 Windows x64 应用切换为独立 GPUI：移除旧 React/Tauri/WebView2 专用源码和 Node/Vite 构建链，迁移共享图标、表情及继承公钥，保留 GPL 授权与核心数据/备份格式。新增纯编译/NSIS 打包脚本、独立当前用户产品和保留数据的卸载路径；旧安装保留用于回退。普通安装不自动运行应用，更新下载/安装及发布继续关闭。版本改为 GPUI 0.4.0；仅编译和本地打包，未运行验收，详见[阶段4报告](docs/stage4-gpui-packaging-report.md)。
 - GPUI 启动增加已知旧 Tauri IPC/mutex 兼容互斥及按数据目录持有的 Windows 文件锁；安装器等待更新父进程退出并保留 `--data-dir`，拒绝运行中的宿主，不强杀进程或调用旧卸载钩子。跨会话旧宿主和历史变种不在该兼容锁保证范围内，发布前仍需独立验收。
 - 在独立 GPUI 集成分支合并 Windows 桌面集成与设置中心：统一托盘设置入口，补齐保存失败回流、系统主题及预览背景刷新，并在退出等待期间关闭辅助窗口的设置写入入口。本轮仅做编译检查，未验证运行交互；见[阶段 3 集成交接](docs/stage3-integration-report.md)。

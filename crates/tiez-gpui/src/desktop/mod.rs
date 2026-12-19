@@ -4,6 +4,7 @@
 
 mod autostart;
 mod instance;
+mod session;
 mod native;
 mod updater;
 

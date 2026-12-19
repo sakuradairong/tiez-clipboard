@@ -34,8 +34,12 @@ positive/negative ID replacement semantics and event/sync updates. Resolve data
 paths with shared startup logic. Hold instance guards before resolving storage,
 and the resolved-directory file lock before Core::open / pending restore.
 Tauri-compatible IPC windows plus mutexes block known legacy hosts in the same
-Windows session. Cross-session legacy hosts remain unsupported: never claim this
-proves universal locking against every historical executable.
+Windows session. User-SID global guards exclude cooperating GPUI/installer hosts
+across sessions; a read-only WTS admission check rejects an observed other session
+for the current SID and fails closed on an unreliable result. Do not request
+elevation, terminate processes, modify ACLs or make this a machine-wide user lock.
+An observation cannot fence a future unmodified old host: multi-session legacy
+and cross-user shared storage remain unsupported.
 
 UI never directly calls Core. Host::publish only queues; ops serializes UI work;
 transfer tasks also access Core on Tokio. Keep extension draining, Core draining,
@@ -50,3 +54,6 @@ confirms key ownership, release readiness and installer behavior. No production
 signer, secrets or publish step may be introduced during this stage.
 
 Historical stage reports document old paths; they are not current build instructions.
+License supplements are exact name/version entries in third-party/licenses/catalog.json.
+Preserve original notices and provenance. A generic MIT grant fragment does not
+replace missing project-specific copyright; keep unresolved evidence visible.
