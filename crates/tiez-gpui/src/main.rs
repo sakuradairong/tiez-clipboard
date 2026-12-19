@@ -20,6 +20,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod card_layout;
 mod extensions;
 mod host;
 mod model;
