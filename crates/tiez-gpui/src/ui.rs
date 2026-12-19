@@ -74,6 +74,10 @@ pub fn render_panel(
                     ),
             )
         })
+        .child(h_flex().w_full().px_3().py_1()
+            .child(div().id("panel-drag-title").flex_1().h(px(28.))
+                .window_control_area(gpui::WindowControlArea::Drag)
+                .child("TieZ")))
         .child(render_search_bar(model, cx))
         .child(extension_chips(model, cx))
         .child(render_category_bar(model, cx))
@@ -714,7 +718,8 @@ fn render_detail_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel>) -
         .justify_between()
         .border_b_1()
         .border_color(theme.border)
-        .child(div().truncate().child(SharedString::from(match &entry {
+        .child(div().id("detail-drag-title").flex_1().min_w_0()
+            .window_control_area(gpui::WindowControlArea::Drag).truncate().child(SharedString::from(match &entry {
             Some(e) => format!("详情 · {} · {} · 使用 {} 次", type_name(&e.content_type), e.source_app, e.use_count),
             None => "详情".to_string(),
         })))

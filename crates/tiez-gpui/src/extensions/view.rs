@@ -395,7 +395,9 @@ fn lane_shell(
             h_flex()
                 .justify_between()
                 .items_center()
-                .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+                .child(div().id("extension-drag-title").flex_1().min_w_0()
+                    .window_control_area(gpui::WindowControlArea::Drag)
+                    .text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
                 .child(
                     div()
                         .id("ext-back")
