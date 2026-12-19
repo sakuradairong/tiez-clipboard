@@ -21,7 +21,10 @@
 mod host;
 mod model;
 mod ops;
+mod preview;
+mod settings;
 mod smoke;
+mod theme;
 mod ui;
 
 #[cfg(windows)]
@@ -164,6 +167,31 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
         "dark" => false,
         _ => win32::system_prefers_light(),
     };
+    // Keep the raw value: store-* ids must survive persistence; the palette
+    // lookup falls back to the default for them.
+    let theme_id = settings
+        .get("app.theme")
+        .cloned()
+        .unwrap_or_else(|| theme::DEFAULT_THEME.to_string());
+    let compact_mode = settings.get("app.compact_mode").map(|v| v == "true").unwrap_or(false);
+    let item_font_size = settings
+        .get("app.clipboard_item_font_size")
+        .and_then(|v| v.parse::<i32>().ok())
+        .map(|v| v.clamp(11, 18))
+        .unwrap_or(13);
+    let tag_font_size = settings
+        .get("app.clipboard_tag_font_size")
+        .and_then(|v| v.parse::<i32>().ok())
+        .map(|v| v.clamp(8, 14))
+        .unwrap_or(11);
+    let custom_background = settings.get("app.custom_background").cloned().unwrap_or_default();
+    let custom_background_opacity = settings
+        .get("app.custom_background_opacity")
+        .and_then(|v| v.parse::<i32>().ok())
+        .map(|v| v.clamp(0, 100))
+        .unwrap_or(45);
+    let customization =
+        theme::Customization::parse(settings.get("app.theme_customization").map(|s| s.as_str()).unwrap_or(""));
     let start_pinned = settings.get("app.window_pinned").map(|v| v == "true").unwrap_or(false);
     let hotkey_setting = settings.get("app.hotkey").cloned();
     let width = settings
@@ -232,6 +260,14 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
             smoke,
             start_hidden,
             desktop: desktop_state,
+            theme_id,
+            color_mode: color_mode.clone(),
+            compact_mode,
+            item_font_size,
+            tag_font_size,
+            custom_background,
+            custom_background_opacity,
+            customization,
         };
 
         cx.spawn(async move |cx| {

@@ -8,6 +8,7 @@ The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0
 
 ### Changed
 
+- 在独立 GPUI 集成分支合并 Windows 桌面集成与设置中心：统一托盘设置入口，补齐保存失败回流、系统主题及预览背景刷新，并在退出等待期间关闭辅助窗口的设置写入入口。本轮仅做编译检查，未验证运行交互；见[阶段 3 集成交接](docs/stage3-integration-report.md)。
 - GPUI Windows 面板增加独立的桌面集成模块：托盘菜单、重复启动唤起、开机启动开关、静默启动、系统通知及有界写入收尾；原前端、Tauri 和根工具链保持不变。更新服务默认关闭，补充 Minisign 校验的 GPUI 专属清单、受限下载、安装重启确认与安装器交接代码，公钥归属和 GPUI 安装器契约未确认时禁止下载安装并保留手动提示；Core 增加采集/对齐/加密队列收尾接口。本轮仅做编译检查，未验证桌面或更新运行行为。接口与阶段 4 依赖见 [阶段 3A 交接报告](docs/stage3a-desktop-report.md)。
 - 将剪贴板管线、SQLite 存储、设置、备份及原生粘贴抽到独立的 `crates/tiez-core`。Tauri 通过适配层继续使用原有命令和事件。贡献者需分别检查两个 Cargo 项目，详见[核心接入说明](docs/stage1-core-handoff.md)。本阶段仅验证 Windows。
 

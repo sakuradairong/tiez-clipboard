@@ -41,6 +41,8 @@ impl Preferences {
 pub enum UiEvent {
     Show,
     OpenSettings,
+    OpenDesktopSettings,
+    SystemThemeChanged,
     Quit,
     SetAutostart(bool),
     Autostart(Result<bool, String>),
@@ -116,6 +118,10 @@ pub fn start(
 }
 
 impl State {
+    pub fn event_sender(&self) -> smol::channel::Sender<UiMsg> {
+        self.ui.clone()
+    }
+
     pub fn can_start_hidden(&self) -> bool {
         self.native.is_some()
     }
@@ -184,9 +190,16 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
     match event {
         UiEvent::Show => model.show_panel(window, cx),
         UiEvent::OpenSettings => {
+            model.desktop.open = false;
+            model.on_open_settings(&crate::model::OpenSettingsAct, window, cx);
+        }
+        UiEvent::OpenDesktopSettings => {
             model.show_panel(window, cx);
             model.desktop.open = true;
             model.activate_for_input(cx);
+        }
+        UiEvent::SystemThemeChanged => {
+            let _ = model.ops_tx.send(OpRequest::GetSettings);
         }
         UiEvent::Quit => {
             begin_shutdown(model, false, window, cx);
@@ -361,6 +374,7 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
 
 fn begin_shutdown(model: &mut PanelModel, install: bool, window: &mut Window, cx: &mut Context<PanelModel>) {
     model.desktop.quitting = true;
+    model.set_aux_quitting(true, cx);
     model.desktop.open = true;
     model.desktop.waiting_writes = true;
     model.desktop.install_after_drain = install;
@@ -369,10 +383,9 @@ fn begin_shutdown(model: &mut PanelModel, install: bool, window: &mut Window, cx
     model.desktop.previously_paused = tiez_core::global_state::CLIPBOARD_MONITOR_PAUSED.swap(true, Ordering::SeqCst);
     model.desktop.status = "正在等待后台写入收尾，最多 8 秒…".into();
     let attempt = model.desktop.shutdown_attempt;
-    if model.ops_tx.send(OpRequest::Shutdown { attempt }).is_err() {
-        cancel_shutdown(model, "工作线程已停止，无法确认写入完成，已取消退出/安装".into(), window, cx);
-        return;
-    }
+    model.show_panel(window, cx);
+    // Stage 3C inserts its asynchronous extension drain before this call.
+    begin_core_shutdown(model, attempt, window, cx);
     let ui = model.desktop.ui.clone();
     cx.spawn(async move |_, _| {
         smol::Timer::after(std::time::Duration::from_secs(8)).await;
@@ -380,8 +393,18 @@ fn begin_shutdown(model: &mut PanelModel, install: bool, window: &mut Window, cx
     }).detach();
 }
 
+/// Only enqueue this barrier once every extension has stopped accepting
+/// work and confirmed its own writes are drained. Never wait on the UI thread.
+fn begin_core_shutdown(model: &mut PanelModel, attempt: u64, window: &mut Window, cx: &mut Context<PanelModel>) {
+    if model.ops_tx.send(OpRequest::Shutdown { attempt }).is_err() {
+        cancel_shutdown(model, "工作线程已停止，无法确认写入完成，已取消退出/安装".into(), window, cx);
+        return;
+    }
+}
+
 fn cancel_shutdown(model: &mut PanelModel, status: String, window: &mut Window, cx: &mut Context<PanelModel>) {
     model.desktop.quitting = false;
+    model.set_aux_quitting(false, cx);
     model.desktop.waiting_writes = false;
     model.desktop.install_after_drain = false;
     model.desktop.confirm_install = false;
@@ -413,7 +436,7 @@ pub fn button(cx: &mut Context<PanelModel>) -> AnyElement {
         .border_1().border_color(color.opacity(0.3))
         .hover(|s| s.bg(color.opacity(0.15)))
         .on_mouse_down(gpui::MouseButton::Left, cx.listener(|model, _, window, cx| {
-            dispatch(model, UiEvent::OpenSettings, window, cx);
+            dispatch(model, UiEvent::OpenDesktopSettings, window, cx);
         }))
         .child("桌面").into_any_element()
 }

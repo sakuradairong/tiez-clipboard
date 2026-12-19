@@ -36,6 +36,9 @@ pub enum OpRequest {
     SaveSetting { key: String, value: String },
     /// Snapshot of all settings (theme, hotkey, window size…).
     GetSettings,
+    /// Batch appearance save through `save_appearance_settings` (validated,
+    /// single observer pass): presets apply/save/delete and customization.
+    SaveAppearance { settings: HashMap<String, String> },
     /// Persist a tag color via `TagRepository::set_color`.
     SetTagColor { tag: String, color: String },
     /// Smoke-only: inject a new entry through the real pipeline.
@@ -79,6 +82,7 @@ pub enum OpReply {
     },
     SettingSaved { key: String, value: String, error: Option<String> },
     Settings(HashMap<String, String>),
+    AppearanceSaved { error: Option<String> },
     Injected { kind: &'static str, error: Option<String> },
     PasteDone { entry_id: i64, rich: bool, error: Option<String> },
 }
@@ -221,6 +225,18 @@ fn handle(
         },
         OpRequest::GetSettings => {
             OpReply::Settings(tiez_core::services::settings::get_settings(&core.db).unwrap_or_default())
+        }
+        OpRequest::SaveAppearance { settings } => {
+            // No Tauri asset scope in this host: the GPUI panel reads the
+            // background file from disk in-process, so every path is fine.
+            let result = tiez_core::services::settings::save_appearance_settings(
+                &core.db,
+                settings,
+                |_| Ok(()),
+            );
+            OpReply::AppearanceSaved {
+                error: result.err().map(|e| e.to_string()),
+            }
         }
         OpRequest::SetTagColor { tag, color } => {
             let result = tiez_core::infrastructure::repository::tag_repo::TagRepository::set_color(

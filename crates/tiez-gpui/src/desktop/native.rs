@@ -322,6 +322,7 @@ impl State {
             COMMANDS => return self.commands(hwnd),
             WM_SETTINGCHANGE | WM_THEMECHANGED => {
                 if let Err(e) = self.refresh_icon(hwnd) { self.emit(UiEvent::Status(e)); }
+                self.emit(UiEvent::SystemThemeChanged);
             }
             WM_ENDSESSION if wp != 0 => self.emit(UiEvent::Quit),
             WM_CLOSE => self.emit(UiEvent::Quit),

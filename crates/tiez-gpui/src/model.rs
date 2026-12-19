@@ -7,15 +7,15 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::{
-    actions, App, AppContext, Context, Entity, Focusable, ScrollStrategy,
-    UniformListScrollHandle, Window, prelude::*,
+    actions, px, size, App, AppContext, Bounds, Context, Entity, Focusable, ScrollStrategy,
+    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowHandle, WindowKind,
+    WindowOptions, prelude::*,
 };
-use gpui_component::{Theme, ThemeMode, input::InputState};
+use gpui_component::input::InputState;
 
 use crate::host::HostShared;
 use crate::ops::{OpReply, OpRequest};
-use crate::ui;
-use crate::win32;
+use crate::{preview, settings, theme, ui, win32};
 use crate::{UiMsg, WinEvent};
 
 use tiez_core::domain::models::ClipboardEntry;
@@ -40,6 +40,7 @@ actions!(
         MovePinnedDownAct,
         OpenDetailAct,
         RequestClearHistoryAct,
+        OpenSettingsAct,
     ]
 );
 
@@ -60,6 +61,8 @@ pub fn install_keybindings(cx: &mut App) {
         KeyBinding::new("escape", DismissPanel, None),
         KeyBinding::new("alt-shift-t", ToggleThemeAct, None),
         KeyBinding::new("alt-shift-T", ToggleThemeAct, None),
+        KeyBinding::new("alt-s", OpenSettingsAct, None),
+        KeyBinding::new("alt-S", OpenSettingsAct, None),
         KeyBinding::new("alt-shift-n", TogglePinModeAct, None),
         KeyBinding::new("alt-shift-N", TogglePinModeAct, None),
         KeyBinding::new("alt-shift-l", ToggleTagOnlyAct, None),
@@ -193,6 +196,23 @@ pub struct PanelConfig {
     pub smoke: bool,
     pub start_hidden: bool,
     pub desktop: crate::desktop::State,
+    /// Raw `app.theme`; store themes retain their id and render a fallback.
+    pub theme_id: String,
+    /// `app.color_mode` raw value ("system" | "light" | "dark").
+    pub color_mode: String,
+    /// `app.compact_mode` — gates the hover compact-preview popup.
+    pub compact_mode: bool,
+    /// `app.clipboard_item_font_size` (11..=18).
+    pub item_font_size: i32,
+    /// `app.clipboard_tag_font_size` (8..=14).
+    pub tag_font_size: i32,
+    /// `app.custom_background` (image file path; used only when the theme
+    /// supports a custom background).
+    pub custom_background: String,
+    /// `app.custom_background_opacity` (0..=100, default 45).
+    pub custom_background_opacity: i32,
+    /// `app.theme_customization` (accent color + corner radius).
+    pub customization: theme::Customization,
 }
 
 pub struct PanelModel {
@@ -233,6 +253,38 @@ pub struct PanelModel {
     pub counters: EventCounters,
     pub ops_tx: std::sync::mpsc::Sender<OpRequest>,
     pub smoke_mode: bool,
+    /// `app.theme` normalized id; applied through `theme::apply`.
+    pub theme_id: String,
+    /// Raw `app.color_mode` value ("system" | "light" | "dark").
+    pub color_mode: String,
+    /// Whether hover shows the compact preview popup.
+    pub compact_mode: bool,
+    pub item_font_size: i32,
+    pub tag_font_size: i32,
+    /// Raw `app.custom_background` path (kept even if unsupported so an
+    /// un-/re-supporting theme switch restores it like the old frontend).
+    pub custom_background: String,
+    pub custom_background_opacity: i32,
+    pub customization: theme::Customization,
+    /// Decoded custom background image (lazy, background decode) and the
+    /// path it was decoded from.
+    bg_image: Option<Arc<gpui::RenderImage>>,
+    bg_path: Option<String>,
+    bg_decoding: bool,
+    /// Settings-center window (opened on demand, hidden instead of closed).
+    pub settings_window: Option<WindowHandle<settings::SettingsModel>>,
+    settings_opening: bool,
+    settings_writes_enabled: Arc<std::sync::atomic::AtomicBool>,
+    /// Compact-preview popup window (opened on first qualifying hover).
+    pub preview_window: Option<WindowHandle<preview::PreviewModel>>,
+    /// True while the preview window's async open is in flight.
+    preview_opening: bool,
+    /// Entry waiting for the preview window to finish opening, with the
+    /// hover epoch it belongs to.
+    preview_pending: Option<(u64, ClipboardEntry)>,
+    /// Monotonic hover generation; bumping it cancels the pending 1s
+    /// hover timer and any pending preview open.
+    pub hover_epoch: u64,
     thumbnails: HashMap<i64, Arc<gpui::RenderImage>>,
     pending_thumbnails: HashSet<i64>,
     _activation_sub: Option<gpui::Subscription>,
@@ -259,8 +311,9 @@ impl PanelModel {
             false
         });
 
-        let mode = if config.light { ThemeMode::Light } else { ThemeMode::Dark };
-        Theme::change(mode, Some(window), cx);
+        // Global theme: mode (gpui-component light/dark) + TieZ palette
+        // override + user customization for the configured `app.theme`.
+        theme::apply(&config.theme_id, &config.color_mode, &config.customization, Some(window), cx);
 
         // The search box drives live filtering (IME-safe via gpui platform
         // input handler; see stage-1 PoC report).
@@ -319,11 +372,31 @@ impl PanelModel {
             counters: EventCounters::default(),
             ops_tx,
             smoke_mode: config.smoke,
+            theme_id: config.theme_id,
+            color_mode: config.color_mode,
+            compact_mode: config.compact_mode,
+            item_font_size: config.item_font_size,
+            tag_font_size: config.tag_font_size,
+            custom_background: config.custom_background,
+            custom_background_opacity: config.custom_background_opacity,
+            customization: config.customization,
+            bg_image: None,
+            bg_path: None,
+            bg_decoding: false,
+            settings_window: None,
+            settings_opening: false,
+            settings_writes_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            preview_window: None,
+            preview_opening: false,
+            preview_pending: None,
+            hover_epoch: 0,
             thumbnails: HashMap::new(),
             pending_thumbnails: HashSet::new(),
             _activation_sub: Some(activation_sub),
             _input_sub: Some(input_sub),
         };
+        // Custom background: decode once at startup when usable.
+        this.refresh_background_image(cx);
         this.request_tags_info();
         this.request_list();
 
@@ -426,6 +499,7 @@ impl PanelModel {
                 // next hotkey toggle shows instead of hides.
                 self.visible = false;
                 self.pasting = false;
+                self.hover_preview_ended(cx);
                 if !self.desktop.can_hide_panel() { self.show_panel(window, cx); }
                 cx.notify();
             }
@@ -597,6 +671,9 @@ impl PanelModel {
     // ------------------------------------------------------------------
 
     pub fn handle_op_reply(&mut self, reply: OpReply, window: &mut Window, cx: &mut Context<Self>) {
+        // Aux windows filter the replies they care about (settings
+        // snapshots, saves, content fetches) from the same single bridge.
+        self.forward_op_reply(&reply, cx);
         match reply {
             OpReply::History { entries, limit, offset: _, content_type: _, db_rows, epoch, error } => {
                 // Drop replies that predate a newer request: they would wipe
@@ -739,22 +816,33 @@ impl PanelModel {
                 }
                 cx.notify();
             }
+            OpReply::AppearanceSaved { error } => {
+                // Panel hint only; values arrive via SettingsChanged snapshot.
+                if let Some(e) = error {
+                    self.status_hint = Some(format!("外观保存失败: {e}"));
+                    cx.notify();
+                }
+                let _ = self.ops_tx.send(OpRequest::GetSettings);
+            }
             OpReply::SettingSaved { key, value, error } => {
                 self.desktop.setting_saved(&key, &value, &error);
                 if let Some(e) = error {
                     self.status_hint = Some(format!("保存设置失败: {e}"));
                 } else if key == "app.color_mode" {
-                    // Event loop will confirm via SettingsChanged; apply now.
-                    self.apply_color_mode(&value, window, cx);
+                    // Optimistic apply; the SettingsChanged event re-syncs
+                    // via the full snapshot.
+                    self.color_mode = value.clone();
+                    self.light = theme::prefers_light(&value);
+                    theme::apply(&self.theme_id, &self.color_mode, &self.customization, Some(window), cx);
                 }
+                // Also reconcile failed optimistic edits: failures emit no
+                // SettingsChanged event from the repository.
+                let _ = self.ops_tx.send(OpRequest::GetSettings);
                 cx.notify();
             }
             OpReply::Settings(map) => {
                 self.desktop.apply_settings(&map);
-                if let Some(mode) = map.get("app.color_mode") {
-                    self.apply_color_mode(mode, window, cx);
-                }
-                cx.notify();
+                self.apply_settings_snapshot(&map, window, cx);
             }
             OpReply::ShutdownReady { .. } | OpReply::ShutdownCancelled => {},
             OpReply::Injected { kind, error } => {
@@ -781,18 +869,99 @@ impl PanelModel {
         }
     }
 
-    fn apply_color_mode(&mut self, mode: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let want_light = match mode {
-            "light" => true,
-            "dark" => false,
-            _ => return, // "system" handled at startup only
-        };
-        if want_light != self.light {
-            self.light = want_light;
-            let m = if want_light { ThemeMode::Light } else { ThemeMode::Dark };
-            Theme::change(m, Some(window), cx);
-            cx.notify();
+    /// Apply an appearance snapshot (from `OpReply::Settings`, which follows
+    /// `Event::SettingsChanged`): theme id, color mode, compact preview gate
+    /// and list font sizes. The gpui-component theme is global, so this also
+    /// refreshes any open aux windows.
+    fn apply_settings_snapshot(
+        &mut self,
+        map: &HashMap<String, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(t) = map.get("app.theme") {
+            // Keep the raw id: store-* themes stay selected (persistence
+            // parity) and only render with the fallback palette.
+            self.theme_id = t.clone();
         }
+        if let Some(mode) = map.get("app.color_mode") {
+            if matches!(mode.as_str(), "system" | "light" | "dark") && *mode != self.color_mode {
+                self.color_mode = mode.clone();
+            }
+        }
+        let want_light = theme::prefers_light(&self.color_mode);
+        self.light = want_light;
+        if let Some(v) = map.get("app.compact_mode") {
+            let compact = v == "true";
+            if compact != self.compact_mode {
+                self.compact_mode = compact;
+                if !compact {
+                    self.hover_preview_ended(cx);
+                }
+            }
+        }
+        if let Some(v) = map.get("app.clipboard_item_font_size").and_then(|v| v.parse::<i32>().ok()) {
+            self.item_font_size = v.clamp(11, 18);
+        }
+        if let Some(v) = map.get("app.clipboard_tag_font_size").and_then(|v| v.parse::<i32>().ok()) {
+            self.tag_font_size = v.clamp(8, 14);
+        }
+        if let Some(v) = map.get("app.custom_background") {
+            self.custom_background = v.clone();
+        }
+        if let Some(v) = map
+            .get("app.custom_background_opacity")
+            .and_then(|v| v.parse::<i32>().ok())
+        {
+            self.custom_background_opacity = v.clamp(0, 100);
+        }
+        if let Some(raw) = map.get("app.theme_customization") {
+            self.customization = theme::Customization::parse(raw);
+        }
+        self.refresh_background_image(cx);
+        theme::apply(&self.theme_id, &self.color_mode, &self.customization, Some(window), cx);
+        self.refresh_preview_background(cx);
+        cx.notify();
+    }
+
+    /// Decode the custom background image when the current theme supports
+    /// one and the path exists; otherwise drop it (safe fallback, same
+    /// visible result as the old frontend's failed CSS background load).
+    fn refresh_background_image(&mut self, cx: &mut Context<Self>) {
+        let usable = theme::supports_custom_background(&self.theme_id)
+            && !self.custom_background.is_empty()
+            && std::path::Path::new(&self.custom_background).is_file();
+        if !usable {
+            self.bg_image = None;
+            self.bg_path = None;
+            self.refresh_preview_background(cx);
+            cx.notify();
+            return;
+        }
+        // Up to date or already decoding: nothing to do.
+        if self.bg_path.as_deref() == Some(self.custom_background.as_str()) || self.bg_decoding {
+            return;
+        }
+        self.bg_decoding = true;
+        let path = self.custom_background.clone();
+        cx.spawn(async move |this, cx| {
+            let decode_path = path.clone();
+            let decoded = cx.background_executor()
+                .spawn(async move { ui::decode_thumbnail(&decode_path) }).await;
+            let _ = this.update(cx, |this, cx| {
+                this.bg_decoding = false;
+                // Keep the newest request's result only.
+                if this.custom_background == path && theme::supports_custom_background(&this.theme_id) {
+                    this.bg_path = Some(path.clone());
+                    this.bg_image = decoded;
+                    this.refresh_preview_background(cx);
+                    cx.notify();
+                } else {
+                    this.refresh_background_image(cx);
+                }
+            });
+        })
+        .detach();
     }
 
     // ------------------------------------------------------------------
@@ -918,7 +1087,24 @@ impl PanelModel {
             key: "app.color_mode".into(),
             value: next.into(),
         });
-        self.apply_color_mode(next, window, cx);
+        self.color_mode = next.into();
+        self.light = next == "light";
+        theme::apply(&self.theme_id, &self.color_mode, &self.customization, Some(window), cx);
+        cx.notify();
+    }
+
+    /// Search-bar "设置" button / Alt+S: open the settings center or bring
+    /// the existing one back.
+    pub fn on_open_settings(&mut self, _: &OpenSettingsAct, _w: &mut Window, cx: &mut Context<Self>) {
+        if self.desktop.quitting || self.settings_opening { return; }
+        self.hover_preview_ended(cx);
+        if let Some(handle) = self.settings_window.clone() {
+            if handle.update(cx, |m, window, cx| m.show(window, cx)).is_ok() {
+                return;
+            }
+            self.settings_window = None;
+        }
+        self.open_settings_window(cx);
     }
 
     pub fn on_toggle_pin_mode(&mut self, _: &TogglePinModeAct, _w: &mut Window, cx: &mut Context<Self>) {
@@ -1069,6 +1255,9 @@ impl PanelModel {
     // ------------------------------------------------------------------
 
     pub fn show_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // Also catch system color-mode changes if native integration failed.
+        self.light = theme::prefers_light(&self.color_mode);
+        theme::apply(&self.theme_id, &self.color_mode, &self.customization, Some(window), cx);
         let hwnd = self.shared.hwnd();
         if hwnd == 0 {
             return;
@@ -1097,6 +1286,8 @@ impl PanelModel {
             win32::ensure_panel_foreground(win32::HWND(hwnd as *mut _), 10);
             self.input.focus_handle(cx).focus(window, cx);
         }
+        // Fresh summon: any stale compact preview goes away.
+        self.hover_preview_ended(cx);
         self.request_list();
         cx.notify();
     }
@@ -1115,6 +1306,7 @@ impl PanelModel {
         win32::hide_panel_window(win32::HWND(hwnd as *mut _));
         self.shared.focused.store(false, std::sync::atomic::Ordering::SeqCst);
         self.visible = false;
+        self.hover_preview_ended(cx);
         cx.notify();
     }
 
@@ -1178,9 +1370,216 @@ impl PanelModel {
     pub(crate) fn thumbnail(&self, id: i64) -> Option<&Arc<gpui::RenderImage>> {
         self.thumbnails.get(&id)
     }
+
+    /// Decoded custom background image for the window backdrop, if any.
+    pub(crate) fn background_image(&self) -> Option<Arc<gpui::RenderImage>> {
+        self.bg_image.clone()
+    }
+
+    /// Custom background opacity as a 0..1 paint factor (0..=100 setting).
+    pub(crate) fn background_opacity(&self) -> f32 {
+        (self.custom_background_opacity as f32 / 100.0).clamp(0.0, 1.0)
+    }
+
+    // ------------------------------------------------------------------
+    // Aux windows (settings center / compact preview) — stage 3B wiring
+    // ------------------------------------------------------------------
+
+    /// One shared bridge loop fans op replies out to the aux windows; each
+    /// model filters for the variants it owns.
+    fn forward_op_reply(&mut self, reply: &OpReply, cx: &mut Context<Self>) {
+        if let Some(handle) = self.settings_window.clone() {
+            if handle.update(cx, |m, _w, cx| m.on_op_reply(reply, cx)).is_err() {
+                self.settings_window = None;
+            }
+        }
+        if let Some(handle) = self.preview_window.clone() {
+            if handle.update(cx, |m, _w, cx| m.on_op_reply(reply, cx)).is_err() {
+                self.preview_window = None;
+            }
+        }
+    }
+
+    fn refresh_preview_background(&mut self, cx: &mut Context<Self>) {
+        if let Some(handle) = self.preview_window.clone() {
+            let image = self.background_image();
+            let opacity = self.background_opacity();
+            let _ = handle.update(cx, |m, _, cx| m.update_background(image, opacity, cx));
+        }
+    }
+
+    /// Open the settings-center window (normal, movable, native titlebar;
+    /// X and Esc hide it, never close — the panel keeps the handle).
+    fn open_settings_window(&mut self, cx: &mut Context<Self>) {
+        self.settings_opening = true;
+        let config = settings::SettingsConfig {
+            ops_tx: self.ops_tx.clone(),
+            data_dir: self.data_dir.clone(),
+            hotkey_label: self.hotkey_label.clone(),
+            desktop_ui: self.desktop.event_sender(),
+            writes_enabled: self.settings_writes_enabled.clone(),
+        };
+        cx.spawn(async move |this, cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: gpui::Point::default(),
+                    size: size(px(680.), px(560.)),
+                })),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("TieZ 设置".into()),
+                    appears_transparent: false,
+                    traffic_light_position: None,
+                }),
+                focus: true,
+                show: false,
+                kind: WindowKind::Normal,
+                is_movable: true,
+                is_resizable: true,
+                window_min_size: Some(size(px(520.), px(420.))),
+                ..WindowOptions::default()
+            };
+            let opened = cx
+                .open_window(options, move |window, cx| {
+                    // Intercept the titlebar X: hide, keep the entity alive.
+                    let hwnd = hwnd_of(window).unwrap_or(0);
+                    window.on_window_should_close(cx, move |_window, _cx| {
+                        if hwnd != 0 {
+                            win32::hide_panel_window(win32::HWND(hwnd as *mut _));
+                        }
+                        false
+                    });
+                    cx.new(|cx| settings::SettingsModel::new(window, cx, config))
+                })
+                .await;
+            let _ = this.update(cx, |m, cx| {
+                m.settings_opening = false;
+                match opened {
+                    Ok(handle) => {
+                        if !m.desktop.quitting {
+                            let _ = handle.update(cx, |m, window, cx| m.show(window, cx));
+                        }
+                        m.settings_window = Some(handle);
+                    }
+                    Err(e) => log::error!("open settings window failed: {e}"),
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Hover entered a card: start the 1s compact-preview timer (old
+    /// frontend parity). No-op unless compact mode is on and the panel is
+    /// visible.
+    pub fn hover_preview_started(&mut self, row: usize, cx: &mut Context<Self>) {
+        if self.desktop.quitting || self.desktop.open || !self.compact_mode || !self.visible {
+            return;
+        }
+        let Some(entry) = self
+            .filtered
+            .get(row)
+            .and_then(|&i| self.entries.get(i))
+            .cloned()
+        else {
+            return;
+        };
+        self.hover_epoch += 1;
+        let epoch = self.hover_epoch;
+        if self.preview_window.is_none() && !self.preview_opening {
+            self.preview_pending = Some((epoch, entry.clone()));
+            self.ensure_preview_window(cx);
+        }
+        let delay = std::time::Duration::from_millis(1000);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.hover_epoch == epoch && this.compact_mode && this.visible {
+                    if let Some(handle) = this.preview_window.clone() {
+                        let bg = this.background_image();
+                        let opacity = this.background_opacity();
+                        let _ = handle.update(cx, |p, _w, cx| {
+                            p.show_entry(entry.clone(), bg, opacity, cx)
+                        });
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Hover left / panel hidden / compact mode off: cancel pending timers
+    /// and hide the popup.
+    pub fn hover_preview_ended(&mut self, cx: &mut Context<Self>) {
+        self.hover_epoch += 1;
+        self.preview_pending = None;
+        if let Some(handle) = self.preview_window.clone() {
+            let _ = handle.update(cx, |p, _w, cx| p.hide(cx));
+        }
+    }
+
+    /// Close the auxiliary producers before enqueueing the FIFO write barrier.
+    /// The shared flag also covers dialogs/window opens already in flight.
+    pub fn set_aux_quitting(&mut self, quitting: bool, cx: &mut Context<Self>) {
+        self.settings_writes_enabled.store(!quitting, std::sync::atomic::Ordering::SeqCst);
+        if quitting {
+            self.hover_preview_ended(cx);
+            if let Some(handle) = self.settings_window.clone() {
+                let _ = handle.update(cx, |m, _, cx| m.hide(cx));
+            }
+        }
+    }
+
+    /// Lazily open the click-through preview popup once; reused afterwards.
+    fn ensure_preview_window(&mut self, cx: &mut Context<Self>) {
+        if self.preview_window.is_some() || self.preview_opening {
+            return;
+        }
+        self.preview_opening = true;
+        let ops_tx = self.ops_tx.clone();
+        let panel_hwnd = self.shared.hwnd();
+        cx.spawn(async move |this, cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: gpui::Point::default(),
+                    size: size(px(360.), px(280.)),
+                })),
+                titlebar: None,
+                focus: false,
+                show: false,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                ..WindowOptions::default()
+            };
+            let opened = cx
+                .open_window(options, move |window, cx| {
+                    cx.new(|cx| preview::PreviewModel::new(window, cx, ops_tx, panel_hwnd))
+                })
+                .await;
+            let _ = this.update(cx, |m, cx| {
+                m.preview_opening = false;
+                match opened {
+                    Ok(handle) => {
+                        m.preview_window = Some(handle.clone());
+                        // Flush an entry that arrived while opening.
+                        if let Some((epoch, entry)) = m.preview_pending.take() {
+                            if m.hover_epoch == epoch && m.compact_mode && m.visible {
+                                let bg = m.background_image();
+                                let opacity = m.background_opacity();
+                                let _ = handle.update(cx, |p, _w, cx| {
+                                    p.show_entry(entry, bg, opacity, cx)
+                                });
+                            }
+                        }
+                    }
+                    Err(e) => log::error!("open preview window failed: {e}"),
+                }
+            });
+        })
+        .detach();
+    }
 }
 
-fn hwnd_of(window: &Window) -> Option<isize> {
+pub(crate) fn hwnd_of(window: &Window) -> Option<isize> {
     let handle = raw_window_handle::HasWindowHandle::window_handle(window).ok()?;
     match handle.as_raw() {
         raw_window_handle::RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
