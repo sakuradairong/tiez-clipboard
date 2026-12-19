@@ -319,9 +319,9 @@ fn render_list(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> impl Int
     let theme = cx.theme();
     let muted = theme.muted_foreground;
     let count = model.filtered.len();
+    let content_height = model.list_content_height();
 
     div().id("entry-list-viewport")
-        .window_control_area(gpui::WindowControlArea::Drag)
         .capture_any_mouse_up(cx.listener(|m, event: &gpui::MouseUpEvent, _, cx| {
             if event.button == gpui::MouseButton::Left { m.load_more_for_viewport(cx); }
         }))
@@ -340,6 +340,13 @@ fn render_list(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> impl Int
             .size_full(),
         )
         .child(gpui_component::scroll::Scrollbar::vertical(&model.scroll))
+        // Only the unused tail is a caption hitbox. An occluding full-list
+        // layer would suppress ListState wheel handling and row drop targets.
+        // Row heights come from the existing geometry cache, never measuring
+        // offscreen entries. A tail beyond the viewport is simply clipped.
+        .when(count > 0, |d| d.child(div().id("list-tail-drag").absolute()
+            .top(px(content_height + 4.)).bottom(px(4.)).left(px(4.)).right(px(8.))
+            .window_control_area(gpui::WindowControlArea::Drag)))
         .when(count == 0, |d| {
             let empty = if model.loading { "加载中…" } else { if model.query.is_empty() { "还没有内容，复制文字或图片即可开始" } else { "没有找到内容，试试更短的关键词" } };
             d.child(
@@ -402,7 +409,7 @@ fn render_card(model: &mut PanelModel, row: usize, cx: &mut Context<PanelModel>)
                 if let Some(current) = m.filtered.iter().position(|&i| m.entries[i].id == id) { m.hover_preview_started(current, cx); }
             } else { m.hover_preview_ended(cx); }
         }))
-        .child(v_flex().occlude().w_full().h_full().min_w_0().px_3().py_1().rounded(px(9.))
+        .child(v_flex().w_full().h_full().min_w_0().px_3().py_1().rounded(px(9.))
             .border_1().border_color(if selected { theme.accent.opacity(0.5) } else { theme.border.opacity(0.45) })
             .bg(if selected { theme.secondary_hover } else { theme.secondary })
             .hover(|s| s.bg(theme.secondary_hover))

@@ -1752,6 +1752,10 @@ impl PanelModel {
         cx.notify();
     }
 
+    pub fn list_content_height(&self) -> f32 {
+        self.list_rows.iter().map(|row| row.height).sum()
+    }
+
     // ------------------------------------------------------------------
     // Panel lifecycle
     // ------------------------------------------------------------------
