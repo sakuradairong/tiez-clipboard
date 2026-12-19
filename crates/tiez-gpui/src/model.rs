@@ -7,8 +7,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::{
-    actions, px, size, App, AppContext, Bounds, Context, Entity, Focusable, ScrollStrategy,
-    UniformListScrollHandle, Window, WindowBounds, WindowHandle, WindowKind,
+    actions, px, size, App, AppContext, Bounds, Context, Entity, Focusable, ListAlignment, ListOffset, ListState,
+    Window, WindowBounds, WindowHandle, WindowKind,
     WindowOptions, prelude::*,
 };
 use gpui_component::input::InputState;
@@ -224,7 +224,9 @@ pub struct PanelModel {
     pub category: Category,
     pub selected: usize,
     pub input: Entity<InputState>,
-    pub scroll: UniformListScrollHandle,
+    pub scroll: ListState,
+    list_rows: Vec<crate::card_layout::RowKey>,
+    pub row_focus: HashMap<i64, gpui::FocusHandle>,
     pub overlay: Overlay,
     pub tags_info: HashMap<String, i32>,
     pub tag_colors: HashMap<String, String>,
@@ -279,6 +281,12 @@ pub struct PanelModel {
     pub action_menu: Option<i64>,
     pub pinned_collapsed: bool,
     pub extensions_from_settings: bool,
+    pub pin_drag_source: Option<i64>,
+    pub pin_drop_target: Option<(i64, bool)>,
+    pub pin_reorder_pending: bool,
+    pin_drag_scroll: f32,
+    pin_drag_epoch: u64,
+    pin_drag_pointer: Option<gpui::Point<gpui::Pixels>>,
     settings_writes_enabled: Arc<std::sync::atomic::AtomicBool>,
     /// Compact-preview popup window (opened on first qualifying hover).
     pub preview_window: Option<WindowHandle<preview::PreviewModel>>,
@@ -361,7 +369,8 @@ impl PanelModel {
             category: Category::All,
             selected: 0,
             input,
-            scroll: UniformListScrollHandle::new(),
+            scroll: ListState::new(0, ListAlignment::Top, px(300.)),
+            list_rows: Vec::new(), row_focus: HashMap::new(),
             overlay: Overlay::None,
             tags_info: HashMap::new(),
             tag_colors: HashMap::new(),
@@ -403,6 +412,8 @@ impl PanelModel {
             action_menu: None,
             pinned_collapsed: false,
             extensions_from_settings: false,
+            pin_drag_source: None, pin_drop_target: None,
+            pin_reorder_pending: false, pin_drag_scroll: 0.0, pin_drag_epoch: 0, pin_drag_pointer: None,
             settings_writes_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             preview_window: None,
             preview_opening: false,
@@ -413,6 +424,10 @@ impl PanelModel {
             _activation_sub: Some(activation_sub),
             _input_sub: Some(input_sub),
         };
+        this.scroll.set_scroll_handler(cx.listener(|m, ev: &gpui::ListScrollEvent, _, cx| {
+            m.hover_preview_ended(cx);
+            m.load_more_near(ev.visible_range.end, cx);
+        }));
         // Custom background: decode once at startup when usable.
         this.refresh_background_image(cx);
         this.request_tags_info();
@@ -542,7 +557,7 @@ impl PanelModel {
             WinEvent::ResetNav => {
                 // TieZ clears navigation state after paste.
                 self.selected = 0;
-                self.scroll.scroll_to_item(0, ScrollStrategy::Top);
+                self.scroll.scroll_to(ListOffset::default());
             }
         }
     }
@@ -554,6 +569,7 @@ impl PanelModel {
     fn on_query_changed(&mut self, cx: &mut Context<Self>) {
         self.query = self.input.read(cx).value().to_string();
         self.selected = 0;
+        self.scroll.scroll_to(ListOffset::default());
         self.request_list();
     }
 
@@ -611,13 +627,13 @@ impl PanelModel {
 
     fn apply_entries(&mut self, entries: Vec<ClipboardEntry>, keep_id: Option<i64>, cx: &mut Context<Self>) {
         self.entries = entries;
-        self.recompute_filtered();
+        self.recompute_filtered(cx);
         self.restore_selection(keep_id);
         cx.notify();
     }
 
     /// Category client-filter over the server-provided rows.
-    pub(crate) fn recompute_filtered(&mut self) {
+    pub(crate) fn recompute_filtered(&mut self, cx: &mut Context<Self>) {
         let category = self.category.clone();
         self.filtered = self
             .entries
@@ -642,20 +658,85 @@ impl PanelModel {
         if self.selected >= self.filtered.len() {
             self.selected = self.filtered.len().saturating_sub(1);
         }
+        self.sync_list_rows(cx);
+    }
+
+    /// Changed key/height ranges lose their size cache; other known sizes
+    /// survive as hints. Keep the top entry and its in-row offset stable.
+    fn sync_list_rows(&mut self, cx: &mut Context<Self>) {
+        use crate::card_layout::{for_entry, RowKey};
+        let next: Vec<_> = self.filtered.iter().map(|&i| RowKey {
+            id: self.entries[i].id,
+            height: for_entry(&self.entries[i], self.item_font_size, self.tag_font_size).height,
+        }).collect();
+        if next == self.list_rows { return; }
+        let anchor = self.scroll.logical_scroll_top();
+        let old_top = self.list_rows.get(anchor.item_ix).copied();
+        let prefix = self.list_rows.iter().zip(&next).take_while(|(a, b)| a == b).count();
+        let suffix = self.list_rows[prefix..].iter().rev().zip(next[prefix..].iter().rev())
+            .take_while(|(a, b)| a == b).count();
+        for row in &next { self.row_focus.entry(row.id).or_insert_with(|| cx.focus_handle()); }
+        self.scroll.splice_focusable(prefix..self.list_rows.len() - suffix,
+            next[prefix..next.len() - suffix].iter().map(|r| self.row_focus.get(&r.id).cloned()));
+        // Seed unmeasured rows cheaply. No eager measurement or offscreen
+        // thumbnail work; measured rows keep their previous size as a hint.
+        let average = if next.is_empty() { 67.0 }
+            else { next.iter().map(|r| r.height).sum::<f32>() / next.len() as f32 };
+        self.scroll.clone().with_uniform_item_height(px(average));
+        if let Some(previous) = old_top {
+            let ix = next.iter().position(|r| r.id == previous.id)
+                .unwrap_or(anchor.item_ix.min(next.len().saturating_sub(1)));
+            let height = next.get(ix).map_or(67.0, |r| r.height);
+            let offset = (f32::from(anchor.offset_in_item) * height / previous.height)
+                .clamp(0.0, (height - 1.0).max(0.0));
+            self.scroll.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(offset) });
+        }
+        let ids: HashSet<_> = next.iter().map(|r| r.id).collect();
+        self.row_focus.retain(|id, _| ids.contains(id));
+        self.list_rows = next;
+    }
+
+    fn reveal_row(&self, row: usize) {
+        // A far keyboard jump may target an unmeasured image row. Anchor it
+        // directly instead of relying on an estimated cumulative height.
+        if self.scroll.bounds_for_item(row).is_some() {
+            self.scroll.scroll_to_reveal_item(row);
+        } else {
+            self.scroll.scroll_to(ListOffset { item_ix: row, offset_in_item: px(0.) });
+        }
+    }
+
+    fn load_more_near(&mut self, row: usize, cx: &mut Context<Self>) {
+        if self.has_more && !self.loading && self.query.is_empty()
+            && !matches!(self.category, Category::Pinned | Category::Tag(_))
+            && row.saturating_add(5) >= self.filtered.len() {
+            self.loaded_db_rows += self.page_size;
+            self.request_list(); cx.notify();
+        }
+    }
+
+    pub(crate) fn load_more_for_viewport(&mut self, cx: &mut Context<Self>) {
+        let first = self.scroll.logical_scroll_top().item_ix;
+        let visible_budget = (f32::from(self.scroll.viewport_bounds().size.height) / 67.0).ceil() as usize;
+        self.load_more_near(first.saturating_add(visible_budget + 1), cx);
     }
 
     fn restore_selection(&mut self, keep_id: Option<i64>) {
         if let Some(id) = keep_id {
             if let Some(pos) = self.filtered.iter().position(|&i| self.entries[i].id == id) {
                 self.selected = pos;
-                self.scroll.scroll_to_item(pos, ScrollStrategy::Nearest);
                 return;
             }
         }
         if self.selected >= self.filtered.len() {
             self.selected = self.filtered.len().saturating_sub(1);
         }
-        self.scroll.scroll_to_item(self.selected, ScrollStrategy::Nearest);
+
+    }
+
+    pub(crate) fn select_entry(&mut self, id: i64) -> bool {
+        let Some(row) = self.filtered.iter().position(|&i| self.entries[i].id == id) else { return false; };
+        self.selected = row; true
     }
 
     fn selected_entry(&self) -> Option<&ClipboardEntry> {
@@ -678,6 +759,7 @@ impl PanelModel {
     }
 
     fn upsert_entry(&mut self, entry: ClipboardEntry, cx: &mut Context<Self>) {
+        let selected_id = self.selected_entry_id();
         // Server-owned result sets (search / tag filter) refresh wholesale.
         if !self.query.is_empty() {
             self.request_list();
@@ -689,14 +771,17 @@ impl PanelModel {
             self.entries.push(entry);
         }
         self.entries.sort_by(Self::entry_less);
-        self.recompute_filtered();
+        self.recompute_filtered(cx);
+        self.restore_selection(selected_id);
         cx.notify();
     }
 
     fn remove_entry(&mut self, id: i64, cx: &mut Context<Self>) {
+        let selected_id = self.selected_entry_id();
         if self.entries.iter().any(|e| e.id == id) {
             self.entries.retain(|e| e.id != id);
-            self.recompute_filtered();
+            self.recompute_filtered(cx);
+            self.restore_selection(selected_id);
             cx.notify();
         }
         // Note: pinned mode auto-hide session entries may not be loaded;
@@ -782,6 +867,8 @@ impl PanelModel {
                 }
                 // Session rows persist to a new positive ID: track it.
                 if new_id != old_id {
+                    for row in &mut self.list_rows { if row.id == old_id { row.id = new_id; } }
+                    if let Some(focus) = self.row_focus.remove(&old_id) { self.row_focus.insert(new_id, focus); }
                     if let Some(e) = self.entries.iter_mut().find(|e| e.id == old_id) {
                         e.id = new_id;
                     }
@@ -805,6 +892,8 @@ impl PanelModel {
                     return;
                 }
                 if new_id != old_id {
+                    for row in &mut self.list_rows { if row.id == old_id { row.id = new_id; } }
+                    if let Some(focus) = self.row_focus.remove(&old_id) { self.row_focus.insert(new_id, focus); }
                     if let Some(e) = self.entries.iter_mut().find(|e| e.id == old_id) {
                         e.id = new_id;
                     }
@@ -820,10 +909,13 @@ impl PanelModel {
                 self.status_hint = Some("标签已保存".into());
             }
             OpReply::ReorderDone { error } => {
+                self.pin_reorder_pending = false;
                 if let Some(e) = error {
                     self.status_hint = Some(format!("排序失败: {e}"));
                 }
-                // update_pinned_order publishes ClipboardChanged → reload.
+                // Reconcile from storage on both success and failure.
+                self.request_list();
+                cx.notify();
             }
             OpReply::Deleted { id, error } => {
                 if let Some(e) = error {
@@ -972,6 +1064,7 @@ impl PanelModel {
         if let Some(raw) = map.get("app.theme_customization") {
             self.customization = theme::Customization::parse(raw);
         }
+        self.sync_list_rows(cx);
         self.refresh_background_image(cx);
         theme::apply(&self.theme_id, &self.color_mode, &self.customization, Some(window), cx);
         self.refresh_preview_background(cx);
@@ -1046,17 +1139,8 @@ impl PanelModel {
         let len = self.filtered.len() as isize;
         let next = (self.selected as isize + delta).clamp(0, len - 1) as usize;
         self.selected = next;
-        self.scroll.scroll_to_item(next, ScrollStrategy::Nearest);
-        // Incremental loading: extend the window when nearing the bottom.
-        if self.has_more
-            && !self.loading
-            && self.query.is_empty()
-            && !matches!(self.category, Category::Pinned | Category::Tag(_))
-            && next + 5 >= self.filtered.len()
-        {
-            self.loaded_db_rows += self.page_size;
-            self.request_list();
-        }
+        self.reveal_row(next);
+        self.load_more_near(next, cx);
         cx.notify();
     }
 
@@ -1098,7 +1182,8 @@ impl PanelModel {
     }
 
     pub fn paste_selected(&mut self, rich: bool, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.desktop.quitting || self.desktop.open || self.extensions.lane.is_some() { return; }
+        if self.desktop.quitting || self.desktop.open || self.extensions.lane.is_some()
+            || self.pin_drag_source.is_some() { return; }
         let Some(entry) = self.selected_entry().cloned() else {
             return;
         };
@@ -1115,6 +1200,10 @@ impl PanelModel {
     /// Esc: close overlay → clear query → hide.
     pub fn on_dismiss(&mut self, _: &DismissPanel, window: &mut Window, cx: &mut Context<Self>) {
         if self.desktop.quitting { return; }
+        if self.pin_drag_source.take().is_some() {
+            cx.stop_active_drag(window); self.pin_drop_target = None; self.pin_drag_scroll = 0.0;
+            cx.notify(); return;
+        }
         if self.desktop.open {
             self.desktop.open = false;
             cx.notify();
@@ -1140,9 +1229,7 @@ impl PanelModel {
             }
         }
         if !self.query.is_empty() {
-            self.input.update(cx, |input, cx| {
-                input.set_value("", window, cx);
-            });
+            self.clear_search(window, cx);
             return;
         }
         if self.tag_only {
@@ -1262,6 +1349,7 @@ impl PanelModel {
     }
 
     pub fn on_move_pinned(&mut self, up: bool, cx: &mut Context<Self>) {
+        if self.pin_reorder_pending || self.desktop.quitting { return; }
         let Some(entry) = self.selected_entry().cloned() else { return };
         if !entry.is_pinned {
             self.status_hint = Some("仅置顶条目可排序（先按 Alt+P 置顶）".into());
@@ -1293,7 +1381,100 @@ impl PanelModel {
             .enumerate()
             .map(|(i, &id)| (id, n - i as i64))
             .collect();
-        let _ = self.ops_tx.send(OpRequest::ReorderPins { orders });
+        self.pin_reorder_pending = self.ops_tx.send(OpRequest::ReorderPins { orders }).is_ok();
+        self.status_hint = Some("正在更新置顶顺序…".into());
+        cx.notify();
+    }
+
+    /// A dedicated content drag never enters native caption moving or pastes.
+    pub fn start_pin_drag(&mut self, id: i64, cx: &mut Context<Self>) {
+        if self.desktop.quitting || self.pin_reorder_pending { return; }
+        if !self.entries.iter().any(|e| e.id == id && e.is_pinned) { return; }
+        self.pin_drag_epoch += 1;
+        let epoch = self.pin_drag_epoch;
+        self.pin_drag_source = Some(id);
+        self.pin_drop_target = None;
+        self.pin_drag_scroll = 0.0;
+        self.hover_preview_ended(cx);
+        if let Some(row) = self.filtered.iter().position(|&i| self.entries[i].id == id) { self.selected = row; }
+        // Keep scrolling at a viewport edge even while the pointer is still.
+        // Native list virtualization continues rendering only the new viewport.
+        cx.spawn(async move |this, cx| {
+            let mut released_at: Option<std::time::Instant> = None;
+            loop {
+                cx.background_executor().timer(std::time::Duration::from_millis(20)).await;
+                let keep = this.update_in(cx, |m, window, cx| {
+                    if m.pin_drag_epoch != epoch { return false; }
+                    if !win32::drag_input_held() {
+                        m.pin_drag_scroll = 0.0;
+                        // Give the ordinary mouse-up/drop dispatch time to run.
+                        if released_at.get_or_insert_with(std::time::Instant::now).elapsed()
+                            >= std::time::Duration::from_millis(80) {
+                            cx.stop_active_drag(window);
+                        }
+                    } else { released_at = None; }
+                    if !cx.has_active_drag() || !m.visible || m.desktop.quitting
+                        || m.settings_open || m.desktop.open || m.extensions.lane.is_some()
+                        || m.pin_drag_source != Some(id) {
+                        if m.pin_drag_source == Some(id) { cx.stop_active_drag(window); }
+                        m.pin_drag_source = None; m.pin_drop_target = None; m.pin_drag_scroll = 0.0;
+                        m.pin_drag_pointer = None;
+                        cx.notify(); return false;
+                    }
+                    if m.pin_drag_scroll != 0.0 {
+                        m.scroll.scroll_by(px(m.pin_drag_scroll));
+                        m.load_more_for_viewport(cx);
+                        m.refresh_pin_drop_target(cx); cx.notify();
+                    }
+                    true
+                }).unwrap_or(false);
+                if !keep { break; }
+            }
+        }).detach();
+        cx.notify();
+    }
+
+    pub fn pin_drag_edge(&mut self, position: gpui::Point<gpui::Pixels>, cx: &mut Context<Self>) {
+        self.pin_drag_pointer = Some(position);
+        let bounds = self.scroll.viewport_bounds();
+        self.pin_drag_scroll = if position.x < bounds.left() || position.x > bounds.right() { 0.0 }
+            else if position.y < bounds.top() + px(28.) { -8.0 }
+            else if position.y > bounds.bottom() - px(28.) { 8.0 } else { 0.0 };
+        self.refresh_pin_drop_target(cx);
+    }
+
+    fn refresh_pin_drop_target(&mut self, cx: &mut Context<Self>) {
+        let mut target = None;
+        if let Some(position) = self.pin_drag_pointer {
+            if self.scroll.viewport_bounds().contains(&position) {
+                let first = self.scroll.logical_scroll_top().item_ix;
+                for row in first..self.filtered.len().min(first.saturating_add(64)) {
+                    let entry = &self.entries[self.filtered[row]];
+                    if !entry.is_pinned || Some(entry.id) == self.pin_drag_source { continue; }
+                    if let Some(bounds) = self.scroll.bounds_for_item(row) {
+                        if bounds.contains(&position) {
+                            target = Some((entry.id, position.y >= bounds.center().y)); break;
+                        }
+                    }
+                }
+            }
+        }
+        if self.pin_drop_target != target { self.pin_drop_target = target; cx.notify(); }
+    }
+
+    pub fn drop_pinned(&mut self, source: i64, target: i64, after: bool, cx: &mut Context<Self>) {
+        self.pin_drag_source = None; self.pin_drop_target = None; self.pin_drag_scroll = 0.0;
+        if self.desktop.quitting || self.pin_reorder_pending || source == target { cx.notify(); return; }
+        let mut order: Vec<i64> = self.entries.iter().filter(|e| e.is_pinned).map(|e| e.id).collect();
+        if !order.contains(&source) || !order.contains(&target) { cx.notify(); return; }
+        let old = order.clone();
+        order.retain(|id| *id != source);
+        let target_ix = order.iter().position(|id| *id == target).unwrap();
+        order.insert(target_ix + usize::from(after), source);
+        if old == order { cx.notify(); return; }
+        let n = order.len() as i64;
+        let orders = order.into_iter().enumerate().map(|(i, id)| (id, n - i as i64)).collect();
+        self.pin_reorder_pending = self.ops_tx.send(OpRequest::ReorderPins { orders }).is_ok();
         self.status_hint = Some("正在更新置顶顺序…".into());
         cx.notify();
     }
@@ -1669,7 +1850,7 @@ impl PanelModel {
     /// frontend parity). No-op unless compact mode is on and the panel is
     /// visible.
     pub fn hover_preview_started(&mut self, row: usize, cx: &mut Context<Self>) {
-        if self.desktop.quitting || self.desktop.open || self.extensions.lane.is_some() || !self.compact_mode || !self.visible {
+        if self.desktop.quitting || self.desktop.open || self.extensions.lane.is_some() || self.pin_drag_source.is_some() || !self.compact_mode || !self.visible {
             return;
         }
         let Some(entry) = self

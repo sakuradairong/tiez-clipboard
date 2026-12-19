@@ -432,6 +432,13 @@ pub fn ex_style_has_noactivate(hwnd: HWND) -> bool {
     }
 }
 
+/// Read only while our content drag is active, to recover a mouse-up that a
+/// passive background window may miss outside its client area. No hook/input.
+pub fn drag_input_held() -> bool {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, VK_ESCAPE, VK_LBUTTON};
+    unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 && GetAsyncKeyState(VK_ESCAPE.0 as i32) >= 0 }
+}
+
 /// GPUI 0.3 answers MA_ACTIVATE even for WS_EX_NOACTIVATE. Keep our
 /// pinned host passive and move caption hitboxes without entering the
 /// activating native caption loop. Coordinates stay in physical screen pixels.

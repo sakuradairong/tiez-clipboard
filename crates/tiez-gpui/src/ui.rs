@@ -13,7 +13,7 @@ use gpui_component::{ActiveTheme, Sizable as _, h_flex, v_flex};
 use crate::model::{Category, Overlay, PanelModel};
 
 
-const CARD_H: f32 = 96.0;
+use crate::card_layout::{for_entry, HEADER_HEIGHT, IMAGE_HEIGHT};
 
 /// Root layout + action routing (bindings live in model::install_keybindings).
 pub fn render_panel(
@@ -134,7 +134,7 @@ fn render_search_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Di
                 if event.button == gpui::MouseButton::Left { m.activate_for_input(cx); }
             }))
             .child(Input::new(&input).small()))
-        .when(!model.query.is_empty(), |row| row.child(icon_button("search-clear", "close", "清空搜索", theme.muted_foreground, cx.listener(|m, _, w, cx| { m.input.update(cx, |input, cx| input.set_value("", w, cx)); }))))
+        .when(!model.query.is_empty(), |row| row.child(icon_button("search-clear", "close", "清空搜索", theme.muted_foreground, cx.listener(|m, _, w, cx| m.clear_search(w, cx)))))
 }
 
 fn render_pinned_toggle(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> impl IntoElement {
@@ -144,7 +144,7 @@ fn render_pinned_toggle(model: &mut PanelModel, cx: &mut Context<PanelModel>) ->
         .cursor_pointer().text_size(px(11.)).text_color(cx.theme().muted_foreground)
         .hover(|s| s.bg(cx.theme().secondary.opacity(0.5)))
         .on_mouse_down(gpui::MouseButton::Left, cx.listener(|m, _, _, cx| {
-            m.pinned_collapsed = !m.pinned_collapsed; m.recompute_filtered(); cx.notify();
+            m.pinned_collapsed = !m.pinned_collapsed; m.recompute_filtered(cx); cx.notify();
         })).child(SharedString::from(text))
 }
 
@@ -277,12 +277,18 @@ fn render_category_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> 
     row.into_any_element()
 }
 
-fn render_list(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
+fn render_list(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> impl IntoElement {
     let theme = cx.theme();
     let muted = theme.muted_foreground;
     let count = model.filtered.len();
 
-    div()
+    div().id("entry-list-viewport")
+        .capture_any_mouse_up(cx.listener(|m, event: &gpui::MouseUpEvent, _, cx| {
+            if event.button == gpui::MouseButton::Left { m.load_more_for_viewport(cx); }
+        }))
+        .on_drag_move::<PinnedDrag>(cx.listener(|m, event: &gpui::DragMoveEvent<PinnedDrag>, _, cx| {
+            m.pin_drag_edge(event.event.position, cx);
+        }))
         .w_full().relative()
         .flex_1()
         .min_h_0()
@@ -290,16 +296,11 @@ fn render_list(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
         .py_1()
         .overflow_hidden()
         .child(
-            gpui::uniform_list(
-                "entries",
-                count,
-                cx.processor(move |this, range: std::ops::Range<usize>, _window, cx| {
-                    range.map(|row| render_card(this, row, cx)).collect::<Vec<_>>()
-                }),
-            )
-            .track_scroll(&model.scroll)
+            gpui::list(model.scroll.clone(),
+                cx.processor(|this, row, _window, cx| render_card(this, row, cx)))
             .size_full(),
         )
+        .child(gpui_component::scroll::Scrollbar::vertical(&model.scroll))
         .when(count == 0, |d| {
             let empty = if model.loading { "加载中…" } else { if model.query.is_empty() { "还没有内容，复制文字或图片即可开始" } else { "没有找到内容，试试更短的关键词" } };
             d.child(
@@ -322,47 +323,95 @@ fn render_card(model: &mut PanelModel, row: usize, cx: &mut Context<PanelModel>)
     let is_image = entry.content_type == "image";
     let thumbnail = model.thumbnail(entry.id).cloned();
     if is_image && thumbnail.is_none() { model.ensure_thumbnail(index, cx); }
+    let layout = for_entry(&entry, model.item_font_size, model.tag_font_size);
     let id = entry.id;
     let pinned = entry.is_pinned;
-    let mut body = v_flex().id(SharedString::from(format!("card-body-{row}")))
-        .w_full().flex_1().min_w_0().min_h_0().overflow_hidden().cursor_pointer()
+    let drop_target = model.pin_drop_target.filter(|(target, _)| *target == id);
+    let mut body = v_flex().id(SharedString::from(format!("card-body-{id}")))
+        .w_full().h(px(layout.body_height)).flex_none().min_w_0().overflow_hidden().cursor_pointer()
         .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |m, _, w, cx| {
-            m.selected = row; m.paste_selected(true, w, cx);
+            if m.select_entry(id) { m.paste_selected(true, w, cx); }
         }));
     if is_image {
-        body = body.child(div().w_full().h_full().max_h(px(48.)).overflow_hidden().flex().items_center()
-            .when_some(thumbnail.clone(), |d, image| d.child(img(image).h_full().max_h(px(48.)).max_w_full().object_fit(gpui::ObjectFit::Contain)))
+        body = body.child(div().w_full().h_full().max_h(px(IMAGE_HEIGHT)).overflow_hidden().flex().items_center()
+            .when_some(thumbnail.clone(), |d, image| {
+                let size = image.size(0);
+                let width = IMAGE_HEIGHT * i32::from(size.width).max(1) as f32 / i32::from(size.height).max(1) as f32;
+                d.child(img(image).h(px(IMAGE_HEIGHT)).w(px(width)).max_w_full().object_fit(gpui::ObjectFit::Contain))
+            })
             .when(thumbnail.is_none(), |d| d.text_size(px(12.)).text_color(theme.muted_foreground).child("图片 · 正在准备预览")));
     } else {
-        // Keep complete lines at the largest saved font sizes, including tags.
-        let lines = if model.item_font_size > 15 && !entry.tags.is_empty() { 1 } else { 2 };
-        for line in entry.preview.lines().take(lines) {
+        for line in entry.preview.lines().take(layout.text_lines) {
             body = body.child(div().w_full().min_w_0().truncate().text_size(px(model.item_font_size as f32))
-                .line_height(relative(1.3)).child(SharedString::from(line.to_string())));
+                .h(px((model.item_font_size as f32 * 1.35).ceil())).flex_none()
+                .line_height(relative(1.35)).child(SharedString::from(line.to_string())));
         }
     }
     let tags = entry.tags.iter().take(2).map(|t| format!("#{t}")).collect::<Vec<_>>().join("  ");
-    div().id(SharedString::from(format!("card-row-{row}"))).group("card")
-        .w_full().h(px(CARD_H)).pb_1()
+    div().id(SharedString::from(format!("card-row-{id}"))).group("card")
+        .w_full().h(px(layout.height)).pb_1().relative()
+        .track_focus(model.row_focus.get(&id).expect("virtual row focus"))
+        .when(pinned, |card| card
+            .on_drop(cx.listener(move |m, drag: &PinnedDrag, window, cx| {
+                let current_row = m.filtered.iter().position(|&i| m.entries[i].id == id);
+                let after = current_row.and_then(|r| m.scroll.bounds_for_item(r))
+                    .is_some_and(|bounds| window.mouse_position().y >= bounds.center().y);
+                m.drop_pinned(drag.id, id, after, cx);
+            })))
         .on_hover(cx.listener(move |m, hovered: &bool, _, cx| {
-            if *hovered { m.hover_preview_started(row, cx); } else { m.hover_preview_ended(cx); }
+            if *hovered {
+                if let Some(current) = m.filtered.iter().position(|&i| m.entries[i].id == id) { m.hover_preview_started(current, cx); }
+            } else { m.hover_preview_ended(cx); }
         }))
         .child(v_flex().w_full().h_full().min_w_0().px_3().py_1().rounded(px(9.))
             .border_1().border_color(if selected { theme.accent.opacity(0.5) } else { theme.border.opacity(0.45) })
             .bg(if selected { theme.secondary_hover } else { theme.secondary })
             .hover(|s| s.bg(theme.secondary_hover))
-            .child(h_flex().w_full().h(px(23.)).flex_none().gap_1().items_center()
+            .child(h_flex().w_full().h(px(HEADER_HEIGHT)).flex_none().gap_1().items_center()
+                .when(pinned, |header| header.child(pin_grip(id, !model.pin_reorder_pending, cx)))
                 .child(div().flex_1().min_w_0().truncate().text_size(px(10.)).text_color(theme.muted_foreground)
                     .child(SharedString::from(format!("{}  {}", type_name(&entry.content_type), short_source(&entry.source_app)))))
-                .child(icon_button("act-detail", "open", "查看详情 · Alt+D", theme.muted_foreground, cx.listener(move |m, _, w, cx| { m.selected = row; m.on_open_detail(&crate::model::OpenDetailAct, w, cx); })))
-                .child(icon_button("act-pin", "pin", "置顶 / 取消置顶 · Alt+P", if pinned { theme.accent } else { theme.muted_foreground }, cx.listener(move |m, _, _, cx| {
-                    let _ = m.ops_tx.send(crate::ops::OpRequest::Pin { id, pinned: !pinned }); cx.notify();
+                .child(icon_button("act-detail", "open", "查看详情 · Alt+D", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.on_open_detail(&crate::model::OpenDetailAct, w, cx); } })))
+                .child(icon_button("act-pin", "pin", "置顶 / 取消置顶 · Alt+P", if pinned { theme.accent } else { theme.muted_foreground }, cx.listener(move |m, _, w, cx| {
+                    if m.select_entry(id) { m.on_pin_selected(&crate::model::PinSelectedAct, w, cx); }
                 })))
-                .child(icon_button("act-more", "more", "更多操作", theme.muted_foreground, cx.listener(move |m, _, _, cx| { m.selected = row; m.action_menu = Some(id); m.tools_open = false; cx.notify(); })))
+                .child(icon_button("act-more", "more", "更多操作", theme.muted_foreground, cx.listener(move |m, _, _, cx| { if m.select_entry(id) { m.action_menu = Some(id); m.tools_open = false; cx.notify(); } })))
                 .child(div().flex_none().w(px(46.)).text_right().text_size(px(10.)).text_color(theme.muted_foreground).child(SharedString::from(relative_time(entry.timestamp)))))
+            .child(div().h(px(4.)).flex_none())
             .child(body)
-            .when(!tags.is_empty(), |d| d.child(div().w_full().truncate().text_size(px(model.tag_font_size as f32))
+            .when(!tags.is_empty(), |d| d.child(div().w_full().h(px(layout.tag_height)).flex_none().truncate().text_size(px(model.tag_font_size as f32))
                 .text_color(theme.muted_foreground).child(SharedString::from(tags)))))
+        .when_some(drop_target, |card, (_, after)| card.child(div().absolute().left(px(8.)).right(px(8.)).h(px(2.))
+            .when(after, |line| line.bottom(px(3.)))
+            .when(!after, |line| line.top_0()).bg(theme.accent)))
+        .into_any_element()
+}
+
+#[derive(Clone)]
+struct PinnedDrag { id: i64 }
+
+struct PinDragPreview;
+impl gpui::Render for PinDragPreview {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        div().px_3().py_2().rounded(px(8.)).bg(cx.theme().popover).text_color(cx.theme().foreground)
+            .text_size(px(12.)).child("调整置顶顺序")
+    }
+}
+
+fn pin_grip(id: i64, enabled: bool, cx: &Context<PanelModel>) -> AnyElement {
+    let weak = cx.entity().downgrade();
+    let color = cx.theme().muted_foreground;
+    div().id("pin-grip").size(px(18.)).flex_none().flex().items_center().justify_center()
+        .occlude().rounded(px(4.)).opacity(if enabled { 1.0 } else { 0.4 })
+        .when(enabled, |grip| grip.cursor_pointer().hover(|s| s.bg(color.opacity(0.12))))
+        .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("拖动调整置顶顺序 · Alt+↑/↓").build(window, cx))
+        .when(enabled, |grip| grip.on_drag(PinnedDrag { id }, move |drag, _, window, cx| {
+            let _ = weak.update(cx, |m, cx| {
+                m.start_pin_drag(drag.id, cx); m.pin_drag_edge(window.mouse_position(), cx);
+            });
+            cx.new(|_| PinDragPreview)
+        }))
+        .child(gpui::svg().path("ui/grip.svg").size(px(13.)).text_color(color))
         .into_any_element()
 }
 
@@ -870,6 +919,7 @@ pub struct UiAssets;
 impl gpui::AssetSource for UiAssets {
     fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
         let bytes: &[u8] = match path {
+            "ui/grip.svg" => include_bytes!("../../../assets/ui/grip.svg"),
             "ui/pin.svg" => include_bytes!("../../../assets/ui/pin.svg"),
             "ui/more.svg" => include_bytes!("../../../assets/ui/more.svg"),
             "ui/settings.svg" => include_bytes!("../../../assets/ui/settings.svg"),
