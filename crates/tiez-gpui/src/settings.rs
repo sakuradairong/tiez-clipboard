@@ -1046,8 +1046,10 @@ impl SettingsModel {
                     .bg(cx.theme().input)
                     .px_1()
                     .flex_1().min_w(px(140.))
-                    .occlude().on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
-                        if let Some(hwnd) = crate::model::hwnd_of(window) { crate::win32::activate_panel(crate::win32::HWND(hwnd as *mut _)); }
+                    .occlude().capture_any_mouse_down(|event, window, _| {
+                        if event.button == gpui::MouseButton::Left {
+                            if let Some(hwnd) = crate::model::hwnd_of(window) { crate::win32::activate_panel(crate::win32::HWND(hwnd as *mut _)); }
+                        }
                     }).child(Input::new(&self.accent_input).small()),
             )
             .child(
@@ -1128,8 +1130,10 @@ impl SettingsModel {
                         .bg(cx.theme().input)
                         .px_1()
                         .flex_1().min_w(px(140.))
-                        .occlude().on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
-                            if let Some(hwnd) = crate::model::hwnd_of(window) { crate::win32::activate_panel(crate::win32::HWND(hwnd as *mut _)); }
+                        .occlude().capture_any_mouse_down(|event, window, _| {
+                            if event.button == gpui::MouseButton::Left {
+                                if let Some(hwnd) = crate::model::hwnd_of(window) { crate::win32::activate_panel(crate::win32::HWND(hwnd as *mut _)); }
+                            }
                         }).child(Input::new(&self.preset_input).small()),
                 )
                 .child(
