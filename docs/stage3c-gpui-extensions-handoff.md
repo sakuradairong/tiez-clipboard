@@ -38,31 +38,39 @@
 
 ## 3. 云同步
 
-对齐当前 Tauri 客户端：**没有 HTTP 提供商开关**，只读 WebDAV 设置。
+实现在 `extensions/cloud.rs`（回声防护和应用）和 `extensions/cloud_protocol.rs`（线协议）。旧 Tauri 客户端没有改。React 设置里 HTTP 提供商仍是注释，Tauri `get_config` 仍强制 WebDAV。
 
-已做：
+提供商：
 
-- 设置键沿用 `cloud_sync_enabled`、`cloud_sync_auto`、`cloud_sync_webdav_url`、`cloud_sync_webdav_username`、`cloud_sync_webdav_password`（空则回退 `cloud_sync_api_key`）、`cloud_sync_webdav_base_path`（默认 `tiez-sync`）、`cloud_sync_interval_sec`（5–3600，默认 120）、`cloud_sync_content_prefs`。
-- `app.anon_id` 为空时写一个 uuid v4，不读机器码。
-- `PUT {base}/devices/{device_id}.json`，正文是 `device_id`、`updated_at`、`latest_op_seq`、`entries`。
-- `PROPFIND` Depth 1 列出其他 `*.json`，最多 24 个设备，本地快照最多 500 条。
-- 合并走 `process_new_entry`，删除走内容哈希查询后 `core.delete`。敏感标签条目不上传。
-- 图片只有已经是 data URL，或文件位于应用数据目录内且不超过 8MB，才会内联。其他路径的剪贴板图片不会进快照。
-- 表情收藏以 `content_type=emoji_sync` 放进同一份快照。
-- 应用远程变更时置 `APPLYING`。代数与回复一起回到 UI；只有代数仍是最新一次应用时才清除。因此远程写入触发的 `SyncRequested` 不会再开一轮同步。
-- 本地变更的 `SyncRequested` 会 `request_soon`。自动同步开启时，下一次 pulse 不等满间隔。自动同步关闭时该标志被丢掉，与 Tauri `request_cloud_sync` 一致。
-- 「立即同步」不看间隔，也不看自动同步开关，但必须已启用且 WebDAV 地址非空。
+- `cloud_sync_webdav_url` 非空时只用 WebDAV，即使 `cloud_sync_provider=http`。
+- 没有 WebDAV 地址、`cloud_sync_provider` 恰好是 `http`、且 `cloud_sync_server` 非空时，才 `POST {server}/api/v1/clipboard/sync`。请求体是 `device_id`、`cursor`、`entries`，密钥非空时带 Bearer `cloud_sync_api_key`。响应只接受 `cursor` 和 `entries`。
+- 没有 WebDAV 地址且提供商不是 `http` 时，沿用旧客户端的回退：把 `cloud_sync_server` 当成 WebDAV 根。不要把这种配置理解成 HTTP。
 
-未做，不要当成已经互通：
+WebDAV 路径与旧客户端相同：`{base}/devices`、`settings`、`ops`、`blobs`、`head.json`。默认 base 是 `tiez-sync`。操作日志文件名是 `{device}__{seq:020}.json`，每批最多 400 条。附件是 `{blobs}/{hash前两位}/{kind}_{sha256}.blob`，`kind` 为 `image`、`content` 或 `html`。图片在上传操作日志前外置；正文超过 12KB、HTML 超过 24KB 同样外置。设备快照仍带完整正文字段，不把附件哈希当成快照正文。
 
-- HTTP API、操作日志批次、blob 侧车、`head.json`、设置快照。
-- 不写 `cloud_sync_cursor`，也不写 Tauri 的 WebDAV 游标或 blob 缓存键。
-- `cloud_sync_snapshot_interval_min` 只解析并保存，供原版客户端。本主机的自动周期是间隔秒数，因为这里没有操作日志。
-- 剪贴板接力共享密钥仍在 Tauri 的系统密钥库，GPUI 没有这块界面。
-- PROPFIND 只从 `href>` 里抠 `.json` 文件名，不是完整 XML 解析。
-- MKCOL 把 200/201/204/301/405/409 当成目录已存在。目录是否真的建出来没有跑过。
-- 同一条图片若哈希和正文都对不上，仍可能重复插入。
-- 没有和正在运行的 Tauri 客户端对过快照。两个进程同时打开同一数据库会各做一轮同步。只运行一个主机。
+写入门：`PUT` 之前先 `GET`。404、409 或空白正文可以新建。JSON 不完整、根对象缺必要字段、字段类型不符，或出现已知名单以外的键时，不 `PUT`、不 `DELETE`，状态记为异常。名单是旧结构里的字段：快照 `device_id`、`updated_at`、`latest_op_seq`、`entries`；条目含 `content_blob_hash` 和 `html_blob_hash`；`head.json` 只有 `updated_at` 和 `devices`。设置快照里的值必须全是字符串，并且排除身份、接力密钥、表情收藏、窗口几何和全部 `cloud_sync_*` 记账键。
+
+不完整条目不插入，也不当删除处理。附件下载失败则这一批不合并、不推进该设备游标。哈希对不上或哈希格式无效的条目跳过。图片只从 `attachments` 和 `emoji_favorites` 读取，且不超过 8MB；读不出的图片不进入快照，本次也不覆盖设备快照。
+
+`app.anon_id` 必须能按旧规则收成 8 或 9 位十六进制。空值或无法归一就停止，不生成 uuid，不读机器码，不清 `cloud_sync_local_index`。能归一但和原值不同时，只把设置改成短身份，不删索引。这和 Tauri 在迁移身份时清空索引不同。
+
+本地表 `cloud_sync_tombstones` 或 `cloud_sync_local_index` 不存在时停止 WebDAV，不另建表。HTTP 不要求索引表，但仍要求删除记录表。
+
+游标键沿用 `cloud_sync_webdav_local_seq`、`cloud_sync_webdav_op_cursor_map`、`cloud_sync_webdav_blob_cache`、三次快照/重建时间、`cloud_sync_settings_applied_at` 和 `cloud_sync_cursor`。快照间隔用 `cloud_sync_snapshot_interval_min`（5–1440 分钟，默认 720）。手动同步强制一轮快照。成功的 WebDAV 轮次也会把 `cloud_sync_cursor` 写成当前毫秒，与旧客户端相同。
+
+回声防护没变：`APPLYING` 只在真正应用非空批次时置位，代数匹配才清除。`unchanged` 不覆盖状态、不清防护。单库只运行一个主机；两个进程会各自同步。界面和错误文案都写了这句话。
+
+和旧客户端的差异，不能当成已经互通：
+
+- 不读机器码，因此空的 `app.anon_id` 不能自己变成旧客户端的设备号。
+- 身份迁移不清本地索引。
+- 富文本图片地址用字符串扫描改写，不是旧代码里的正则。
+- 图片附件拉下来后仍以 data URL 交给 `process_new_entry`，不先写成旧客户端那种历史路径。
+- 拉操作日志一轮最多 2000 批，其余留到下一轮。
+- 自己的操作日志只在快照和 `head.json` 都成功发布、且该文件本身通过字段门之后才删除。
+- PROPFIND 仍只抠 `href>`。MKCOL 仍把 200/201/204/301/405/409 当成目录已在。
+- 一次同步占住 ops 线程。单次 HTTP 超时 45 秒，失败最多重试 3 次，所以大库会比 45 秒更久。
+- 没有和正在运行的 Tauri 或 WebDAV 服务对过。编译通过不是互通。
 
 ## 4. 文件传输
 
@@ -90,6 +98,6 @@
 
 ## 7. 不要动的边界
 
-未改 `src/`、`src-tauri/`、`crates/tiez-core` 的源码，也未改根目录 `rust-toolchain.toml`。GPUI 自己的工具链仍是 `crates/tiez-gpui/rust-toolchain.toml` 里的 1.100.1。新增依赖只在 `crates/tiez-gpui/Cargo.toml`：`serde`、`serde_json`、`reqwest`（rustls，无 blocking）、`rusqlite`（bundled）、`qrcode`、`urlencoding`、`uuid`。Tokio 增加了 `net`、`io-util`、`sync`。
+未改 `src/`、`src-tauri/`、`crates/tiez-core` 的源码，也未改根目录 `rust-toolchain.toml`。GPUI 自己的工具链仍是 `crates/tiez-gpui/rust-toolchain.toml` 里的 1.100.1。依赖只加在 `crates/tiez-gpui/Cargo.toml`：`serde`、`serde_json`、`reqwest`（rustls，无 blocking）、`rusqlite`（bundled）、`qrcode`、`urlencoding`、`sha2`（附件内容哈希，不是构建校验）。不再用 `uuid` 生成设备号。Tokio 有 `net`、`io-util`、`sync`。
 
 检查命令只有在 `crates/tiez-gpui` 目录执行的 `cargo +1.100.1 check`。这次检查结束时退出码为 0，输出里没有警告。没有测试、没有 `--smoke`、没有启动 exe、没有 GitNexus。编译通过不等于同步、监听、粘贴或识别已经在桌面上跑通。

@@ -74,9 +74,10 @@ fn render_cloud(model: &mut PanelModel, window: &mut Window, cx: &mut Context<Pa
             .child("立即同步"),
     );
     body = body.child(note(&status));
+    body = body.child(note("同一数据库只运行一个主机。远程文档如果解析失败或带有不认识的字段，这里不会覆盖它。"));
     lane_shell(
         "云同步",
-        "仅 WebDAV。自动同步按间隔秒数推送本机快照并合并其他设备；全量分钟数仍写入设置，供原版客户端使用。",
+        "WebDAV 走操作日志、附件、完整快照和设置快照。只有 cloud_sync_provider=http 且没有 WebDAV 地址时才走 HTTP。",
         model,
         window,
         cx,

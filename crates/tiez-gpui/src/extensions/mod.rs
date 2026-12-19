@@ -5,6 +5,7 @@
 //! other. Handoff details are in `docs/stage3c-gpui-extensions-handoff.md`.
 
 mod cloud;
+mod cloud_protocol;
 mod emoji;
 mod ocr;
 mod transfer;

@@ -8,7 +8,8 @@ The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0
 
 ### Added
 
-- GPUI 主面板增加云同步、局域网文件传输、表情和图片识别入口。四项功能走独立扩展模块，经现有操作线程复用 `tiez-core`；原 React 前端、Tauri 和根工具链保持不变。云同步目前只接 WebDAV 设备快照，文件传输只接基础收发页面。详见[扩展交接说明](docs/stage3c-gpui-extensions-handoff.md)。本阶段只做了编译检查，没有运行程序。
+- GPUI 主面板增加云同步、局域网文件传输、表情和图片识别入口。四项功能走独立扩展模块，经现有操作线程复用 `tiez-core`；原 React 前端、Tauri 和根工具链保持不变。详见[扩展交接说明](docs/stage3c-gpui-extensions-handoff.md)。本阶段只做了编译检查，没有运行程序。
+- GPUI 云同步补上与原版相同形状的 WebDAV 操作日志、附件、完整设备快照、设置快照，以及显式 HTTP 同步。远程 JSON 解析失败、缺字段或带有不认识的字段时不覆盖。没有和旧客户端实测互通。
 
 ### Changed
 

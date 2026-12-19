@@ -5941,12 +5941,12 @@ dependencies = [
  "rusqlite",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "smallvec",
  "smol",
  "tiez-core",
  "tokio",
  "urlencoding",
- "uuid",
  "windows 0.62.2",
 ]
 
