@@ -203,6 +203,7 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
             model.on_open_settings(&crate::model::OpenSettingsAct, window, cx);
         }
         UiEvent::OpenExtension(lane) => {
+            model.extensions_from_settings = model.settings_open;
             model.settings_open = false;
             model.desktop.open = false;
             model.toggle_lane(lane, cx);
@@ -557,14 +558,14 @@ pub fn render(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElemen
             cx.listener(|model, _, window, cx| dispatch(model, UiEvent::Quit, window, cx))));
 
     v_flex().absolute().inset_0().occlude().bg(theme.background).text_color(theme.foreground)
-        .rounded(px(10.)).child(h_flex().p_3().justify_between().border_b_1().border_color(theme.border)
+        .rounded(px(10.)).child(h_flex().w_full().h(px(38.)).px_3().gap_1().items_center()
+            .child(crate::ui::icon_button("desktop-back", "back", "返回", theme.muted_foreground, cx.listener(|model, _, _, cx| {
+                model.desktop.open = false; cx.notify();
+            })))
             .child(div().id("desktop-drag-title").flex_1().min_w_0()
-                .window_control_area(gpui::WindowControlArea::Drag).child("桌面设置"))
-            .child(control("desktop-close", "关闭 (Esc)", true, cx.listener(|model, _, window, cx| {
-                model.desktop.open = false;
-                model.input.update(cx, |input, cx| { input.focus(window, cx); });
-                cx.notify();
-            }))))
+                .window_control_area(gpui::WindowControlArea::Drag).text_size(px(14.)).child("桌面与更新"))
+            .child(crate::ui::icon_button("desktop-pin", "pin", "钉住窗口", theme.muted_foreground, cx.listener(|m, _, w, cx| m.on_toggle_pin_mode(&crate::model::TogglePinModeAct, w, cx))))
+            .child(crate::ui::icon_button("desktop-hide", "close", "隐藏面板", theme.muted_foreground, cx.listener(|m, _, _, cx| m.hide_panel(cx)))))
         .child(body).into_any_element()
 }
 

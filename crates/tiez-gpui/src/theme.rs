@@ -401,6 +401,8 @@ pub fn apply(
         // behavior): accent color and general corner radius.
         if let Some(hex) = customization.accent_hex {
             t.colors.accent = rgb(hex).into();
+            t.colors.ring = rgb(hex).into();
+            t.colors.selection = Hsla::from(rgb(hex)).opacity(0.22);
         }
         if let Some(radius) = customization.corner_radius {
             t.radius = px(radius);
