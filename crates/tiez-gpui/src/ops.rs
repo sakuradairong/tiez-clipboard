@@ -17,6 +17,8 @@ use crate::UiMsg;
 
 #[derive(Debug, Clone)]
 pub enum OpRequest {
+    /// FIFO shutdown barrier: complete queued operations before exiting.
+    Shutdown,
     /// Paged history load. `offset` counts persistent DB rows only.
     /// `epoch` lets the model drop replies that predate a newer request.
     LoadHistory { limit: i32, offset: i32, content_type: Option<String>, epoch: u64 },
@@ -44,6 +46,7 @@ pub enum OpRequest {
 
 #[derive(Debug)]
 pub enum OpReply {
+    ShutdownReady,
     History {
         entries: Vec<ClipboardEntry>,
         limit: i32,
@@ -120,9 +123,11 @@ fn worker_loop(
     runtime: &'static tokio::runtime::Runtime,
 ) {
     while let Ok(req) = rx.recv() {
+        let shutdown = matches!(req, OpRequest::Shutdown);
         let reply = handle(&core, req, runtime);
         // UI loop is long-lived; send never blocks on an unbounded channel.
         let _ = ui_tx.send_blocking(UiMsg::Op(reply));
+        if shutdown { break; }
     }
 }
 
@@ -132,6 +137,7 @@ fn handle(
     runtime: &'static tokio::runtime::Runtime,
 ) -> OpReply {
     match req {
+        OpRequest::Shutdown => OpReply::ShutdownReady,
         OpRequest::LoadHistory { limit, offset, content_type, epoch } => {
             match core.history(limit, offset, content_type.clone()) {
                 Ok(entries) => {

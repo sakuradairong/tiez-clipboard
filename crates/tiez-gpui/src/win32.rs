@@ -28,9 +28,9 @@ use windows::Win32::System::ProcessStatus::{
     GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
-use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcess};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcess, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MapVirtualKeyW, RegisterHotKey, SendInput, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD,
+    MapVirtualKeyW, RegisterHotKey, UnregisterHotKey, SendInput, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD,
     KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
     VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
     VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
@@ -42,6 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, HWND_TOPMOST, MSG,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
     SW_RESTORE, SWP_NOACTIVATE, SWP_SHOWWINDOW, WM_HOTKEY, WS_EX_NOACTIVATE,
+    PeekMessageW, PostThreadMessageW, PM_NOREMOVE, WM_QUIT,
 };
 
 // ---------------------------------------------------------------------------
@@ -198,6 +199,20 @@ static REGISTERED_LABEL: OnceLock<String> = OnceLock::new();
 static INTEGRATION_STARTED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
+pub struct IntegrationRuntime {
+    thread_id: u32,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Drop for IntegrationRuntime {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, Default::default(), Default::default());
+        }
+        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+    }
+}
+
 /// Spawn the integration thread that registers the global hotkey and pumps
 /// its message loop, emitting `UiMsg::Win` events into the UI channel.
 /// gpui's run callback can fire twice on Windows; start it only once.
@@ -205,14 +220,25 @@ pub fn spawn_integration(
     combo: HotkeyCombo,
     fallback: HotkeyCombo,
     tx: smol::channel::Sender<crate::UiMsg>,
-) {
+) -> Option<IntegrationRuntime> {
     if INTEGRATION_STARTED.swap(true, Ordering::SeqCst) {
-        return;
+        return None;
     }
-    std::thread::Builder::new()
+    let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+    let thread = std::thread::Builder::new()
         .name("tiez-gpui-win32".into())
-        .spawn(move || unsafe { integration_thread(combo, fallback, tx) })
+        .spawn(move || unsafe {
+            // Create the message queue before publishing the thread id.
+            let mut msg = MSG::default();
+            let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            let _ = ready_tx.send(GetCurrentThreadId());
+            integration_thread(combo, fallback, tx);
+        })
         .expect("spawn win32 integration thread");
+    Some(IntegrationRuntime {
+        thread_id: ready_rx.recv().expect("hotkey message queue ready"),
+        thread: Some(thread),
+    })
 }
 
 unsafe fn integration_thread(
@@ -246,7 +272,7 @@ unsafe fn integration_thread(
         println!("[hotkey] registered global hotkey: {label}");
     } else {
         println!(
-            "[hotkey] RegisterHotKey failed for {} and fallback {}; panel stays reachable via taskbar-less focus (no toggle hotkey this run)",
+            "[hotkey] RegisterHotKey failed for {} and fallback {}; showing the panel (tray/second launch can summon it)",
             hotkey_label(combo),
             hotkey_label(fallback)
         );
@@ -256,20 +282,14 @@ unsafe fn integration_thread(
         ok,
     }));
 
-    if !ok {
-        // Nothing to pump; keep the thread alive but dormant so late
-        // SendInput-based smoke hooks (send_toggle_hotkey) stay harmless.
-        std::thread::park();
-        return;
-    }
-
     let mut msg = MSG::default();
-    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
         if msg.message == WM_HOTKEY && msg.wParam.0 == HOTKEY_ID_TOGGLE as usize {
             // Never block the message loop; channel is unbounded.
             let _ = tx.send_blocking(crate::UiMsg::Win(crate::WinEvent::HotkeyToggle));
         }
     }
+    if ok { let _ = UnregisterHotKey(None, HOTKEY_ID_TOGGLE); }
 }
 
 // ---------------------------------------------------------------------------

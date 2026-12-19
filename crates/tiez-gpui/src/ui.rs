@@ -26,13 +26,14 @@ pub fn render_panel(
 
     div()
         .id("panel-root")
+        .on_action(cx.listener(PanelModel::on_dismiss))
+        .when(!model.desktop.open && !model.desktop.quitting, |root| root
         .on_action(cx.listener(PanelModel::on_select_next))
         .on_action(cx.listener(PanelModel::on_select_prev))
         .on_action(cx.listener(PanelModel::on_page_prev))
         .on_action(cx.listener(PanelModel::on_page_next))
         .on_action(cx.listener(PanelModel::on_paste_selected))
         .on_action(cx.listener(PanelModel::on_paste_selected_plain))
-        .on_action(cx.listener(PanelModel::on_dismiss))
         .on_action(cx.listener(PanelModel::on_toggle_theme))
         .on_action(cx.listener(PanelModel::on_toggle_pin_mode))
         .on_action(cx.listener(PanelModel::on_toggle_tag_only))
@@ -43,6 +44,7 @@ pub fn render_panel(
         .on_action(cx.listener(PanelModel::on_move_pinned_down))
         .on_action(cx.listener(PanelModel::on_open_detail))
         .on_action(cx.listener(PanelModel::on_request_clear_history))
+        )
         .relative()
         .size_full()
         .flex()
@@ -58,6 +60,7 @@ pub fn render_panel(
         .child(render_list(model, cx))
         .child(render_footer(model, cx))
         .child(render_overlay(model, cx))
+        .child(crate::desktop::render(model, cx))
 }
 
 fn render_search_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
@@ -125,6 +128,7 @@ fn render_search_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Di
                 },
             )),
         )
+        .child(crate::desktop::button(cx))
 }
 
 fn chip_button(

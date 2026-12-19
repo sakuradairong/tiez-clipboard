@@ -9,6 +9,7 @@
 //!                          the production TieZ database)
 //! - `--no-monitor`        skip clipboard listener (offline UI debugging)
 //! - `--hotkey <combo>`    override the toggle hotkey (e.g. "Ctrl+Shift+Space")
+//! - `--minimized`        start hidden (also accepts the legacy --autostart)
 //! - `--smoke`             automated end-to-end verification (forces the
 //!                          Alt+Shift+V fallback hotkey), then exits
 //! - `--paste-target`      internal helper window used by --smoke
@@ -22,6 +23,9 @@ mod model;
 mod ops;
 mod smoke;
 mod ui;
+
+#[cfg(windows)]
+mod desktop;
 
 #[cfg(windows)]
 mod win32;
@@ -43,6 +47,7 @@ pub enum UiMsg {
     Core(tiez_core::Event),
     Win(WinEvent),
     Op(ops::OpReply),
+    Desktop(desktop::UiEvent),
 }
 
 pub enum WinEvent {
@@ -65,6 +70,7 @@ fn main() {
     let hotkey_arg = arg_value("--hotkey");
     let no_monitor = args.iter().any(|a| a == "--no-monitor");
     let smoke = args.iter().any(|a| a == "--smoke");
+    let minimized = args.iter().any(|a| matches!(a.as_str(), "--minimized" | "--autostart"));
 
     #[cfg(windows)]
     if args.iter().any(|a| a == "--paste-target") {
@@ -79,16 +85,25 @@ fn main() {
     }
 
     #[cfg(windows)]
-    windows_main(data_dir_arg, hotkey_arg, no_monitor, smoke);
+    windows_main(data_dir_arg, hotkey_arg, no_monitor, smoke, minimized);
 }
 
 #[cfg(windows)]
-fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_monitor: bool, smoke: bool) {
+fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_monitor: bool, smoke: bool, minimized: bool) {
     // Refuse to run the smoke suite against anything but an isolated dir.
     if smoke && data_dir_arg.is_none() {
         eprintln!("--smoke requires --data-dir <temp path> to guarantee isolation from the production TieZ database.");
         std::process::exit(2);
     }
+
+    // Before storage resolution: a duplicate launch must not open SQLite,
+    // apply pending restores, or start a second clipboard listener.
+    let instance = match desktop::InstanceGuard::acquire() {
+        Ok(Some(instance)) => instance,
+        Ok(None) => return,
+        Err(e) => { eprintln!("[startup] {e}"); return; }
+    };
+    let explicit_data_dir = data_dir_arg.as_ref().map(PathBuf::from);
 
     // Tokio runtime with the time driver: the core's paste flow sleeps via
     // tokio::time, and the GPUI executor provides no Tokio time driver.
@@ -170,7 +185,13 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
     } else {
         win32::resolve_hotkey(hotkey_arg.as_deref(), hotkey_setting.as_deref())
     };
-    win32::spawn_integration(combo, fallback, ui_tx.clone());
+    let _hotkey_runtime = win32::spawn_integration(combo, fallback, ui_tx.clone());
+
+    let (_desktop_runtime, desktop_state) = desktop::start(
+        &instance, ui_tx.clone(), &settings, explicit_data_dir,
+    );
+    let start_hidden = !smoke && desktop_state.can_start_hidden()
+        && (minimized || desktop::Preferences::from_settings(&settings).silent);
 
     // Ops worker thread owns all core DB access; paste runs on Tokio.
     let (ops_tx, ops_rx) = ops::channel();
@@ -178,7 +199,7 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
 
     win32::log_memory("startup");
 
-    gpui_platform::application().run(move |cx: &mut App| {
+    gpui_platform::application().with_quit_mode(gpui::QuitMode::Explicit).run(move |cx: &mut App| {
         gpui_component::init(cx);
         model::install_keybindings(cx);
 
@@ -209,6 +230,8 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
             width,
             height,
             smoke,
+            start_hidden,
+            desktop: desktop_state,
         };
 
         cx.spawn(async move |cx| {
@@ -234,6 +257,7 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
                 Ok(h) => h,
                 Err(e) => {
                     log::error!("open_window failed: {e}");
+                    let _ = cx.update(|cx| cx.quit());
                     return;
                 }
             };

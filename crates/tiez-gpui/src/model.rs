@@ -191,9 +191,12 @@ pub struct PanelConfig {
     pub width: f32,
     pub height: f32,
     pub smoke: bool,
+    pub start_hidden: bool,
+    pub desktop: crate::desktop::State,
 }
 
 pub struct PanelModel {
+    pub desktop: crate::desktop::State,
     pub entries: Vec<ClipboardEntry>,
     pub filtered: Vec<usize>,
     pub query: String,
@@ -249,6 +252,13 @@ impl PanelModel {
         shared.set_hwnd(panel_hwnd as usize);
         shared.pinned.store(config.pinned, std::sync::atomic::Ordering::SeqCst);
 
+        // Alt+F4/native close means hide; only the explicit Quit route exits.
+        let weak = cx.entity().downgrade();
+        window.on_window_should_close(cx, move |_window, cx| {
+            let _ = weak.update(cx, |model, cx| model.hide_panel(cx));
+            false
+        });
+
         let mode = if config.light { ThemeMode::Light } else { ThemeMode::Dark };
         Theme::change(mode, Some(window), cx);
 
@@ -275,7 +285,9 @@ impl PanelModel {
             }
         });
 
+        let desktop_startup_hint = config.desktop.startup_hint();
         let mut this = Self {
+            desktop: config.desktop,
             entries: Vec::new(),
             filtered: Vec::new(),
             query: String::new(),
@@ -295,7 +307,7 @@ impl PanelModel {
             hotkey_label: config.hotkey_label,
             data_dir: config.data_dir,
             paste_status: None,
-            status_hint: None,
+            status_hint: desktop_startup_hint,
             width: config.width,
             height: config.height,
             page_size: 100,
@@ -316,9 +328,11 @@ impl PanelModel {
         this.request_list();
 
         // Position at the cursor and show on startup.
-        cx.defer_in(window, move |this, window, cx| {
-            this.show_panel(window, cx);
-        });
+        if !config.start_hidden {
+            cx.defer_in(window, move |this, window, cx| {
+                this.show_panel(window, cx);
+            });
+        }
         this
     }
 
@@ -331,10 +345,15 @@ impl PanelModel {
     // ------------------------------------------------------------------
 
     pub fn handle_ui_msg(&mut self, msg: UiMsg, window: &mut Window, cx: &mut Context<Self>) {
+        if self.desktop.quitting {
+            if matches!(msg, UiMsg::Op(OpReply::ShutdownReady)) { cx.quit(); }
+            return;
+        }
         match msg {
             UiMsg::Core(event) => self.handle_core_event(event, window, cx),
             UiMsg::Win(event) => self.handle_win_event(event, window, cx),
             UiMsg::Op(reply) => self.handle_op_reply(reply, window, cx),
+            UiMsg::Desktop(event) => crate::desktop::dispatch(self, event, window, cx),
         }
     }
 
@@ -358,12 +377,13 @@ impl PanelModel {
                 if appearance {
                     self.counters.settings_appearance += 1;
                     // Event carries no value: read settings, apply if changed.
-                    let _ = self.ops_tx.send(OpRequest::GetSettings);
                 }
+                let _ = self.ops_tx.send(OpRequest::GetSettings);
             }
             E::QueueFinished => {
                 self.counters.queue_finished = true;
                 self.paste_status = Some("粘贴队列完成".into());
+                self.desktop.notify("TieZ", "粘贴队列已完成。");
             }
             E::QueueItemPasted(id) => {
                 self.counters.queue_item_pasted = Some(id);
@@ -385,6 +405,8 @@ impl PanelModel {
                 }
             }
             WinEvent::HotkeyReady { label, ok } => {
+                self.desktop.hotkey_available = ok;
+                if !ok { self.show_panel(window, cx); }
                 self.status_hint = Some(if ok {
                     format!("热键已注册: {label}")
                 } else {
@@ -397,6 +419,7 @@ impl PanelModel {
                 // next hotkey toggle shows instead of hides.
                 self.visible = false;
                 self.pasting = false;
+                if !self.desktop.can_hide_panel() { self.show_panel(window, cx); }
                 cx.notify();
             }
             WinEvent::ResetNav => {
@@ -710,6 +733,7 @@ impl PanelModel {
                 cx.notify();
             }
             OpReply::SettingSaved { key, value, error } => {
+                self.desktop.setting_saved(&key, &value, &error);
                 if let Some(e) = error {
                     self.status_hint = Some(format!("保存设置失败: {e}"));
                 } else if key == "app.color_mode" {
@@ -719,10 +743,13 @@ impl PanelModel {
                 cx.notify();
             }
             OpReply::Settings(map) => {
+                self.desktop.apply_settings(&map);
                 if let Some(mode) = map.get("app.color_mode") {
                     self.apply_color_mode(mode, window, cx);
                 }
+                cx.notify();
             }
+            OpReply::ShutdownReady => cx.quit(),
             OpReply::Injected { kind, error } => {
                 self.status_hint = Some(match error {
                     None => format!("已注入 {kind} 条目"),
@@ -848,6 +875,12 @@ impl PanelModel {
 
     /// Esc: close overlay → clear query → hide.
     pub fn on_dismiss(&mut self, _: &DismissPanel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.desktop.quitting { return; }
+        if self.desktop.open {
+            self.desktop.open = false;
+            cx.notify();
+            return;
+        }
         match &self.overlay {
             Overlay::None => {}
             _ => {
@@ -1062,6 +1095,11 @@ impl PanelModel {
     }
 
     pub fn hide_panel(&mut self, cx: &mut Context<Self>) {
+        if !self.desktop.can_hide_panel() && !self.desktop.quitting {
+            self.status_hint = Some("托盘和全局热键均不可用，面板将保持可见；可从桌面设置退出".into());
+            cx.notify();
+            return;
+        }
         let hwnd = self.shared.hwnd();
         if hwnd == 0 {
             return;

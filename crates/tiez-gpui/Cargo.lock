@@ -5927,11 +5927,16 @@ dependencies = [
  "image",
  "log",
  "raw-window-handle",
+ "reqwest",
+ "semver",
+ "serde",
+ "serde_json",
  "smallvec",
  "smol",
  "tiez-core",
  "tokio",
  "windows 0.62.2",
+ "winreg 0.55.0",
 ]
 
 [[package]]
