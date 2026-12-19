@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use gpui::{
     actions, px, size, App, AppContext, Bounds, Context, Entity, Focusable, ScrollStrategy,
-    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowHandle, WindowKind,
+    UniformListScrollHandle, Window, WindowBounds, WindowHandle, WindowKind,
     WindowOptions, prelude::*,
 };
 use gpui_component::input::InputState;
@@ -273,8 +273,11 @@ pub struct PanelModel {
     bg_path: Option<String>,
     bg_decoding: bool,
     /// Settings-center window (opened on demand, hidden instead of closed).
-    pub settings_window: Option<WindowHandle<settings::SettingsModel>>,
-    settings_opening: bool,
+    pub settings_page: Option<Entity<settings::SettingsModel>>,
+    pub settings_open: bool,
+    pub tools_open: bool,
+    pub action_menu: Option<i64>,
+    pub pinned_collapsed: bool,
     settings_writes_enabled: Arc<std::sync::atomic::AtomicBool>,
     /// Compact-preview popup window (opened on first qualifying hover).
     pub preview_window: Option<WindowHandle<preview::PreviewModel>>,
@@ -393,8 +396,11 @@ impl PanelModel {
             bg_image: None,
             bg_path: None,
             bg_decoding: false,
-            settings_window: None,
-            settings_opening: false,
+            settings_page: None,
+            settings_open: false,
+            tools_open: false,
+            action_menu: None,
+            pinned_collapsed: false,
             settings_writes_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             preview_window: None,
             preview_opening: false,
@@ -609,12 +615,13 @@ impl PanelModel {
     }
 
     /// Category client-filter over the server-provided rows.
-    fn recompute_filtered(&mut self) {
+    pub(crate) fn recompute_filtered(&mut self) {
         let category = self.category.clone();
         self.filtered = self
             .entries
             .iter()
             .enumerate()
+            .filter(|(_, e)| !(self.pinned_collapsed && e.is_pinned && !matches!(category, Category::Pinned)))
             .filter(|(_, e)| match &category {
                 Category::All | Category::Text | Category::RichText | Category::Image
                 | Category::Url | Category::Code | Category::File | Category::Video => {
@@ -1030,6 +1037,7 @@ impl PanelModel {
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        self.action_menu = None; self.tools_open = false;
         if self.filtered.is_empty() {
             return;
         }
@@ -1110,6 +1118,10 @@ impl PanelModel {
             cx.notify();
             return;
         }
+        if self.tools_open || self.action_menu.is_some() {
+            self.tools_open = false; self.action_menu = None; cx.notify(); return;
+        }
+        if self.settings_open { self.settings_back(window, cx); return; }
         if self.extensions.lane.is_some() {
             self.extensions.close();
             cx.notify();
@@ -1151,18 +1163,30 @@ impl PanelModel {
         cx.notify();
     }
 
-    /// Search-bar "设置" button / Alt+S: open the settings center or bring
-    /// the existing one back.
-    pub fn on_open_settings(&mut self, _: &OpenSettingsAct, _w: &mut Window, cx: &mut Context<Self>) {
-        if self.desktop.quitting || self.settings_opening { return; }
+    /// Settings shares the existing shell and position; no new HWND or focus handoff.
+    pub fn on_open_settings(&mut self, _: &OpenSettingsAct, window: &mut Window, cx: &mut Context<Self>) {
+        if self.desktop.quitting { return; }
         self.hover_preview_ended(cx);
-        if let Some(handle) = self.settings_window.clone() {
-            if handle.update(cx, |m, window, cx| m.show(window, cx)).is_ok() {
-                return;
-            }
-            self.settings_window = None;
+        self.tools_open = false;
+        if self.settings_page.is_none() {
+            let config = settings::SettingsConfig {
+                ops_tx: self.ops_tx.clone(), data_dir: self.data_dir.clone(),
+                hotkey_label: self.hotkey_label.clone(), desktop_ui: self.desktop.event_sender(),
+                writes_enabled: self.settings_writes_enabled.clone(),
+            };
+            self.settings_page = Some(cx.new(|cx| settings::SettingsModel::new(window, cx, config)));
         }
-        self.open_settings_window(cx);
+        self.settings_open = true;
+        cx.notify();
+    }
+
+    pub fn settings_back(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if let Some(page) = self.settings_page.clone() {
+            if page.update(cx, |m, cx| m.go_back(cx)) { return; }
+        }
+        self.settings_open = false;
+        self.input.update(cx, |input, cx| input.focus(window, cx));
+        cx.notify();
     }
 
     pub fn on_toggle_pin_mode(&mut self, _: &TogglePinModeAct, _w: &mut Window, cx: &mut Context<Self>) {
@@ -1561,7 +1585,7 @@ impl PanelModel {
         let search_mode = if self.tag_only { "仅标签" } else { "全部字段" };
         format!(
             "{}/{} · {} · 热键 {}",
-            self.selected + 1,
+            if self.filtered.is_empty() { 0 } else { self.selected + 1 },
             self.filtered.len(),
             search_mode,
             self.hotkey_label
@@ -1619,10 +1643,8 @@ impl PanelModel {
     /// One shared bridge loop fans op replies out to the aux windows; each
     /// model filters for the variants it owns.
     fn forward_op_reply(&mut self, reply: &OpReply, cx: &mut Context<Self>) {
-        if let Some(handle) = self.settings_window.clone() {
-            if handle.update(cx, |m, _w, cx| m.on_op_reply(reply, cx)).is_err() {
-                self.settings_window = None;
-            }
+        if let Some(page) = self.settings_page.clone() {
+            page.update(cx, |m, cx| m.on_op_reply(reply, cx));
         }
         if let Some(handle) = self.preview_window.clone() {
             if handle.update(cx, |m, _w, cx| m.on_op_reply(reply, cx)).is_err() {
@@ -1637,65 +1659,6 @@ impl PanelModel {
             let opacity = self.background_opacity();
             let _ = handle.update(cx, |m, _, cx| m.update_background(image, opacity, cx));
         }
-    }
-
-    /// Open the settings-center window (normal, movable, native titlebar;
-    /// X and Esc hide it, never close — the panel keeps the handle).
-    fn open_settings_window(&mut self, cx: &mut Context<Self>) {
-        self.settings_opening = true;
-        let config = settings::SettingsConfig {
-            ops_tx: self.ops_tx.clone(),
-            data_dir: self.data_dir.clone(),
-            hotkey_label: self.hotkey_label.clone(),
-            desktop_ui: self.desktop.event_sender(),
-            writes_enabled: self.settings_writes_enabled.clone(),
-        };
-        cx.spawn(async move |this, cx| {
-            let options = WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds {
-                    origin: gpui::Point::default(),
-                    size: size(px(680.), px(560.)),
-                })),
-                titlebar: Some(TitlebarOptions {
-                    title: Some("TieZ 设置".into()),
-                    appears_transparent: false,
-                    traffic_light_position: None,
-                }),
-                focus: true,
-                show: false,
-                kind: WindowKind::Normal,
-                is_movable: true,
-                is_resizable: true,
-                window_min_size: Some(size(px(520.), px(420.))),
-                ..WindowOptions::default()
-            };
-            let opened = cx
-                .open_window(options, move |window, cx| {
-                    // Intercept the titlebar X: hide, keep the entity alive.
-                    let hwnd = hwnd_of(window).unwrap_or(0);
-                    window.on_window_should_close(cx, move |_window, _cx| {
-                        if hwnd != 0 {
-                            win32::hide_panel_window(win32::HWND(hwnd as *mut _));
-                        }
-                        false
-                    });
-                    cx.new(|cx| settings::SettingsModel::new(window, cx, config))
-                })
-                .await;
-            let _ = this.update(cx, |m, cx| {
-                m.settings_opening = false;
-                match opened {
-                    Ok(handle) => {
-                        if !m.desktop.quitting {
-                            let _ = handle.update(cx, |m, window, cx| m.show(window, cx));
-                        }
-                        m.settings_window = Some(handle);
-                    }
-                    Err(e) => log::error!("open settings window failed: {e}"),
-                }
-            });
-        })
-        .detach();
     }
 
     /// Hover entered a card: start the 1s compact-preview timer (old
@@ -1753,9 +1716,9 @@ impl PanelModel {
         self.settings_writes_enabled.store(!quitting, std::sync::atomic::Ordering::SeqCst);
         if quitting {
             self.hover_preview_ended(cx);
-            if let Some(handle) = self.settings_window.clone() {
-                let _ = handle.update(cx, |m, _, cx| m.hide(cx));
-            }
+            self.settings_open = false;
+            self.tools_open = false;
+            self.action_menu = None;
         }
     }
 
