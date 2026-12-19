@@ -219,6 +219,7 @@ impl SettingsModel {
         config: SettingsConfig,
     ) -> Self {
         let hwnd = crate::model::hwnd_of(window).unwrap_or(0);
+        if hwnd != 0 { win32::install_passive_caption(win32::HWND(hwnd as *mut _)); }
         let accent_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder("强调色 #4f7dff / accent hex…")
         });

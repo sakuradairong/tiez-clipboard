@@ -432,6 +432,75 @@ pub fn ex_style_has_noactivate(hwnd: HWND) -> bool {
     }
 }
 
+/// GPUI 0.3 answers MA_ACTIVATE even for WS_EX_NOACTIVATE. Keep our
+/// pinned host passive and move caption hitboxes without entering the
+/// activating native caption loop. Coordinates stay in physical screen pixels.
+pub fn install_passive_caption(hwnd: HWND) {
+    use windows::Win32::UI::Shell::{GetWindowSubclass, SetWindowSubclass};
+    unsafe {
+        if GetWindowSubclass(hwnd, Some(passive_caption_proc), 0x54495a, None).as_bool() {
+            return;
+        }
+        let state = Box::into_raw(Box::new(None::<POINT>));
+        if !SetWindowSubclass(hwnd, Some(passive_caption_proc), 0x54495a, state as usize).as_bool() {
+            drop(Box::from_raw(state));
+            log::warn!("unable to install passive caption handler");
+        }
+    }
+}
+
+unsafe extern "system" fn passive_caption_proc(
+    hwnd: HWND, msg: u32, wparam: windows::Win32::Foundation::WPARAM,
+    lparam: windows::Win32::Foundation::LPARAM, id: usize, data: usize,
+) -> windows::Win32::Foundation::LRESULT {
+    use windows::Win32::Foundation::{LRESULT, RECT};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+    use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let state = data as *mut Option<POINT>;
+    unsafe {
+        match msg {
+            WM_MOUSEACTIVATE if ex_style_has_noactivate(hwnd) => return LRESULT(MA_NOACTIVATE as isize),
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK
+                if wparam.0 == HTCAPTION as usize && ex_style_has_noactivate(hwnd) => {
+                let mut cursor = POINT::default();
+                if GetCursorPos(&mut cursor).is_ok() {
+                    *state = Some(cursor);
+                    SetCapture(hwnd);
+                }
+                return LRESULT(0);
+            }
+            WM_MOUSEMOVE if (*state).is_some() => {
+                let previous = (*state).unwrap();
+                let mut cursor = POINT::default();
+                let mut rect = RECT::default();
+                if GetCursorPos(&mut cursor).is_ok() && GetWindowRect(hwnd, &mut rect).is_ok() {
+                    *state = Some(cursor);
+                    // Never resize or activate. GPUI continues to handle WM_DPICHANGED.
+                    let _ = SetWindowPos(hwnd, None,
+                        rect.left + cursor.x - previous.x,
+                        rect.top + cursor.y - previous.y, 0, 0,
+                        SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER);
+                }
+                return LRESULT(0);
+            }
+            WM_LBUTTONUP | WM_CANCELMODE if (*state).is_some() => {
+                *state = None;
+                let _ = ReleaseCapture();
+                return LRESULT(0);
+            }
+            WM_CAPTURECHANGED => { *state = None; }
+            WM_NCDESTROY => {
+                let _ = RemoveWindowSubclass(hwnd, Some(passive_caption_proc), id);
+                drop(Box::from_raw(state));
+                return DefSubclassProc(hwnd, msg, wparam, lparam);
+            }
+            _ => {}
+        }
+        DefSubclassProc(hwnd, msg, wparam, lparam)
+    }
+}
+
 /// Click-through display window (compact preview): WS_EX_TRANSPARENT passes
 /// mouse events to whatever is underneath, WS_EX_LAYERED keeps the
 /// hit-test exemption reliable, WS_EX_NOACTIVATE stops focus stealing.

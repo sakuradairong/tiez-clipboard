@@ -561,7 +561,8 @@ pub fn render(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElemen
 
     v_flex().absolute().inset_0().occlude().bg(theme.background).text_color(theme.foreground)
         .rounded(px(10.)).child(h_flex().p_3().justify_between().border_b_1().border_color(theme.border)
-            .child("桌面设置")
+            .child(div().id("desktop-drag-title").flex_1().min_w_0()
+                .window_control_area(gpui::WindowControlArea::Drag).child("桌面设置"))
             .child(control("desktop-close", "关闭 (Esc)", true, cx.listener(|model, _, window, cx| {
                 model.desktop.open = false;
                 model.input.update(cx, |input, cx| { input.focus(window, cx); });
