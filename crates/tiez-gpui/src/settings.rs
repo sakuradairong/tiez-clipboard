@@ -649,7 +649,7 @@ impl Render for SettingsModel {
                     .line_height(relative(1.5))
                     .text_color(cx.theme().muted_foreground)
                     .child(SharedString::from(format!(
-                        "数据目录: {}\n主面板热键: {}\n桌面功能见上方入口；云同步/文件传输/AI 等待扩展集成\n设置立即生效并持久化到 SQLite（settings 表）",
+                        "数据目录: {}\n主面板热键: {}\n桌面功能见上方入口；云同步、文件传输、表情与识别从主面板进入\n设置立即生效并持久化到 SQLite（settings 表）",
                         self.data_dir, self.hotkey_label
                     ))),
             );

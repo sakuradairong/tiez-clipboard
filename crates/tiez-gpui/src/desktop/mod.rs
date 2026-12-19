@@ -56,9 +56,10 @@ pub enum UiEvent {
     RequestInstall,
     ConfirmInstall,
     CancelInstall,
+    ExtensionsDrained { attempt: u64, outcome: crate::extensions::shutdown::DrainOutcome },
     WritesDrained { attempt: u64, error: Option<String> },
     ShutdownTimeout { attempt: u64 },
-    InstallerLaunched(Result<(), String>),
+    InstallerLaunched { attempt: u64, result: Result<(), String> },
     Status(String),
 }
 
@@ -80,6 +81,8 @@ pub struct State {
     download_cancelled: Arc<AtomicBool>,
     confirm_install: bool,
     shutdown_attempt: u64,
+    shutdown_deadline: Option<std::time::Instant>,
+    waiting_extensions: bool,
     install_after_drain: bool,
     waiting_writes: bool,
     previously_paused: bool,
@@ -112,6 +115,7 @@ pub fn start(
         available: None, status, hotkey_available: false,
         staged: None, downloading: false, download_cancelled: Arc::new(AtomicBool::new(false)),
         confirm_install: false, shutdown_attempt: 0, install_after_drain: false,
+        shutdown_deadline: None, waiting_extensions: false,
         waiting_writes: false, previously_paused: false,
     };
     (runtime, state)
@@ -185,7 +189,8 @@ impl State {
 /// reuse via `UiMsg::Desktop`, without depending on the native implementation.
 pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx: &mut Context<PanelModel>) {
     if model.desktop.quitting && !matches!(event,
-        UiEvent::WritesDrained { .. } | UiEvent::ShutdownTimeout { .. } | UiEvent::InstallerLaunched(_)
+        UiEvent::ExtensionsDrained { .. } | UiEvent::WritesDrained { .. }
+        | UiEvent::ShutdownTimeout { .. } | UiEvent::InstallerLaunched { .. }
     ) { return; }
     match event {
         UiEvent::Show => model.show_panel(window, cx),
@@ -332,10 +337,29 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
                 begin_shutdown(model, true, window, cx);
             }
         }
+        UiEvent::ExtensionsDrained { attempt, outcome } => {
+            if !model.desktop.quitting || attempt != model.desktop.shutdown_attempt
+                || !model.desktop.waiting_extensions { return; }
+            model.desktop.waiting_extensions = false;
+            if model.desktop.shutdown_deadline.is_none_or(|deadline| std::time::Instant::now() >= deadline) {
+                cancel_shutdown(model, "等待扩展收尾已达 8 秒，已取消退出/安装；在途任务继续运行".into(), window, cx);
+            } else {
+                match outcome {
+                    crate::extensions::shutdown::DrainOutcome::Ready => begin_core_shutdown(model, attempt, window, cx),
+                    crate::extensions::shutdown::DrainOutcome::StillRunning(snapshot) => {
+                        cancel_shutdown(model, format!("扩展尚未收尾，已取消退出/安装：云 {}、识别 {}、传输 {}、其他 {}；在途任务继续运行",
+                            snapshot.cloud, snapshot.ocr, snapshot.transfer, snapshot.other), window, cx);
+                    }
+                }
+            }
+        }
         UiEvent::WritesDrained { attempt, error } => {
             if !model.desktop.quitting || attempt != model.desktop.shutdown_attempt || !model.desktop.waiting_writes { return; }
+            if model.desktop.waiting_extensions { return; }
             model.desktop.waiting_writes = false;
-            if let Some(error) = error {
+            if model.desktop.shutdown_deadline.is_none_or(|deadline| std::time::Instant::now() >= deadline) {
+                cancel_shutdown(model, "后台写入未在 8 秒内收尾，已取消退出/安装".into(), window, cx);
+            } else if let Some(error) = error {
                 cancel_shutdown(model, format!("退出/安装已取消：{error}"), window, cx);
             } else if !model.desktop.install_after_drain {
                 cx.quit();
@@ -344,7 +368,8 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
                 let data_dir = model.data_dir.clone();
                 model.desktop.status = "正在启动已确认的 GPUI 安装器…".into();
                 if let Err(e) = std::thread::Builder::new().name("tiez-gpui-install".into()).spawn(move || {
-                    let _ = ui.try_send(UiMsg::Desktop(UiEvent::InstallerLaunched(staged.launch(data_dir))));
+                    let result = staged.launch(data_dir);
+                    let _ = ui.try_send(UiMsg::Desktop(UiEvent::InstallerLaunched { attempt, result }));
                 }) {
                     cancel_shutdown(model, format!("安装未启动: {e}"), window, cx);
                 }
@@ -357,8 +382,8 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
                 cancel_shutdown(model, "后台操作未在 8 秒内收尾，已取消退出/安装，请稍后重试".into(), window, cx);
             }
         }
-        UiEvent::InstallerLaunched(result) => {
-            if !model.desktop.quitting || !model.desktop.install_after_drain { return; }
+        UiEvent::InstallerLaunched { attempt, result } => {
+            if !model.desktop.quitting || !model.desktop.install_after_drain || attempt != model.desktop.shutdown_attempt { return; }
             match result {
                 Ok(()) => cx.quit(),
                 Err(error) => cancel_shutdown(model, error, window, cx),
@@ -373,22 +398,34 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
 }
 
 fn begin_shutdown(model: &mut PanelModel, install: bool, window: &mut Window, cx: &mut Context<PanelModel>) {
+    if model.desktop.quitting { return; }
+    let deadline = std::time::Instant::now() + crate::extensions::shutdown::EXIT_DRAIN_TIMEOUT;
     model.desktop.quitting = true;
     model.set_aux_quitting(true, cx);
     model.desktop.open = true;
     model.desktop.waiting_writes = true;
     model.desktop.install_after_drain = install;
-    model.desktop.shutdown_attempt += 1;
+    model.desktop.shutdown_attempt = crate::extensions::shutdown::begin_shutdown();
+    model.desktop.shutdown_deadline = Some(deadline);
+    model.desktop.waiting_extensions = true;
     model.desktop.download_cancelled.store(true, Ordering::SeqCst);
     model.desktop.previously_paused = tiez_core::global_state::CLIPBOARD_MONITOR_PAUSED.swap(true, Ordering::SeqCst);
-    model.desktop.status = "正在等待后台写入收尾，最多 8 秒…".into();
+    model.desktop.status = "正在等待扩展与后台写入收尾，共用最多 8 秒…".into();
     let attempt = model.desktop.shutdown_attempt;
     model.show_panel(window, cx);
-    // Stage 3C inserts its asynchronous extension drain before this call.
-    begin_core_shutdown(model, attempt, window, cx);
+    // A dedicated thread must wait: the ops thread may be running the very
+    // cloud/OCR request being drained, and Tokio runs accepted transfers.
+    let ui = model.desktop.ui.clone();
+    if let Err(error) = std::thread::Builder::new().name("tiez-gpui-exit-drain".into()).spawn(move || {
+        let outcome = crate::extensions::shutdown::wait_for_drain(deadline.saturating_duration_since(std::time::Instant::now()));
+        let _ = ui.try_send(UiMsg::Desktop(UiEvent::ExtensionsDrained { attempt, outcome }));
+    }) {
+        cancel_shutdown(model, format!("无法等待扩展收尾，已取消退出/安装: {error}"), window, cx);
+        return;
+    }
     let ui = model.desktop.ui.clone();
     cx.spawn(async move |_, _| {
-        smol::Timer::after(std::time::Duration::from_secs(8)).await;
+        smol::Timer::at(deadline).await;
         let _ = ui.try_send(UiMsg::Desktop(UiEvent::ShutdownTimeout { attempt }));
     }).detach();
 }
@@ -396,7 +433,9 @@ fn begin_shutdown(model: &mut PanelModel, install: bool, window: &mut Window, cx
 /// Only enqueue this barrier once every extension has stopped accepting
 /// work and confirmed its own writes are drained. Never wait on the UI thread.
 fn begin_core_shutdown(model: &mut PanelModel, attempt: u64, window: &mut Window, cx: &mut Context<PanelModel>) {
-    if model.ops_tx.send(OpRequest::Shutdown { attempt }).is_err() {
+    let Some(deadline) = model.desktop.shutdown_deadline else { return; };
+    model.desktop.status = "扩展已收尾，正在等待 Core 写入屏障…".into();
+    if model.ops_tx.send(OpRequest::Shutdown { attempt, deadline }).is_err() {
         cancel_shutdown(model, "工作线程已停止，无法确认写入完成，已取消退出/安装".into(), window, cx);
         return;
     }
@@ -406,11 +445,13 @@ fn cancel_shutdown(model: &mut PanelModel, status: String, window: &mut Window, 
     model.desktop.quitting = false;
     model.set_aux_quitting(false, cx);
     model.desktop.waiting_writes = false;
+    model.desktop.waiting_extensions = false;
+    model.desktop.shutdown_deadline = None;
     model.desktop.install_after_drain = false;
     model.desktop.confirm_install = false;
     model.desktop.status = status;
     model.desktop.pending_preferences.clear();
-    let _ = model.ops_tx.send(OpRequest::CancelShutdown);
+    let _ = model.ops_tx.send(OpRequest::CancelShutdown { attempt: model.desktop.shutdown_attempt });
     tiez_core::global_state::CLIPBOARD_MONITOR_PAUSED.store(model.desktop.previously_paused, Ordering::SeqCst);
     model.request_list();
     model.request_tags_info();

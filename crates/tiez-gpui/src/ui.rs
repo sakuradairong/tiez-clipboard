@@ -18,7 +18,7 @@ const CARD_H: f32 = 68.0;
 /// Root layout + action routing (bindings live in model::install_keybindings).
 pub fn render_panel(
     model: &mut PanelModel,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut Context<PanelModel>,
 ) -> impl IntoElement {
     let theme = cx.theme();
@@ -28,13 +28,15 @@ pub fn render_panel(
         .id("panel-root")
         .on_action(cx.listener(PanelModel::on_dismiss))
         .when(!model.desktop.open && !model.desktop.quitting, |root| root
+        .on_action(cx.listener(PanelModel::on_paste_selected))
+        .on_action(cx.listener(PanelModel::on_open_settings))
+        .on_action(cx.listener(PanelModel::on_toggle_theme))
+        .when(model.extensions.lane.is_none(), |root| root
         .on_action(cx.listener(PanelModel::on_select_next))
         .on_action(cx.listener(PanelModel::on_select_prev))
         .on_action(cx.listener(PanelModel::on_page_prev))
         .on_action(cx.listener(PanelModel::on_page_next))
-        .on_action(cx.listener(PanelModel::on_paste_selected))
         .on_action(cx.listener(PanelModel::on_paste_selected_plain))
-        .on_action(cx.listener(PanelModel::on_toggle_theme))
         .on_action(cx.listener(PanelModel::on_toggle_pin_mode))
         .on_action(cx.listener(PanelModel::on_toggle_tag_only))
         .on_action(cx.listener(PanelModel::on_pin_selected))
@@ -44,7 +46,7 @@ pub fn render_panel(
         .on_action(cx.listener(PanelModel::on_move_pinned_down))
         .on_action(cx.listener(PanelModel::on_open_detail))
         .on_action(cx.listener(PanelModel::on_request_clear_history))
-        .on_action(cx.listener(PanelModel::on_open_settings))
+        )
         )
         .relative()
         .size_full()
@@ -73,11 +75,20 @@ pub fn render_panel(
             )
         })
         .child(render_search_bar(model, cx))
+        .child(extension_chips(model, cx))
         .child(render_category_bar(model, cx))
-        .child(render_list(model, cx))
+        .child(render_main_column(model, window, cx))
         .child(render_footer(model, cx))
         .child(render_overlay(model, cx))
         .child(crate::desktop::render(model, cx))
+}
+
+fn render_main_column(model: &mut PanelModel, window: &mut Window, cx: &mut Context<PanelModel>) -> AnyElement {
+    if model.extensions.lane.is_some() {
+        crate::extensions::render_lane(model, window, cx)
+    } else {
+        render_list(model, cx).into_any_element()
+    }
 }
 
 fn render_search_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
@@ -153,6 +164,32 @@ fn render_search_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Di
                 },
             )),
         )
+}
+
+fn extension_chips(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElement {
+    let accent = cx.theme().accent;
+    let cloud_on = model.extensions.lane == Some(crate::extensions::Lane::Cloud);
+    let transfer_on = model.extensions.lane == Some(crate::extensions::Lane::Transfer);
+    let emoji_on = model.extensions.lane == Some(crate::extensions::Lane::Emoji);
+    let emoji_enabled = model.extensions.emoji_enabled;
+    h_flex()
+        .px_2().pb_1()
+        .gap_1()
+        .child(chip_button_toggle("ext-cloud", "云", cloud_on, accent, cx.listener(|this, _e, _w, cx| {
+            this.toggle_lane(crate::extensions::Lane::Cloud, cx);
+        })))
+        .child(chip_button_toggle("ext-transfer", "传", transfer_on, accent, cx.listener(|this, _e, _w, cx| {
+            this.toggle_lane(crate::extensions::Lane::Transfer, cx);
+        })))
+        .when(emoji_enabled, |row| {
+            row.child(chip_button_toggle("ext-emoji", "表情", emoji_on, accent, cx.listener(|this, _e, _w, cx| {
+                this.toggle_lane(crate::extensions::Lane::Emoji, cx);
+            })))
+        })
+        .child(chip_button("ext-ocr", "识别", accent, cx.listener(|this, _e, _w, cx| {
+            this.recognize_selected(cx);
+        })))
+        .into_any_element()
 }
 
 fn chip_button(
@@ -470,6 +507,21 @@ fn render_card(model: &mut PanelModel, row: usize, cx: &mut Context<PanelModel>)
         .when(entry.use_count > 0, |m| {
             m.child(SharedString::from(format!("×{}", entry.use_count)))
         });
+    if is_image {
+        let entry_id = entry.id;
+        meta = meta.child(
+            div()
+                .id(SharedString::from(format!("ocr-meta-{entry_id}")))
+                .cursor_pointer()
+                .text_color(theme.accent)
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _ev, _window, cx| {
+                    cx.stop_propagation();
+                    this.selected = row;
+                    this.recognize_image(entry_id, false, cx);
+                }))
+                .child("识别文字"),
+        );
+    }
     for tag in entry.tags.iter().take(3) {
         let color = tag_color(&model.tag_colors, tag, theme.accent);
         meta = meta.child(
@@ -581,10 +633,12 @@ fn render_footer(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
     let theme = cx.theme();
     let (border, secondary, muted) = (theme.border, theme.secondary, theme.muted_foreground);
     let status = model.status_line();
-    let hint = model.status_hint.clone().unwrap_or_else(|| {
+    let default_hint = if model.extensions.lane.is_some() {
+        "Enter 保存当前输入 · Esc 返回列表"
+    } else {
         "↑↓ 选择 · Enter 粘贴 · Shift+Enter 纯文本 · Alt+P 置顶 · Alt+X 删除 · Alt+G 标签 · Alt+D 详情 · Alt+↑↓ 排序 · Esc 清词/隐藏 · Ctrl+Shift+Del 清空 · Alt+S 设置"
-            .to_string()
-    });
+    };
+    let hint = model.status_hint.clone().unwrap_or_else(|| default_hint.to_string());
     let data_dir = model.data_dir.clone();
     let counters = format!(
         "upd={} rem={} chg={} appearance={}",

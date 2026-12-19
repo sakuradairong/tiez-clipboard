@@ -1,5 +1,5 @@
-//! Background operation worker: one thread owns all `tiez-core` database
-//! calls (they share a single `Arc<Mutex<Connection>>`), plus paste calls
+//! Background operation worker: UI requests serialize `tiez-core` database
+//! calls here (transfer tasks also share its `Arc<Mutex<Connection>>`), plus paste calls
 //! that must run on the Tokio runtime (time driver required by the core's
 //! settle sleeps).
 //!
@@ -7,7 +7,7 @@
 //! blocks on storage.
 
 use std::collections::HashMap;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 
 use tiez_core::domain::models::ClipboardEntry;
 use tiez_core::services::clipboard::ClipboardData;
@@ -18,8 +18,8 @@ use crate::UiMsg;
 #[derive(Debug, Clone)]
 pub enum OpRequest {
     /// FIFO shutdown barrier: complete queued operations before exiting.
-    Shutdown { attempt: u64 },
-    CancelShutdown,
+    Shutdown { attempt: u64, deadline: std::time::Instant },
+    CancelShutdown { attempt: u64 },
     /// Paged history load. `offset` counts persistent DB rows only.
     /// `epoch` lets the model drop replies that predate a newer request.
     LoadHistory { limit: i32, offset: i32, content_type: Option<String>, epoch: u64 },
@@ -46,6 +46,8 @@ pub enum OpRequest {
     /// Full paste closed loop via `core.copy_entry(entry, true, rich)`.
     /// Must run on the Tokio runtime (core sleeps with tokio::time).
     PasteEntry { entry: ClipboardEntry, rich: bool },
+    /// Stage 3C extension work. UI requests still serialize on this thread.
+    Ext(crate::extensions::Request),
 }
 
 #[derive(Debug)]
@@ -85,6 +87,7 @@ pub enum OpReply {
     AppearanceSaved { error: Option<String> },
     Injected { kind: &'static str, error: Option<String> },
     PasteDone { entry_id: i64, rich: bool, error: Option<String> },
+    Ext(crate::extensions::Reply),
 }
 
 fn err_string(e: &tiez_core::error::AppError) -> String {
@@ -112,24 +115,26 @@ fn tags_info_reply(core: &Core) -> OpReply {
 /// Entry point of the ops worker thread.
 pub fn spawn_worker(
     core: Core,
+    tx: Sender<OpRequest>,
     rx: Receiver<OpRequest>,
     ui_tx: smol::channel::Sender<UiMsg>,
     runtime: &'static tokio::runtime::Runtime,
 ) {
     std::thread::Builder::new()
         .name("tiez-gpui-ops".into())
-        .spawn(move || worker_loop(core, rx, ui_tx, runtime))
+        .spawn(move || worker_loop(core, tx, rx, ui_tx, runtime))
         .expect("spawn ops worker");
 }
 
 fn worker_loop(
     core: Core,
+    tx: Sender<OpRequest>,
     rx: Receiver<OpRequest>,
     ui_tx: smol::channel::Sender<UiMsg>,
     runtime: &'static tokio::runtime::Runtime,
 ) {
     while let Ok(req) = rx.recv() {
-        let reply = handle(&core, req, runtime);
+        let reply = handle(&core, req, runtime, &tx);
         // UI loop is long-lived; send never blocks on an unbounded channel.
         let _ = ui_tx.send_blocking(UiMsg::Op(reply));
     }
@@ -139,14 +144,27 @@ fn handle(
     core: &Core,
     req: OpRequest,
     runtime: &'static tokio::runtime::Runtime,
+    requeue: &Sender<OpRequest>,
 ) -> OpReply {
     match req {
-        OpRequest::Shutdown { attempt } => OpReply::ShutdownReady {
-            attempt,
-            error: core.flush_pending_writes(std::time::Duration::from_secs(4)).err(),
-        },
-        OpRequest::CancelShutdown => {
+        OpRequest::Shutdown { attempt, deadline } => {
+            let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+            let error = if !crate::extensions::shutdown::is_current(attempt) || remaining.is_zero() {
+                Some("退出已取消或等待时间已用完，未启动 Core 写入屏障".into())
+            } else {
+                core.flush_pending_writes(remaining).err()
+            };
+            OpReply::ShutdownReady { attempt, error }
+        }
+        OpRequest::CancelShutdown { attempt } => {
             core.resume_after_shutdown();
+            // Reopen admission only after Core recovery. Otherwise a queued
+            // pulse could apply entries while the old barrier still closes
+            // capture. The token keeps an old recovery out of a newer exit.
+            crate::extensions::shutdown::resume_after_shutdown(attempt);
+            if !crate::extensions::shutdown::requested() {
+                crate::extensions::resume_after_shutdown(core, runtime);
+            }
             OpReply::ShutdownCancelled
         }
         OpRequest::LoadHistory { limit, offset, content_type, epoch } => {
@@ -274,6 +292,7 @@ fn handle(
                 Err(e) => OpReply::PasteDone { entry_id, rich, error: Some(err_string(&e)) },
             }
         }
+        OpRequest::Ext(request) => OpReply::Ext(crate::extensions::perform(core, request, runtime, requeue)),
     }
 }
 

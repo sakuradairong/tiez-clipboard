@@ -252,6 +252,7 @@ pub struct PanelModel {
     pub request_epoch: u64,
     pub counters: EventCounters,
     pub ops_tx: std::sync::mpsc::Sender<OpRequest>,
+    pub extensions: crate::extensions::Hub,
     pub smoke_mode: bool,
     /// `app.theme` normalized id; applied through `theme::apply`.
     pub theme_id: String,
@@ -323,6 +324,11 @@ impl PanelModel {
                     this.on_query_changed(cx);
                 }
             });
+        // Separate from the search box: its Change event must not filter history.
+        let extension_draft = cx.new(|cx| {
+            InputState::new(window, cx).placeholder("扩展输入，Enter 保存")
+        });
+        let extensions = crate::extensions::Hub::new(extension_draft);
 
         // Auto-hide when the panel loses activation (activate mode only; in
         // no-activate mode the window never becomes active in the first
@@ -371,6 +377,7 @@ impl PanelModel {
             request_epoch: 0,
             counters: EventCounters::default(),
             ops_tx,
+            extensions,
             smoke_mode: config.smoke,
             theme_id: config.theme_id,
             color_mode: config.color_mode,
@@ -399,6 +406,7 @@ impl PanelModel {
         this.refresh_background_image(cx);
         this.request_tags_info();
         this.request_list();
+        let _ = this.ops_tx.send(OpRequest::GetSettings);
 
         // Position at the cursor and show on startup.
         if !config.start_hidden {
@@ -425,6 +433,14 @@ impl PanelModel {
                 }
                 UiMsg::Desktop(event) => crate::desktop::dispatch(self, event, window, cx),
                 UiMsg::Op(reply @ OpReply::PasteDone { .. }) => self.handle_op_reply(reply, window, cx),
+                UiMsg::Op(OpReply::Ext(reply)) => {
+                    // Reconcile cloud generations even during exit: dropping
+                    // this reply could leave the echo guard set after recovery.
+                    let _ = self.extensions.apply(reply);
+                }
+                UiMsg::Op(reply @ (OpReply::SettingSaved { .. } | OpReply::AppearanceSaved { .. } | OpReply::Settings(_))) => {
+                    self.forward_op_reply(&reply, cx);
+                }
                 _ => {}
             }
             return;
@@ -458,6 +474,7 @@ impl PanelModel {
                     self.counters.settings_appearance += 1;
                     // Event carries no value: read settings, apply if changed.
                 }
+                // Extensions keep cloud, transfer, and emoji keys. Reading does not write.
                 let _ = self.ops_tx.send(OpRequest::GetSettings);
             }
             E::QueueFinished => {
@@ -468,8 +485,16 @@ impl PanelModel {
             E::QueueItemPasted(id) => {
                 self.counters.queue_item_pasted = Some(id);
             }
-            E::PlaySound(_) | E::SyncRequested => {
-                // Out of stage-2 scope (sounds + cloud sync UI).
+            E::PlaySound(_) => {}
+            E::SyncRequested => {
+                // Remote apply publishes this too. The guard stays set until the
+                // UI applies the sync reply, which is queued after those events.
+                if !crate::extensions::cloud_apply_active() {
+                    crate::extensions::request_cloud_soon();
+                    if self.extensions.booted {
+                        let _ = self.ops_tx.send(OpRequest::Ext(crate::extensions::Request::Pulse));
+                    }
+                }
             }
         }
         let _ = window;
@@ -843,6 +868,23 @@ impl PanelModel {
             OpReply::Settings(map) => {
                 self.desktop.apply_settings(&map);
                 self.apply_settings_snapshot(&map, window, cx);
+                self.extensions.ingest(&map);
+                if !self.extensions.booted && !self.smoke_mode {
+                    self.extensions.booted = true;
+                    let _ = self.ops_tx.send(OpRequest::Ext(crate::extensions::Request::Boot));
+                }
+                cx.notify();
+            }
+            OpReply::Ext(reply) => {
+                let (hint, reload) = self.extensions.apply(reply);
+                if let Some(hint) = hint {
+                    self.status_hint = Some(hint);
+                }
+                if reload {
+                    self.request_list();
+                }
+                let _ = self.ops_tx.send(OpRequest::GetSettings);
+                cx.notify();
             }
             OpReply::ShutdownReady { .. } | OpReply::ShutdownCancelled => {},
             OpReply::Injected { kind, error } => {
@@ -1007,6 +1049,10 @@ impl PanelModel {
 
     /// Enter: overlay-aware primary action.
     pub fn on_paste_selected(&mut self, _: &PasteSelected, window: &mut Window, cx: &mut Context<Self>) {
+        if self.extensions.lane.is_some() {
+            self.commit_extension_draft(window, cx);
+            return;
+        }
         match &self.overlay {
             Overlay::TagEditor { entry_id, tags, input } => {
                 let mut tags = tags.clone();
@@ -1030,12 +1076,16 @@ impl PanelModel {
 
     /// Shift+Enter: plain-text paste of the selected entry (rich=false).
     pub fn on_paste_selected_plain(&mut self, _: &PasteSelectedPlain, window: &mut Window, cx: &mut Context<Self>) {
+        if self.extensions.lane.is_some() {
+            return;
+        }
         if matches!(self.overlay, Overlay::None) {
             self.paste_selected(false, window, cx);
         }
     }
 
     pub fn paste_selected(&mut self, rich: bool, _window: &mut Window, cx: &mut Context<Self>) {
+        if self.desktop.quitting || self.desktop.open || self.extensions.lane.is_some() { return; }
         let Some(entry) = self.selected_entry().cloned() else {
             return;
         };
@@ -1054,6 +1104,11 @@ impl PanelModel {
         if self.desktop.quitting { return; }
         if self.desktop.open {
             self.desktop.open = false;
+            cx.notify();
+            return;
+        }
+        if self.extensions.lane.is_some() {
+            self.extensions.close();
             cx.notify();
             return;
         }
@@ -1237,6 +1292,179 @@ impl PanelModel {
     pub fn on_request_clear_history(&mut self, _: &RequestClearHistoryAct, _w: &mut Window, cx: &mut Context<Self>) {
         self.overlay = Overlay::ConfirmClear;
         cx.notify();
+    }
+
+    pub fn toggle_lane(&mut self, lane: crate::extensions::Lane, cx: &mut Context<Self>) {
+        if self.desktop.quitting || self.desktop.open { return; }
+        self.hover_preview_ended(cx);
+        if self.extensions.lane == Some(lane) {
+            self.extensions.close();
+        } else {
+            self.extensions.open(lane);
+            self.overlay = Overlay::None;
+        }
+        self.status_hint = None;
+        cx.notify();
+    }
+
+    pub fn post_ext(&mut self, request: crate::extensions::Request) {
+        if self.desktop.quitting || crate::extensions::shutdown::requested() { return; }
+        let _ = self.ops_tx.send(OpRequest::Ext(request));
+    }
+
+    pub fn save_flag(&mut self, key: &str, value: bool, cx: &mut Context<Self>) {
+        self.post_ext(crate::extensions::Request::Save {
+            key: key.to_string(),
+            value: if value { "true" } else { "false" }.into(),
+        });
+        cx.notify();
+    }
+
+    pub fn toggle_sync_pref(&mut self, which: &str, cx: &mut Context<Self>) {
+        match which {
+            "text" => self.extensions.sync_text = !self.extensions.sync_text,
+            "image" => self.extensions.sync_image = !self.extensions.sync_image,
+            "file" => self.extensions.sync_file = !self.extensions.sync_file,
+            "emoji" => self.extensions.sync_emoji = !self.extensions.sync_emoji,
+            _ => return,
+        }
+        let value = self.extensions.content_prefs_json();
+        self.post_ext(crate::extensions::Request::Save {
+            key: "cloud_sync_content_prefs".into(),
+            value,
+        });
+        cx.notify();
+    }
+
+    pub fn toggle_transfer(&mut self, enabled: bool, cx: &mut Context<Self>) {
+        let port = self.extensions.transfer_port.parse().unwrap_or(12345);
+        self.extensions.transfer.enabled = enabled;
+        self.post_ext(crate::extensions::Request::TransferToggle { enabled, port });
+        cx.notify();
+    }
+
+    pub fn set_emoji_tab(&mut self, tab: &str, cx: &mut Context<Self>) {
+        self.extensions.emoji_tab = tab.to_string();
+        self.post_ext(crate::extensions::Request::Save {
+            key: crate::extensions::emoji_tab_key().into(),
+            value: tab.to_string(),
+        });
+        cx.notify();
+    }
+
+    pub fn begin_field(&mut self, field: crate::extensions::Field, window: &mut Window, cx: &mut Context<Self>) {
+        let value = self.extensions.field_value(field);
+        let masked = matches!(
+            field,
+            crate::extensions::Field::WebdavPassword | crate::extensions::Field::RelayKey
+        );
+        self.extensions.editing = Some(field);
+        self.extensions.draft.update(cx, |input, cx| {
+            input.set_masked(masked, window, cx);
+            input.set_value(value, window, cx);
+        });
+        self.extensions.draft.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
+    pub fn commit_extension_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = self.extensions.editing else {
+            return;
+        };
+        let value = self.extensions.draft.read(cx).value().to_string();
+        self.extensions.editing = None;
+        self.extensions.draft.update(cx, |input, cx| {
+            input.set_masked(false, window, cx);
+            input.set_value("", window, cx);
+        });
+        if matches!(
+            field,
+            crate::extensions::Field::TransferChat
+                | crate::extensions::Field::TransferFile
+                | crate::extensions::Field::EmojiPath
+                | crate::extensions::Field::RelayKey
+        ) && value.trim().is_empty()
+        {
+            self.status_hint = Some("内容为空，未提交".into());
+            cx.notify();
+            return;
+        }
+        match field {
+            crate::extensions::Field::TransferChat => {
+                self.post_ext(crate::extensions::Request::TransferSend { text: value });
+            }
+            crate::extensions::Field::TransferFile => {
+                self.post_ext(crate::extensions::Request::TransferShare { path: value });
+            }
+            crate::extensions::Field::EmojiPath => {
+                self.post_ext(crate::extensions::Request::EmojiAdd { path: value });
+            }
+            crate::extensions::Field::RelayKey => {
+                self.post_ext(crate::extensions::Request::RelayStore { value: value.into() });
+            }
+            other => {
+                if let Some(key) = other.setting_key() {
+                    self.post_ext(crate::extensions::Request::Save { key: key.to_string(), value });
+                }
+            }
+        }
+        cx.notify();
+    }
+
+    pub fn prefill_dropped_path(
+        &mut self,
+        field: crate::extensions::Field,
+        paths: &gpui::ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = paths.0.first() else {
+            return;
+        };
+        let text = path.display().to_string();
+        self.extensions.editing = Some(field);
+        self.extensions.draft.update(cx, |input, cx| {
+            input.set_masked(false, window, cx);
+            input.set_value(text, window, cx);
+        });
+        self.extensions.draft.focus_handle(cx).focus(window, cx);
+        self.status_hint = Some("已填入路径，按 Enter 才会读取或发送".into());
+        cx.notify();
+    }
+
+    pub fn cancel_extension_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.extensions.editing = None;
+        self.extensions.draft.update(cx, |input, cx| {
+            input.set_masked(false, window, cx);
+            input.set_value("", window, cx);
+        });
+        cx.notify();
+    }
+
+    pub fn recognize_image(&mut self, id: i64, force: bool, cx: &mut Context<Self>) {
+        self.extensions.ocr.loading = true;
+        self.extensions.ocr.entry_id = id;
+        self.extensions.ocr.error = None;
+        self.extensions.lane = Some(crate::extensions::Lane::Ocr);
+        self.overlay = Overlay::None;
+        self.post_ext(crate::extensions::Request::Ocr { id, force });
+        self.status_hint = Some("正在本地识别…".into());
+        cx.notify();
+    }
+
+    pub fn recognize_selected(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.selected_entry() else {
+            self.status_hint = Some("请选择图片".into());
+            cx.notify();
+            return;
+        };
+        if entry.content_type != "image" {
+            self.status_hint = Some("请选择图片".into());
+            cx.notify();
+            return;
+        }
+        let id = entry.id;
+        self.recognize_image(id, false, cx);
     }
 
     pub fn set_category(&mut self, category: Category, cx: &mut Context<Self>) {
@@ -1471,7 +1699,7 @@ impl PanelModel {
     /// frontend parity). No-op unless compact mode is on and the panel is
     /// visible.
     pub fn hover_preview_started(&mut self, row: usize, cx: &mut Context<Self>) {
-        if self.desktop.quitting || self.desktop.open || !self.compact_mode || !self.visible {
+        if self.desktop.quitting || self.desktop.open || self.extensions.lane.is_some() || !self.compact_mode || !self.visible {
             return;
         }
         let Some(entry) = self

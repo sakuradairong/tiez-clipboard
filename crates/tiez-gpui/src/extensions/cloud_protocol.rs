@@ -1,0 +1,1710 @@
+//! WebDAV and HTTP sync shaped like the Tauri client.
+//!
+//! A remote JSON document is written only when it is missing or its keys stay
+//! inside the known schema. Parse failures and unknown keys are not rewritten.
+//! This module does not open a socket by itself; `cloud::sync` is the caller.
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::path::Path;
+use std::sync::atomic::{AtomicI64, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+
+use reqwest::Method;
+use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
+use sha2::{Digest, Sha256};
+use tiez_core::database::{self, has_sensitive_tag, ENCRYPT_PREFIX};
+use tiez_core::infrastructure::encryption;
+use tiez_core::services::local_image_resource::{managed_image_roots, read_local_image};
+use tiez_core::Core;
+
+use super::cloud::{self, Config, Prefs, Provider};
+
+const HOST_LIMIT: &str = "同一数据库只运行一个主机。";
+const OP_BATCH: usize = 400;
+const MAX_DEVICES: usize = 24;
+const PAGE: i64 = 1000;
+const MAX_INLINE: usize = 8 * 1024 * 1024;
+const CONTENT_BLOB: usize = 12 * 1024;
+const HTML_BLOB: usize = 24 * 1024;
+const HEAD_REBUILD_MS: i64 = 5 * 60 * 1000;
+const BLOB_CACHE_MAX: usize = 5000;
+const MAX_OP_PULL: usize = 2000;
+const RETRIES: usize = 3;
+
+const LOCAL_SEQ: &str = "cloud_sync_webdav_local_seq";
+const OP_CURSOR: &str = "cloud_sync_webdav_op_cursor_map";
+const BLOB_CACHE: &str = "cloud_sync_webdav_blob_cache";
+const LAST_PUSH: &str = "cloud_sync_webdav_last_snapshot_push_at";
+const LAST_PULL: &str = "cloud_sync_webdav_last_snapshot_pull_at";
+const LAST_REBUILD: &str = "cloud_sync_webdav_last_head_rebuild_at";
+const SETTINGS_APPLIED: &str = "cloud_sync_settings_applied_at";
+const HTTP_CURSOR: &str = "cloud_sync_cursor";
+
+static LAST_EMOJI: AtomicI64 = AtomicI64::new(0);
+static KNOWN_DIRS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
+
+#[derive(Debug)]
+pub struct Outcome {
+    pub uploaded: usize,
+    pub received: usize,
+    pub apply_generation: u64,
+    pub note: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Item {
+    pub content_type: String,
+    pub content: String,
+    #[serde(default)]
+    pub content_hash: i64,
+    #[serde(default = "legacy_hash")]
+    pub hash_version: i64,
+    #[serde(default)]
+    pub deleted_at: i64,
+    #[serde(default)]
+    pub html_content: Option<String>,
+    #[serde(default)]
+    pub content_blob_hash: Option<String>,
+    #[serde(default)]
+    pub html_blob_hash: Option<String>,
+    #[serde(default)]
+    pub source_app: String,
+    #[serde(default)]
+    pub timestamp: i64,
+    #[serde(default)]
+    pub updated_at: i64,
+    #[serde(default)]
+    pub updated_by: String,
+    #[serde(default)]
+    pub preview: String,
+    #[serde(default)]
+    pub is_pinned: bool,
+    #[serde(default)]
+    pub tags: Vec<String>,
+    #[serde(default)]
+    pub use_count: i32,
+    #[serde(default)]
+    pub pinned_order: i64,
+}
+
+fn legacy_hash() -> i64 {
+    1
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+struct DeviceHead {
+    #[serde(default)]
+    latest_op_seq: i64,
+    #[serde(default)]
+    snapshot_updated_at: i64,
+    #[serde(default)]
+    snapshot_op_seq: i64,
+    #[serde(default)]
+    settings_updated_at: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
+struct SyncHead {
+    #[serde(default)]
+    updated_at: i64,
+    #[serde(default)]
+    devices: BTreeMap<String, DeviceHead>,
+}
+
+#[derive(Clone)]
+struct Paths {
+    devices: String,
+    settings: String,
+    ops: String,
+    head: String,
+    blobs: String,
+}
+
+enum Doc {
+    Missing,
+    Value(Value),
+}
+
+enum Gate {
+    Snapshot,
+    Settings,
+    Ops,
+    Head,
+    Http,
+}
+
+pub async fn sync_once(core: &Core, cfg: &Config, force_snapshot: bool) -> Result<Outcome, String> {
+    ensure_tables(core, cfg.provider == Provider::WebDav)?;
+    let data_dir = crate::extensions::emoji::data_dir(core);
+    let mut notes = Vec::new();
+    let mut local = collect_local(core, &cfg.prefs, &data_dir, &mut notes)?;
+    for item in &mut local {
+        if item.updated_by.trim().is_empty() {
+            item.updated_by = cfg.device_id.clone();
+        }
+    }
+    match cfg.provider {
+        Provider::Http => sync_http(core, cfg, &local).await,
+        Provider::WebDav => sync_webdav(core, cfg, force_snapshot, local, notes).await,
+    }
+}
+
+fn ensure_tables(core: &Core, need_index: bool) -> Result<(), String> {
+    let conn = core.db.conn.lock().map_err(|e| e.to_string())?;
+    let tomb: i64 = conn
+        .query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'cloud_sync_tombstones'",
+            [],
+            |row| row.get(0),
+        )
+        .map_err(|e| e.to_string())?;
+    if tomb == 0 {
+        return Err(format!("本地没有 cloud_sync_tombstones。已停止同步，没有改历史，也没有写入云端。{HOST_LIMIT}"));
+    }
+    if need_index {
+        let index: i64 = conn
+            .query_row(
+                "SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = 'cloud_sync_local_index'",
+                [],
+                |row| row.get(0),
+            )
+            .map_err(|e| e.to_string())?;
+        if index == 0 {
+            return Err(format!(
+                "本地没有 cloud_sync_local_index。已停止同步，没有另建索引，也没有写入云端。{HOST_LIMIT}"
+            ));
+        }
+    }
+    Ok(())
+}
+
+fn collect_local(core: &Core, prefs: &Prefs, data_dir: &Path, notes: &mut Vec<String>) -> Result<Vec<Item>, String> {
+    let conn = core.db.conn.lock().map_err(|e| e.to_string())?;
+    let mut items = Vec::new();
+    let mut offset = 0i64;
+    loop {
+        let mut stmt = conn
+            .prepare(
+                "SELECT content_type, content, content_hash, html_content, source_app, timestamp,
+                        sync_updated_at, sync_updated_by, preview, is_pinned, tags, use_count, pinned_order,
+                        content_hash_version
+                 FROM clipboard_history
+                 ORDER BY id ASC
+                 LIMIT ?1 OFFSET ?2",
+            )
+            .map_err(|e| format!("读取历史失败：{e}。已停止同步，没有写入云端。"))?;
+        let rows = stmt
+            .query_map(rusqlite::params![PAGE, offset], |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, i64>(2)?,
+                    row.get::<_, Option<String>>(3)?,
+                    row.get::<_, String>(4)?,
+                    row.get::<_, i64>(5)?,
+                    row.get::<_, i64>(6)?,
+                    row.get::<_, String>(7)?,
+                    row.get::<_, String>(8)?,
+                    row.get::<_, i32>(9)?,
+                    row.get::<_, String>(10)?,
+                    row.get::<_, i32>(11)?,
+                    row.get::<_, i64>(12)?,
+                    row.get::<_, i64>(13)?,
+                ))
+            })
+            .map_err(|e| e.to_string())?;
+        let mut count = 0i64;
+        for row in rows {
+            count += 1;
+            let (content_type, content, stored_hash, html, source, timestamp, sync_at, sync_by, preview, pinned, tags_raw, use_count, pinned_order, hash_version) =
+                row.map_err(|e| e.to_string())?;
+            if !prefs.allows(&content_type) {
+                continue;
+            }
+            let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
+            if has_sensitive_tag(&tags) {
+                continue;
+            }
+            let mut content = decrypt_text(content);
+            let preview = decrypt_text(preview);
+            let mut html_content = html.map(decrypt_text);
+            if content_type == "image" && !content.starts_with("data:image/") {
+                match inline_image(&content, data_dir) {
+                    Some(data_url) => content = data_url,
+                    None => {
+                        if notes.is_empty() {
+                            notes.push("有图片不在附件或收藏目录内，或超过 8MB。这些图片没有进入本次快照和操作日志。".into());
+                        }
+                        continue;
+                    }
+                }
+            }
+            if content_type == "rich_text" {
+                if let Some(html) = html_content.as_mut() {
+                    *html = rewrite_rich_html(html, data_dir);
+                }
+            }
+            if content_type != "image" && content.trim().is_empty() {
+                continue;
+            }
+            let computed = resolved_hash(&content_type, &content, stored_hash);
+            items.push(Item {
+                content_type,
+                content,
+                content_hash: computed,
+                hash_version: if hash_version > 0 { hash_version } else { 2 },
+                deleted_at: 0,
+                html_content,
+                content_blob_hash: None,
+                html_blob_hash: None,
+                source_app: source,
+                timestamp,
+                updated_at: if sync_at > 0 { sync_at } else { timestamp },
+                updated_by: sync_by,
+                preview,
+                is_pinned: pinned == 1,
+                tags,
+                use_count,
+                pinned_order,
+            });
+        }
+        if count < PAGE {
+            break;
+        }
+        offset += PAGE;
+    }
+    items_tombstones(&conn, prefs, &mut items)?;
+    Ok(items)
+}
+
+fn items_tombstones(conn: &rusqlite::Connection, prefs: &Prefs, items: &mut Vec<Item>) -> Result<(), String> {
+    let mut stmt = conn
+        .prepare(
+            "SELECT content_type, content_hash, hash_version, deleted_at
+             FROM cloud_sync_tombstones
+             ORDER BY deleted_at ASC",
+        )
+        .map_err(|e| format!("读取删除记录失败：{e}。已停止同步，没有写入云端。"))?;
+    let rows = stmt.query_map([], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?, row.get::<_, i64>(3)?))
+    }).map_err(|e| e.to_string())?;
+    for row in rows {
+        let (content_type, content_hash, hash_version, deleted_at) = row.map_err(|e| e.to_string())?;
+        if content_hash == 0 || !prefs.allows(&content_type) {
+            continue;
+        }
+        items.push(Item {
+            content_type,
+            content: String::new(),
+            content_hash,
+            hash_version: if hash_version > 0 { hash_version } else { 1 },
+            deleted_at,
+            html_content: None,
+            content_blob_hash: None,
+            html_blob_hash: None,
+            source_app: "sync".into(),
+            timestamp: deleted_at,
+            updated_at: deleted_at,
+            updated_by: String::new(),
+            preview: String::new(),
+            is_pinned: false,
+            tags: Vec::new(),
+            use_count: 0,
+            pinned_order: 0,
+        });
+    }
+    Ok(())
+}
+
+async fn sync_http(core: &Core, cfg: &Config, local: &[Item]) -> Result<Outcome, String> {
+    let entries: Vec<Item> = local.iter().filter(|item| item.timestamp > cfg.cursor).cloned().collect();
+    let body = serde_json::json!({
+        "device_id": cfg.device_id,
+        "cursor": cfg.cursor,
+        "entries": entries,
+    });
+    let endpoint = format!("{}/api/v1/clipboard/sync", cfg.url.trim_end_matches('/'));
+    let client = http_client()?;
+    let mut request = client.post(endpoint).json(&body);
+    if !cfg.api_key.trim().is_empty() {
+        request = request.bearer_auth(cfg.api_key.trim());
+    }
+    let response = request.send().await.map_err(|e| format!("HTTP 同步失败：{e}。没有改本地历史。"))?;
+    if !response.status().is_success() {
+        return Err(format!("HTTP 同步返回 {}。没有改本地历史，也没有推进游标。", response.status()));
+    }
+    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+    let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
+        format!("HTTP 响应不是完整 JSON。已停止合并，没有推进 cloud_sync_cursor。{HOST_LIMIT}")
+    })?;
+    gate(&value, Gate::Http, "HTTP 响应")?;
+    let parsed: HttpBody = serde_json::from_value(value).map_err(|e| format!("HTTP 响应字段类型不符：{e}"))?;
+    let mut remote = parsed.entries;
+    canonicalize_many(&mut remote);
+    let (received, generation) = apply_complete(core, &mut remote, &cfg.prefs)?;
+    let local_max = entries.iter().map(|item| item.timestamp).max().unwrap_or(cfg.cursor);
+    let remote_max = remote.iter().map(|item| item.timestamp).max().unwrap_or(cfg.cursor);
+    let next = parsed.cursor.unwrap_or(cfg.cursor).max(local_max).max(remote_max);
+    core.save_setting(HTTP_CURSOR.into(), next.to_string()).map_err(|e| e.to_string())?;
+    Ok(Outcome { uploaded: entries.len(), received, apply_generation: generation, note: String::new() })
+}
+
+#[derive(Deserialize)]
+struct HttpBody {
+    #[serde(default)]
+    cursor: Option<i64>,
+    #[serde(default)]
+    entries: Vec<Item>,
+}
+
+async fn sync_webdav(
+    core: &Core,
+    cfg: &Config,
+    force_snapshot: bool,
+    local: Vec<Item>,
+    mut notes: Vec<String>,
+) -> Result<Outcome, String> {
+    let (deltas, collapsed) = incremental(core, &local)?;
+    let client = http_client()?;
+    let paths = ensure_dirs(&client, cfg).await?;
+    let now = cloud::now_ms();
+    let mut head = resolve_head(core, &client, cfg, &paths, now, &mut notes).await?;
+    let mut cache = load_map(core, BLOB_CACHE);
+    let mut uploaded = 0usize;
+    if !deltas.is_empty() {
+        let published = head.devices.get(&cfg.device_id).map(|d| d.latest_op_seq).unwrap_or(0);
+        let mut next_seq = setting_i64(core, LOCAL_SEQ, 0).max(published);
+        let mut prepared = deltas.clone();
+        externalize(&client, cfg, &paths.blobs, &mut cache, &mut prepared).await?;
+        for chunk in prepared.chunks(OP_BATCH) {
+            next_seq = next_seq.saturating_add(1);
+            let rel = format!("{}/{}", paths.ops.trim_end_matches('/'), ops_name(&cfg.device_id, next_seq));
+            let batch = serde_json::json!({
+                "device_id": cfg.device_id,
+                "seq": next_seq,
+                "updated_at": cloud::now_ms(),
+                "entries": chunk,
+            });
+            let body = serde_json::to_vec(&batch).map_err(|e| e.to_string())?;
+            put_guarded(&client, cfg, &rel, body, Gate::Ops).await?;
+        }
+        bump(&mut head, &cfg.device_id, |device| device.latest_op_seq = device.latest_op_seq.max(next_seq));
+        head.updated_at = cloud::now_ms();
+        put_head(&client, cfg, &paths.head, &head).await?;
+        save_i64(core, LOCAL_SEQ, next_seq)?;
+        replace_index(core, &collapsed)?;
+        uploaded += deltas.len();
+    }
+
+    let (mut received, mut generation, stale) = pull_ops(core, &client, cfg, &paths, &head, &mut notes).await?;
+    if stale {
+        if let Ok(rebuilt) = rebuild_head(&client, cfg, &paths, &head, &mut notes).await {
+            if rebuilt != head {
+                head = rebuilt;
+                head.updated_at = cloud::now_ms();
+                if let Err(err) = put_head(&client, cfg, &paths.head, &head).await {
+                    notes.push(err);
+                } else {
+                    save_i64(core, LAST_REBUILD, now).ok();
+                }
+            }
+        }
+        let (extra, extra_gen, _) = pull_ops_listed(core, &client, cfg, &paths, &mut notes).await?;
+        received += extra;
+        if extra_gen != 0 {
+            generation = extra_gen;
+        }
+        let (snap, snap_gen) = pull_snapshots(core, &client, cfg, &paths, &head, &mut notes).await?;
+        received += snap;
+        if snap_gen != 0 {
+            generation = snap_gen;
+        }
+    }
+
+    if cfg.prefs.emoji {
+        if let Some(op) = emoji_op(core, &cfg.device_id) {
+            let published = head.devices.get(&cfg.device_id).map(|d| d.latest_op_seq).unwrap_or(0);
+            let next_seq = setting_i64(core, LOCAL_SEQ, 0).max(published).saturating_add(1);
+            let hash = op.content_hash;
+            let batch = serde_json::json!({
+                "device_id": cfg.device_id,
+                "seq": next_seq,
+                "updated_at": cloud::now_ms(),
+                "entries": [op],
+            });
+            let body = serde_json::to_vec(&batch).map_err(|e| e.to_string())?;
+            let rel = format!("{}/{}", paths.ops.trim_end_matches('/'), ops_name(&cfg.device_id, next_seq));
+            put_guarded(&client, cfg, &rel, body, Gate::Ops).await?;
+            bump(&mut head, &cfg.device_id, |device| device.latest_op_seq = device.latest_op_seq.max(next_seq));
+            head.updated_at = cloud::now_ms();
+            put_head(&client, cfg, &paths.head, &head).await?;
+            save_i64(core, LOCAL_SEQ, next_seq)?;
+            LAST_EMOJI.store(hash, Ordering::SeqCst);
+            uploaded += 1;
+        }
+    }
+    save_map(core, BLOB_CACHE, &cache);
+
+    let cursors = load_map(core, OP_CURSOR);
+    let pull_snapshot = force_snapshot || due(setting_i64(core, LAST_PULL, 0), now, pull_interval(cursors.is_empty(), cfg.snapshot_interval_secs));
+    let images_withheld = notes.iter().any(|note| note.contains("没有进入本次快照"));
+    let push_snapshot = !images_withheld && (force_snapshot || due(setting_i64(core, LAST_PUSH, 0), now, cfg.snapshot_interval_secs));
+    if images_withheld {
+        notes.push("因为有图片没读出来，本次没有覆盖设备快照，避免用不完整内容替换已有快照。".into());
+    }
+    if pull_snapshot {
+        let (snap, snap_gen) = pull_snapshots(core, &client, cfg, &paths, &head, &mut notes).await?;
+        received += snap;
+        if snap_gen != 0 {
+            generation = snap_gen;
+        }
+        received += pull_settings(core, &client, cfg, &paths, &head, &mut notes).await?;
+        save_i64(core, LAST_PULL, now).ok();
+    }
+    if push_snapshot {
+        match push_full_snapshot(core, &client, cfg, &paths, &local, &mut head).await {
+            Ok(count) => {
+                uploaded += count;
+                save_i64(core, LAST_PUSH, now).ok();
+                let seq = setting_i64(core, LOCAL_SEQ, 0);
+                if let Err(err) = cleanup_own_ops(&client, cfg, &paths.ops, seq).await {
+                    notes.push(format!("快照已发布，清理自己的旧操作日志失败：{err}"));
+                }
+            }
+            Err(err) => notes.push(err),
+        }
+    }
+    let _ = core.save_setting(HTTP_CURSOR.into(), now.to_string());
+    Ok(Outcome {
+        uploaded,
+        received,
+        apply_generation: generation,
+        note: notes.join(" "),
+    })
+}
+
+fn pull_interval(cold: bool, snapshot_secs: i64) -> i64 {
+    if cold { (5 * 60).min(snapshot_secs) } else { snapshot_secs }
+}
+
+fn due(last_ms: i64, now_ms: i64, interval_secs: i64) -> bool {
+    last_ms <= 0 || now_ms.saturating_sub(last_ms) >= interval_secs.saturating_mul(1000)
+}
+
+async fn push_full_snapshot(
+    core: &Core,
+    client: &reqwest::Client,
+    cfg: &Config,
+    paths: &Paths,
+    local: &[Item],
+    head: &mut SyncHead,
+) -> Result<usize, String> {
+    let seq = setting_i64(core, LOCAL_SEQ, 0);
+    let snapshot = serde_json::json!({
+        "device_id": cfg.device_id,
+        "updated_at": cloud::now_ms(),
+        "latest_op_seq": seq,
+        "entries": local,
+    });
+    let body = serde_json::to_vec(&snapshot).map_err(|e| e.to_string())?;
+    let rel = format!("{}/{}.json", paths.devices.trim_end_matches('/'), cfg.device_id);
+    if let Err(err) = put_guarded(client, cfg, &rel, body, Gate::Snapshot).await {
+        return Err(format!("{err} 本次没有覆盖设备快照。"));
+    }
+    let stamp = cloud::now_ms();
+    bump(head, &cfg.device_id, |device| {
+        device.latest_op_seq = device.latest_op_seq.max(seq);
+        device.snapshot_updated_at = device.snapshot_updated_at.max(stamp);
+        device.snapshot_op_seq = device.snapshot_op_seq.max(seq);
+    });
+    let settings = syncable_settings(core);
+    let settings_body = serde_json::to_vec(&serde_json::json!({
+        "device_id": cfg.device_id,
+        "updated_at": cloud::now_ms(),
+        "settings": settings,
+    })).map_err(|e| e.to_string())?;
+    let settings_rel = format!("{}/{}.json", paths.settings.trim_end_matches('/'), cfg.device_id);
+    put_guarded(client, cfg, &settings_rel, settings_body, Gate::Settings).await.map_err(|err| {
+        format!("{err} 设备快照已上传，但设置快照和 head.json 没有更新，也没有删除操作日志。")
+    })?;
+    let settings_at = cloud::now_ms();
+    bump(head, &cfg.device_id, |device| device.settings_updated_at = device.settings_updated_at.max(settings_at));
+    head.updated_at = cloud::now_ms();
+    put_head(client, cfg, &paths.head, head).await.map_err(|err| {
+        format!("{err} 快照文件已上传，但 head.json 没有更新，其他设备不会把它当作新快照，操作日志也没有删除。")
+    })?;
+    Ok(local.len() + settings.len())
+}
+
+async fn resolve_head(
+    core: &Core,
+    client: &reqwest::Client,
+    cfg: &Config,
+    paths: &Paths,
+    now: i64,
+    notes: &mut Vec<String>,
+) -> Result<SyncHead, String> {
+    let existing = match fetch_doc(client, cfg, &paths.head).await? {
+        Doc::Missing => None,
+        Doc::Value(value) => {
+            gate(&value, Gate::Head, &paths.head)?;
+            Some(serde_json::from_value::<SyncHead>(value).map_err(|e| {
+                format!("head.json 字段类型不符：{e}。已停止覆盖。{HOST_LIMIT}")
+            })?)
+        }
+    };
+    let rebuild = existing.is_none() || due(setting_i64(core, LAST_REBUILD, 0), now, HEAD_REBUILD_MS / 1000);
+    if !rebuild {
+        return Ok(existing.unwrap_or_default());
+    }
+    match rebuild_head(client, cfg, paths, existing.as_ref().unwrap_or(&SyncHead::default()), notes).await {
+        Ok(mut rebuilt) => {
+            rebuilt.updated_at = cloud::now_ms();
+            if existing.as_ref() != Some(&rebuilt) {
+                put_head(client, cfg, &paths.head, &rebuilt).await?;
+            }
+            save_i64(core, LAST_REBUILD, now).ok();
+            Ok(rebuilt)
+        }
+        Err(err) => {
+            if let Some(head) = existing {
+                notes.push(format!("没有改写 head.json：{err}"));
+                Ok(head)
+            } else {
+                Err(err)
+            }
+        }
+    }
+}
+
+async fn rebuild_head(
+    client: &reqwest::Client,
+    cfg: &Config,
+    paths: &Paths,
+    previous: &SyncHead,
+    notes: &mut Vec<String>,
+) -> Result<SyncHead, String> {
+    let mut head = SyncHead { updated_at: cloud::now_ms(), devices: BTreeMap::new() };
+    for (device_id, seq) in list_ops(client, cfg, &paths.ops).await? {
+        bump(&mut head, &device_id, |device| device.latest_op_seq = device.latest_op_seq.max(seq));
+    }
+    for device_id in list_json_ids(client, cfg, &paths.devices).await? {
+        match fetch_doc(client, cfg, &format!("{}/{device_id}.json", paths.devices.trim_end_matches('/'))).await? {
+            Doc::Missing => {}
+            Doc::Value(value) => match gate(&value, Gate::Snapshot, &device_id) {
+                Ok(()) => {
+                    let updated = value.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
+                    let seq = value.get("latest_op_seq").and_then(Value::as_i64).unwrap_or(0);
+                    bump(&mut head, &device_id, |device| {
+                        device.latest_op_seq = device.latest_op_seq.max(seq);
+                        device.snapshot_updated_at = device.snapshot_updated_at.max(updated);
+                        device.snapshot_op_seq = device.snapshot_op_seq.max(seq);
+                    });
+                }
+                Err(err) => {
+                    if let Some(old) = previous.devices.get(&device_id) {
+                        bump(&mut head, &device_id, |device| {
+                            device.latest_op_seq = device.latest_op_seq.max(old.latest_op_seq).max(old.snapshot_op_seq);
+                            device.snapshot_updated_at = old.snapshot_updated_at;
+                            device.snapshot_op_seq = old.snapshot_op_seq;
+                        });
+                    }
+                    notes.push(format!("{err} 重建 head 时保留了该设备原来的快照时间，没有覆盖快照。"));
+                }
+            },
+        }
+    }
+    for device_id in list_json_ids(client, cfg, &paths.settings).await? {
+        let rel = format!("{}/{device_id}.json", paths.settings.trim_end_matches('/'));
+        match fetch_doc(client, cfg, &rel).await? {
+            Doc::Missing => {}
+            Doc::Value(value) => match gate(&value, Gate::Settings, &rel) {
+                Ok(()) => {
+                    let updated = value.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
+                    bump(&mut head, &device_id, |device| device.settings_updated_at = device.settings_updated_at.max(updated));
+                }
+                Err(err) => {
+                    if let Some(old) = previous.devices.get(&device_id) {
+                        bump(&mut head, &device_id, |device| device.settings_updated_at = old.settings_updated_at);
+                    }
+                    notes.push(format!("{err} 没有覆盖这份设置快照。"));
+                }
+            },
+        }
+    }
+    Ok(head)
+}
+
+async fn pull_ops(
+    core: &Core,
+    client: &reqwest::Client,
+    cfg: &Config,
+    paths: &Paths,
+    head: &SyncHead,
+    notes: &mut Vec<String>,
+) -> Result<(usize, u64, bool), String> {
+    let mut cursors = load_cursor_map(core);
+    let mut received = 0usize;
+    let mut generation = 0u64;
+    let mut stale = false;
+    let mut pulled = 0usize;
+    for (device_id, device_head) in &head.devices {
+        if same_device(device_id, &cfg.device_id) || device_head.latest_op_seq <= 0 {
+            continue;
+        }
+        let mut last = cursors.get(device_id).copied().unwrap_or(0);
+        if device_head.latest_op_seq <= last {
+            continue;
+        }
+        for seq in (last + 1)..=device_head.latest_op_seq {
+            if pulled >= MAX_OP_PULL {
+                notes.push("本轮操作日志达到 2000 批，其余留到下一次。没有删远程文件。".into());
+                save_cursor_map(core, &cursors);
+                return Ok((received, generation, stale));
+            }
+            pulled += 1;
+            let rel = format!("{}/{}", paths.ops.trim_end_matches('/'), ops_name(device_id, seq));
+            match fetch_doc(client, cfg, &rel).await? {
+                Doc::Missing => {
+                    stale = true;
+                    break;
+                }
+                Doc::Value(value) => {
+                    if gate(&value, Gate::Ops, &rel).is_err() {
+                        notes.push(format!("{rel} 与已知操作日志字段不一致。已停止合并这一批，没有覆盖该文件，游标停在 {last}。"));
+                        stale = true;
+                        break;
+                    }
+                    let mut batch: OpsBatch = serde_json::from_value(value).map_err(|e| e.to_string())?;
+                    if batch.device_id != *device_id {
+                        stale = true;
+                        break;
+                    }
+                    enrich(client, cfg, &paths.blobs, &mut batch.entries).await?;
+                    let (count, gen) = apply_complete(core, &mut batch.entries, &cfg.prefs)?;
+                    received += count;
+                    if gen != 0 {
+                        generation = gen;
+                    }
+                    last = last.max(batch.seq).max(seq);
+                    cursors.insert(device_id.clone(), last);
+                }
+            }
+        }
+    }
+    save_cursor_map(core, &cursors);
+    Ok((received, generation, stale))
+}
+
+async fn pull_ops_listed(
+    core: &Core,
+    client: &reqwest::Client,
+    cfg: &Config,
+    paths: &Paths,
+    notes: &mut Vec<String>,
+) -> Result<(usize, u64, bool), String> {
+    let refs = list_ops(client, cfg, &paths.ops).await?;
+    let mut cursors = load_cursor_map(core);
+    let mut blocked_devices = HashSet::new();
+    let mut received = 0usize;
+    let mut generation = 0u64;
+    for (device_id, seq) in refs {
+        if same_device(&device_id, &cfg.device_id) || blocked_devices.contains(&device_id) {
+            continue;
+        }
+        let last = cursors.get(&device_id).copied().unwrap_or(0);
+        if seq <= last {
+            continue;
+        }
+        let rel = format!("{}/{}", paths.ops.trim_end_matches('/'), ops_name(&device_id, seq));
+        let Doc::Value(value) = fetch_doc(client, cfg, &rel).await? else {
+            blocked_devices.insert(device_id);
+            continue;
+        };
+        if gate(&value, Gate::Ops, &rel).is_err() {
+            notes.push(format!("{rel} 不兼容。没有合并，也没有删除。"));
+            blocked_devices.insert(device_id);
+            continue;
+        }
+        let mut batch: OpsBatch = match serde_json::from_value(value) {
+            Ok(batch) => batch,
+            Err(err) => {
+                notes.push(format!("{rel} 字段类型不符：{err}。没有合并。"));
+                blocked_devices.insert(device_id);
+                continue;
+            }
+        };
+        if batch.device_id != device_id {
+            blocked_devices.insert(device_id);
+            continue;
+        }
+        enrich(client, cfg, &paths.blobs, &mut batch.entries).await?;
+        let (count, gen) = apply_complete(core, &mut batch.entries, &cfg.prefs)?;
+        received += count;
+        if gen != 0 {
+            generation = gen;
+        }
+        cursors.insert(device_id, last.max(batch.seq).max(seq));
+    }
+    save_cursor_map(core, &cursors);
+    Ok((received, generation, false))
+}
+
+#[derive(Deserialize)]
+struct OpsBatch {
+    device_id: String,
+    seq: i64,
+    entries: Vec<Item>,
+}
+
+async fn pull_snapshots(
+    core: &Core,
+    client: &reqwest::Client,
+    cfg: &Config,
+    paths: &Paths,
+    head: &SyncHead,
+    notes: &mut Vec<String>,
+) -> Result<(usize, u64), String> {
+    let mut devices: Vec<(String, i64)> = head
+        .devices
+        .iter()
+        .filter(|(id, device)| !same_device(id, &cfg.device_id) && device.snapshot_updated_at > 0)
+        .map(|(id, device)| (id.clone(), device.snapshot_updated_at))
+        .collect();
+    devices.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    let mut remote = Vec::new();
+    for (device_id, _) in devices.into_iter().take(MAX_DEVICES) {
+        let rel = format!("{}/{device_id}.json", paths.devices.trim_end_matches('/'));
+        match fetch_doc(client, cfg, &rel).await? {
+            Doc::Missing => notes.push(format!("{rel} 在 head 中有记录，但文件不存在。没有用空快照覆盖本地。")),
+            Doc::Value(value) => {
+                if let Err(err) = gate(&value, Gate::Snapshot, &rel) {
+                    notes.push(format!("{err} 没有合并这份快照，也没有把它写回去。"));
+                    continue;
+                }
+                let mut snapshot: DeviceSnapshot = match serde_json::from_value(value) {
+                    Ok(snapshot) => snapshot,
+                    Err(err) => {
+                        notes.push(format!("{rel} 字段类型不符：{err}。没有合并，也没有覆盖。"));
+                        continue;
+                    }
+                };
+                enrich(client, cfg, &paths.blobs, &mut snapshot.entries).await?;
+                remote.append(&mut snapshot.entries);
+            }
+        }
+    }
+    remote.sort_by_key(revision);
+    let (count, generation) = apply_complete(core, &mut remote, &cfg.prefs)?;
+    Ok((count, generation))
+}
+
+#[derive(Deserialize)]
+struct DeviceSnapshot {
+    entries: Vec<Item>,
+}
+
+async fn pull_settings(
+    core: &Core,
+    client: &reqwest::Client,
+    cfg: &Config,
+    paths: &Paths,
+    head: &SyncHead,
+    notes: &mut Vec<String>,
+) -> Result<usize, String> {
+    let last = setting_i64(core, SETTINGS_APPLIED, 0);
+    let Some((device_id, latest)) = head
+        .devices
+        .iter()
+        .filter(|(id, device)| !same_device(id, &cfg.device_id) && device.settings_updated_at > 0)
+        .map(|(id, device)| (id.clone(), device.settings_updated_at))
+        .max_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)))
+    else {
+        return Ok(0);
+    };
+    if latest <= last {
+        return Ok(0);
+    }
+    let rel = format!("{}/{device_id}.json", paths.settings.trim_end_matches('/'));
+    let Doc::Value(value) = fetch_doc(client, cfg, &rel).await? else { return Ok(0) };
+    if let Err(err) = gate(&value, Gate::Settings, &rel) {
+        notes.push(format!("{err} 没有把这份设置写入本地。"));
+        return Ok(0);
+    }
+    let updated = value.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
+    if updated <= last {
+        return Ok(0);
+    }
+    let Some(map) = value.get("settings").and_then(Value::as_object) else { return Ok(0) };
+    let current = tiez_core::services::settings::get_settings(&core.db).map_err(|e| e.to_string())?;
+    let mut changed = 0usize;
+    for (key, raw) in map {
+        if !setting_eligible(key) {
+            continue;
+        }
+        let Some(text) = raw.as_str() else { continue };
+        if current.get(key).map(String::as_str) == Some(text) {
+            continue;
+        }
+        core.save_setting(key.clone(), text.to_string()).map_err(|e| e.to_string())?;
+        changed += 1;
+    }
+    save_i64(core, SETTINGS_APPLIED, updated)?;
+    Ok(changed)
+}
+
+async fn cleanup_own_ops(client: &reqwest::Client, cfg: &Config, ops: &str, max_seq: i64) -> Result<(), String> {
+    if max_seq <= 0 {
+        return Ok(());
+    }
+    for (device_id, seq) in list_ops(client, cfg, ops).await? {
+        if !same_device(&device_id, &cfg.device_id) || seq > max_seq {
+            continue;
+        }
+        let rel = format!("{}/{}", ops.trim_end_matches('/'), ops_name(&device_id, seq));
+        match fetch_doc(client, cfg, &rel).await? {
+            Doc::Value(value) if gate(&value, Gate::Ops, &rel).is_err() => continue,
+            Doc::Missing => continue,
+            _ => delete_if_exists(client, cfg, &rel).await?,
+        }
+    }
+    Ok(())
+}
+
+async fn externalize(
+    client: &reqwest::Client,
+    cfg: &Config,
+    blobs: &str,
+    cache: &mut HashMap<String, i64>,
+    items: &mut [Item],
+) -> Result<(), String> {
+    for item in items {
+        if item.deleted_at > 0 {
+            continue;
+        }
+        if item.content_type == "image" {
+            if item.content.is_empty() {
+                return Err("图片条目没有正文，已停止上传操作日志。没有覆盖快照。".into());
+            }
+            let hash = sha256_hex(item.content.as_bytes());
+            upload_blob(client, cfg, blobs, "image", item.content.as_bytes(), cache).await?;
+            item.content_blob_hash = Some(hash);
+            item.content.clear();
+        } else if item.content.len() > CONTENT_BLOB {
+            let hash = sha256_hex(item.content.as_bytes());
+            upload_blob(client, cfg, blobs, "content", item.content.as_bytes(), cache).await?;
+            item.content_blob_hash = Some(hash);
+            item.content.clear();
+        }
+        if let Some(html) = item.html_content.clone() {
+            if html.len() > HTML_BLOB {
+                let hash = sha256_hex(html.as_bytes());
+                upload_blob(client, cfg, blobs, "html", html.as_bytes(), cache).await?;
+                item.html_blob_hash = Some(hash);
+                item.html_content = None;
+            }
+        }
+    }
+    Ok(())
+}
+
+async fn upload_blob(
+    client: &reqwest::Client,
+    cfg: &Config,
+    blobs: &str,
+    kind: &str,
+    data: &[u8],
+    cache: &mut HashMap<String, i64>,
+) -> Result<(), String> {
+    let hash = sha256_hex(data);
+    let rel = blob_rel(blobs, kind, &hash);
+    let key = format!("{}|{rel}", cfg.url.trim_end_matches('/'));
+    if cache.contains_key(&key) {
+        return Ok(());
+    }
+    let prefix = if hash.len() >= 2 { &hash[..2] } else { "xx" };
+    mkcol(client, cfg, &format!("{blobs}/{prefix}")).await?;
+    put_bytes(client, cfg, &rel, data.to_vec(), "application/octet-stream").await?;
+    cache.insert(key, cloud::now_ms());
+    Ok(())
+}
+
+async fn enrich(client: &reqwest::Client, cfg: &Config, blobs: &str, items: &mut [Item]) -> Result<(), String> {
+    for item in items.iter_mut() {
+        if let Some(hash) = item.content_blob_hash.clone() {
+            if !valid_hash(&hash) {
+                item.content.clear();
+                item.content_blob_hash = None;
+                continue;
+            }
+            let kind = if item.content_type == "image" { "image" } else { "content" };
+            let bytes = download_blob(client, cfg, blobs, kind, &hash).await?;
+            if sha256_hex(&bytes) != hash {
+                item.content.clear();
+                item.content_blob_hash = None;
+                continue;
+            }
+            if item.content_type == "image" {
+                item.content = image_data_url(&bytes).ok_or_else(|| {
+                    format!("图片附件 {hash} 无法识别。已停止合并这一批，没有删除本地记录，也没有覆盖云端。")
+                })?;
+            } else {
+                item.content = String::from_utf8(bytes).unwrap_or_default();
+            }
+        }
+        if let Some(hash) = item.html_blob_hash.clone() {
+            if !valid_hash(&hash) {
+                item.html_content = None;
+                item.html_blob_hash = None;
+                continue;
+            }
+            let bytes = download_blob(client, cfg, blobs, "html", &hash).await?;
+            if sha256_hex(&bytes) != hash {
+                item.html_content = None;
+                item.html_blob_hash = None;
+                continue;
+            }
+            item.html_content = Some(String::from_utf8(bytes).unwrap_or_default());
+        }
+    }
+    Ok(())
+}
+
+fn apply_complete(core: &Core, items: &mut [Item], prefs: &Prefs) -> Result<(usize, u64), String> {
+    canonicalize_many(items);
+    let ready: Vec<Item> = items
+        .iter()
+        .filter(|item| item_complete(item))
+        .cloned()
+        .collect();
+    Ok(cloud::apply_items(core, &ready, prefs))
+}
+
+fn item_complete(item: &Item) -> bool {
+    if item.deleted_at > 0 {
+        return item.content_hash != 0;
+    }
+    if item.content_type == "emoji_sync" {
+        return !item.content.trim().is_empty();
+    }
+    !item.content.trim().is_empty()
+}
+
+fn canonicalize_many(items: &mut [Item]) {
+    for item in items {
+        if item.deleted_at > 0 {
+            continue;
+        }
+        if database::uses_text_content_hash(&item.content_type) {
+            let plain = decrypt_text(item.content.clone());
+            if plain.starts_with(ENCRYPT_PREFIX) {
+                continue;
+            }
+            item.content = plain;
+            item.content_hash = resolved_hash(&item.content_type, &item.content, 0);
+            item.hash_version = 2;
+        } else if item.content_type == "image" && !item.content.trim().is_empty() {
+            let hash = database::calc_image_hash(&item.content).unwrap_or(0);
+            if hash != 0 {
+                item.content_hash = hash;
+                item.hash_version = 2;
+            }
+        }
+    }
+}
+
+async fn download_blob(client: &reqwest::Client, cfg: &Config, blobs: &str, kind: &str, hash: &str) -> Result<Vec<u8>, String> {
+    let rel = blob_rel(blobs, kind, hash);
+    let response = send_retry(|| authed(client.get(resource_url(cfg, &rel)), cfg)).await?;
+    if !response.status().is_success() {
+        return Err(format!(
+            "附件 {rel} 没有下齐（{}）。已停止合并这一批，没有删除本地记录，也没有覆盖云端。{HOST_LIMIT}",
+            response.status()
+        ));
+    }
+    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+    Ok(bytes.to_vec())
+}
+
+fn blob_rel(blobs: &str, kind: &str, hash: &str) -> String {
+    let prefix = if hash.len() >= 2 { &hash[..2] } else { "xx" };
+    format!("{blobs}/{prefix}/{kind}_{hash}.blob")
+}
+
+fn valid_hash(hash: &str) -> bool {
+    hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
+}
+
+fn sha256_hex(data: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(data))
+}
+
+async fn put_head(client: &reqwest::Client, cfg: &Config, rel: &str, head: &SyncHead) -> Result<(), String> {
+    let body = serde_json::to_vec(head).map_err(|e| e.to_string())?;
+    put_guarded(client, cfg, rel, body, Gate::Head).await
+}
+
+async fn put_guarded(client: &reqwest::Client, cfg: &Config, rel: &str, body: Vec<u8>, gate_kind: Gate) -> Result<(), String> {
+    match fetch_doc(client, cfg, rel).await? {
+        Doc::Missing => {}
+        Doc::Value(existing) => gate(&existing, gate_kind, rel)?,
+    }
+    put_bytes(client, cfg, rel, body, "application/json").await
+}
+
+fn gate(value: &Value, kind: Gate, label: &str) -> Result<(), String> {
+    let Some(object) = value.as_object() else {
+        return Err(format!("{label} 不是 JSON 对象。已停止覆盖。没有改本地历史。{HOST_LIMIT}"));
+    };
+    let (allowed, required): (&[&str], &[&str]) = match kind {
+        Gate::Snapshot => (
+            &["device_id", "updated_at", "latest_op_seq", "entries"],
+            &["device_id", "updated_at", "entries"],
+        ),
+        Gate::Settings => (&["device_id", "updated_at", "settings"], &["device_id", "updated_at", "settings"]),
+        Gate::Ops => (&["device_id", "seq", "updated_at", "entries"], &["device_id", "seq", "entries"]),
+        Gate::Head => (&["updated_at", "devices"], &["devices"]),
+        Gate::Http => (&["cursor", "entries"], &["entries"]),
+    };
+    unknown(object, allowed, label)?;
+    for key in required {
+        if !object.contains_key(*key) {
+            return Err(format!("{label} 缺少 {key}，数据不完整。已停止覆盖。{HOST_LIMIT}"));
+        }
+    }
+    match kind {
+        Gate::Snapshot | Gate::Ops => {
+            let entries = object.get("entries").and_then(Value::as_array).ok_or_else(|| format!("{label} 的 entries 不是数组。已停止覆盖。"))?;
+            for entry in entries {
+                gate_item(entry, label)?;
+            }
+        }
+        Gate::Head => {
+            let devices = object.get("devices").and_then(Value::as_object).ok_or_else(|| format!("{label} 的 devices 不是对象。已停止覆盖。"))?;
+            for (id, device) in devices {
+                let Some(fields) = device.as_object() else {
+                    return Err(format!("{label} 里设备 {id} 不是对象。已停止覆盖。"));
+                };
+                unknown(fields, &["latest_op_seq", "snapshot_updated_at", "snapshot_op_seq", "settings_updated_at"], label)?;
+                for (key, raw) in fields {
+                    if !raw.is_number() {
+                        return Err(format!("{label} 里 {key} 不是数字。已停止覆盖。"));
+                    }
+                }
+            }
+        }
+        Gate::Settings => {
+            let settings = object.get("settings").and_then(Value::as_object).ok_or_else(|| format!("{label} 的 settings 不是对象。已停止覆盖。"))?;
+            if settings.values().any(|value| !value.is_string()) {
+                return Err(format!("{label} 的设置值不都是字符串。已停止覆盖。{HOST_LIMIT}"));
+            }
+        }
+        Gate::Http => {
+            if let Some(cursor) = object.get("cursor") {
+                if !cursor.is_number() {
+                    return Err(format!("{label} 的 cursor 不是数字。已停止合并。"));
+                }
+            }
+            let entries = object.get("entries").and_then(Value::as_array).ok_or_else(|| "HTTP entries 不是数组".to_string())?;
+            for entry in entries {
+                gate_item(entry, label)?;
+            }
+        }
+    }
+    Ok(())
+}
+
+fn gate_item(value: &Value, label: &str) -> Result<(), String> {
+    let Some(object) = value.as_object() else {
+        return Err(format!("{label} 里有一条不是对象。已停止覆盖。"));
+    };
+    unknown(
+        object,
+        &[
+            "content_type",
+            "content",
+            "content_hash",
+            "hash_version",
+            "deleted_at",
+            "html_content",
+            "content_blob_hash",
+            "html_blob_hash",
+            "source_app",
+            "timestamp",
+            "updated_at",
+            "updated_by",
+            "preview",
+            "is_pinned",
+            "tags",
+            "use_count",
+            "pinned_order",
+        ],
+        label,
+    )?;
+    if !object.get("content_type").and_then(Value::as_str).is_some() {
+        return Err(format!("{label} 里有条目缺少 content_type。已停止覆盖。"));
+    }
+    for key in ["content", "source_app", "updated_by", "preview"] {
+        if let Some(raw) = object.get(key) {
+            if !raw.is_string() {
+                return Err(format!("{label} 的 {key} 不是字符串。已停止覆盖。"));
+            }
+        }
+    }
+    for key in ["content_hash", "hash_version", "deleted_at", "timestamp", "updated_at", "pinned_order", "use_count"] {
+        if let Some(raw) = object.get(key) {
+            if !raw.is_number() {
+                return Err(format!("{label} 的 {key} 不是数字。已停止覆盖。"));
+            }
+        }
+    }
+    for key in ["html_content", "content_blob_hash", "html_blob_hash"] {
+        if let Some(raw) = object.get(key) {
+            if !(raw.is_string() || raw.is_null()) {
+                return Err(format!("{label} 的 {key} 类型不符。已停止覆盖。"));
+            }
+        }
+    }
+    if let Some(raw) = object.get("is_pinned") {
+        if !raw.is_boolean() {
+            return Err(format!("{label} 的 is_pinned 不是布尔值。已停止覆盖。"));
+        }
+    }
+    if let Some(tags) = object.get("tags") {
+        let ok = tags.as_array().is_some_and(|rows| rows.iter().all(Value::is_string));
+        if !ok {
+            return Err(format!("{label} 的 tags 不是字符串数组。已停止覆盖。"));
+        }
+    }
+    Ok(())
+}
+
+fn unknown(object: &Map<String, Value>, allowed: &[&str], label: &str) -> Result<(), String> {
+    if let Some(key) = object.keys().find(|key| !allowed.contains(&key.as_str())) {
+        return Err(format!("{label} 含有不认识的字段 {key}。已停止覆盖，避免简化写入丢掉原字段。{HOST_LIMIT}"));
+    }
+    Ok(())
+}
+
+async fn fetch_doc(client: &reqwest::Client, cfg: &Config, rel: &str) -> Result<Doc, String> {
+    let response = send_retry(|| authed(client.get(resource_url(cfg, rel)), cfg)).await?;
+    let status = response.status().as_u16();
+    if status == 404 || status == 409 {
+        return Ok(Doc::Missing);
+    }
+    if !response.status().is_success() {
+        return Err(format!("读取 {rel} 失败（{status}）。已停止写入。{HOST_LIMIT}"));
+    }
+    let bytes = response.bytes().await.map_err(|e| format!("读取 {rel} 失败：{e}"))?;
+    if bytes.iter().all(u8::is_ascii_whitespace) {
+        return Ok(Doc::Missing);
+    }
+    match serde_json::from_slice::<Value>(&bytes) {
+        Ok(value) => Ok(Doc::Value(value)),
+        Err(_) => Err(format!("{rel} 不是完整的 JSON。已停止覆盖。没有改本地历史。{HOST_LIMIT}")),
+    }
+}
+
+async fn ensure_dirs(client: &reqwest::Client, cfg: &Config) -> Result<Paths, String> {
+    let base = cfg.base_path.trim_matches('/').to_string();
+    let join = |name: &str| if base.is_empty() { name.to_string() } else { format!("{base}/{name}") };
+    let paths = Paths {
+        devices: join("devices"),
+        settings: join("settings"),
+        ops: join("ops"),
+        head: if base.is_empty() { "head.json".into() } else { format!("{base}/head.json") },
+        blobs: join("blobs"),
+    };
+    let mut current = String::new();
+    for segment in base.split('/').filter(|s| !s.is_empty()) {
+        current = if current.is_empty() { segment.into() } else { format!("{current}/{segment}") };
+        mkcol(client, cfg, &current).await?;
+    }
+    mkcol(client, cfg, &paths.devices).await?;
+    mkcol(client, cfg, &paths.settings).await?;
+    mkcol(client, cfg, &paths.ops).await?;
+    mkcol(client, cfg, &paths.blobs).await?;
+    Ok(paths)
+}
+
+async fn mkcol(client: &reqwest::Client, cfg: &Config, rel: &str) -> Result<(), String> {
+    let key = format!("{}|{rel}", cfg.url);
+    if KNOWN_DIRS.lock().ok().and_then(|g| g.as_ref().map(|s| s.contains(&key))).unwrap_or(false) {
+        return Ok(());
+    }
+    let method = Method::from_bytes(b"MKCOL").map_err(|e| e.to_string())?;
+    let response = send_retry(|| authed(client.request(method.clone(), collection_url(cfg, rel)), cfg)).await?;
+    if matches!(response.status().as_u16(), 200 | 201 | 204 | 301 | 405 | 409) {
+        if let Ok(mut guard) = KNOWN_DIRS.lock() {
+            guard.get_or_insert_with(HashSet::new).insert(key);
+        }
+        Ok(())
+    } else {
+        Err(format!("创建目录 {rel} 失败（{}）。已停止同步，没有覆盖已有文件。", response.status()))
+    }
+}
+
+async fn put_bytes(client: &reqwest::Client, cfg: &Config, rel: &str, body: Vec<u8>, content_type: &str) -> Result<(), String> {
+    let response = send_retry(|| {
+        authed(client.put(resource_url(cfg, rel)), cfg).header("Content-Type", content_type).body(body.clone())
+    }).await?;
+    if response.status().is_success() || response.status().as_u16() == 204 {
+        Ok(())
+    } else {
+        Err(format!("写入 {rel} 失败（{}）。已停止后续覆盖。", response.status()))
+    }
+}
+
+async fn delete_if_exists(client: &reqwest::Client, cfg: &Config, rel: &str) -> Result<(), String> {
+    let response = send_retry(|| authed(client.delete(resource_url(cfg, rel)), cfg)).await?;
+    if matches!(response.status().as_u16(), 200 | 202 | 204 | 404) {
+        Ok(())
+    } else {
+        Err(format!("删除 {rel} 失败（{}）", response.status()))
+    }
+}
+
+async fn list_json_ids(client: &reqwest::Client, cfg: &Config, rel: &str) -> Result<Vec<String>, String> {
+    let names = propfind(client, cfg, rel).await?;
+    let mut ids = Vec::new();
+    for name in names {
+        let Some(id) = name.strip_suffix(".json") else { continue };
+        if id.is_empty() || id == "head" || ids.iter().any(|e: &String| e == id) {
+            continue;
+        }
+        ids.push(id.to_string());
+    }
+    Ok(ids)
+}
+
+async fn list_ops(client: &reqwest::Client, cfg: &Config, rel: &str) -> Result<Vec<(String, i64)>, String> {
+    let mut refs = Vec::new();
+    for name in propfind(client, cfg, rel).await? {
+        let Some(stem) = name.strip_suffix(".json") else { continue };
+        let Some((device_id, seq)) = stem.rsplit_once("__") else { continue };
+        let Ok(seq) = seq.parse::<i64>() else { continue };
+        if device_id.is_empty() {
+            continue;
+        }
+        refs.push((device_id.to_string(), seq));
+    }
+    refs.sort_by(|a, b| a.1.cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    Ok(refs)
+}
+
+async fn propfind(client: &reqwest::Client, cfg: &Config, rel: &str) -> Result<Vec<String>, String> {
+    let method = Method::from_bytes(b"PROPFIND").map_err(|e| e.to_string())?;
+    let body = r#"<?xml version="1.0" encoding="utf-8" ?><d:propfind xmlns:d="DAV:"><d:prop><d:getlastmodified /></d:prop></d:propfind>"#;
+    let response = send_retry(|| {
+        authed(client.request(method.clone(), collection_url(cfg, rel)), cfg)
+            .header("Depth", "1")
+            .header("Content-Type", "application/xml; charset=utf-8")
+            .body(body)
+    }).await?;
+    let status = response.status();
+    if status.as_u16() == 404 {
+        return Ok(Vec::new());
+    }
+    if !status.is_success() && status.as_u16() != 207 {
+        return Err(format!("列出 {rel} 失败（{status}）。已停止同步。"));
+    }
+    let text = response.text().await.map_err(|e| e.to_string())?;
+    let mut names = Vec::new();
+    let mut rest = text.as_str();
+    while let Some(pos) = rest.to_ascii_lowercase().find("href>") {
+        rest = &rest[pos + 5..];
+        let href = rest.split('<').next().unwrap_or("").trim();
+        let decoded = urlencoding::decode(href).unwrap_or(std::borrow::Cow::Borrowed(href));
+        if let Some(name) = decoded.trim_end_matches('/').rsplit('/').find(|s| s.ends_with(".json")) {
+            if !names.iter().any(|e: &String| e == name) {
+                names.push(name.to_string());
+            }
+        }
+    }
+    Ok(names)
+}
+
+async fn send_retry<F>(mut build: F) -> Result<reqwest::Response, String>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    let mut last = "请求失败".to_string();
+    for attempt in 0..RETRIES {
+        match build().send().await {
+            Ok(response) if !matches!(response.status().as_u16(), 429 | 500 | 502 | 503 | 504) => return Ok(response),
+            Ok(response) => last = format!("HTTP {}", response.status()),
+            Err(err) => last = err.to_string(),
+        }
+        tokio::time::sleep(Duration::from_millis(600 * (attempt as u64 + 1))).await;
+    }
+    Err(last)
+}
+
+fn http_client() -> Result<reqwest::Client, String> {
+    reqwest::Client::builder().timeout(Duration::from_secs(45)).build().map_err(|e| e.to_string())
+}
+
+fn authed(builder: reqwest::RequestBuilder, cfg: &Config) -> reqwest::RequestBuilder {
+    if cfg.provider == Provider::Http || cfg.username.trim().is_empty() {
+        builder
+    } else {
+        builder.basic_auth(cfg.username.trim(), Some(cfg.password.clone()))
+    }
+}
+
+fn resource_url(cfg: &Config, rel: &str) -> String {
+    join_url(&cfg.url, rel, false)
+}
+
+fn collection_url(cfg: &Config, rel: &str) -> String {
+    join_url(&cfg.url, rel, true)
+}
+
+fn join_url(base: &str, rel: &str, collection: bool) -> String {
+    let base = base.trim().trim_end_matches('/');
+    let path = rel.split('/').filter(|s| !s.is_empty()).map(|s| urlencoding::encode(s).into_owned()).collect::<Vec<_>>().join("/");
+    if collection { format!("{base}/{path}/") } else { format!("{base}/{path}") }
+}
+
+fn ops_name(device_id: &str, seq: i64) -> String {
+    format!("{}__{:020}.json", device_id, seq.max(0))
+}
+
+fn bump(head: &mut SyncHead, device_id: &str, update: impl FnOnce(&mut DeviceHead)) {
+    update(head.devices.entry(device_id.to_string()).or_default());
+}
+
+fn incremental(core: &Core, local: &[Item]) -> Result<(Vec<Item>, BTreeMap<String, Item>), String> {
+    let collapsed = collapse(local);
+    let previous = load_index(core)?;
+    let mut deltas = Vec::new();
+    for (key, item) in &collapsed {
+        let digest = digest_for(item);
+        if previous.get(key).map(String::as_str) != Some(digest.as_str()) {
+            deltas.push(item.clone());
+        }
+    }
+    deltas.sort_by_key(revision);
+    Ok((deltas, collapsed))
+}
+
+fn collapse(items: &[Item]) -> BTreeMap<String, Item> {
+    let mut map = BTreeMap::new();
+    for item in items {
+        let Some(key) = sync_key(item) else { continue };
+        let mut normalized = item.clone();
+        normalized.content_hash = resolved_hash(&item.content_type, &item.content, item.content_hash);
+        let replace = map.get(&key).map(|old: &Item| (revision(&normalized), normalized.updated_by.as_str()) >= (revision(old), old.updated_by.as_str())).unwrap_or(true);
+        if replace {
+            map.insert(key, normalized);
+        }
+    }
+    map
+}
+
+fn sync_key(item: &Item) -> Option<String> {
+    let hash = resolved_hash(&item.content_type, &item.content, item.content_hash);
+    if hash == 0 { None } else { Some(format!("{}:{}:{hash}", item.content_type, item.hash_version)) }
+}
+
+fn digest_for(item: &Item) -> String {
+    let tags = serde_json::to_string(&item.tags).unwrap_or_else(|_| "[]".into());
+    let html = item.html_content.as_deref().map(database::calc_text_hash).unwrap_or(0);
+    let meta = format!(
+        "{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}|{}",
+        resolved_hash(&item.content_type, &item.content, item.content_hash),
+        item.hash_version,
+        item.timestamp,
+        item.updated_at,
+        item.updated_by,
+        item.deleted_at,
+        item.is_pinned,
+        item.pinned_order,
+        item.use_count,
+        html,
+        database::calc_text_hash(&item.preview),
+        database::calc_text_hash(&item.source_app),
+        database::calc_text_hash(&tags)
+    );
+    database::calc_text_hash(&meta).to_string()
+}
+
+fn resolved_hash(content_type: &str, content: &str, stored: i64) -> i64 {
+    if stored != 0 {
+        return stored;
+    }
+    if content_type == "image" {
+        database::calc_image_hash(content).unwrap_or(0)
+    } else if database::uses_text_content_hash(content_type) {
+        database::calc_text_hash(content) as i64
+    } else {
+        0
+    }
+}
+
+fn revision(item: &Item) -> i64 {
+    let updated = if item.updated_at > 0 { item.updated_at } else { item.timestamp };
+    item.deleted_at.max(updated)
+}
+
+fn load_index(core: &Core) -> Result<HashMap<String, String>, String> {
+    let conn = core.db.conn.lock().map_err(|e| e.to_string())?;
+    let mut stmt = conn.prepare("SELECT sync_key, digest FROM cloud_sync_local_index").map_err(|e| e.to_string())?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
+    let mut map = HashMap::new();
+    for row in rows {
+        let (key, digest) = row.map_err(|e| e.to_string())?;
+        map.insert(key, digest);
+    }
+    Ok(map)
+}
+
+fn replace_index(core: &Core, collapsed: &BTreeMap<String, Item>) -> Result<(), String> {
+    let mut conn = core.db.conn.lock().map_err(|e| e.to_string())?;
+    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    tx.execute("DELETE FROM cloud_sync_local_index", []).map_err(|e| e.to_string())?;
+    for (key, item) in collapsed {
+        tx.execute(
+            "INSERT INTO cloud_sync_local_index (sync_key, digest) VALUES (?1, ?2)",
+            rusqlite::params![key, digest_for(item)],
+        ).map_err(|e| e.to_string())?;
+    }
+    tx.commit().map_err(|e| format!("更新本地同步索引失败：{e}。云端 head 可能已更新，本地会在下次重试操作日志。"))
+}
+
+pub fn record_digest(core: &Core, item: &Item) {
+    let Some(key) = sync_key(item) else { return };
+    let Ok(conn) = core.db.conn.lock() else { return };
+    let _ = conn.execute(
+        "INSERT INTO cloud_sync_local_index (sync_key, digest) VALUES (?1, ?2)
+         ON CONFLICT(sync_key) DO UPDATE SET digest = excluded.digest",
+        rusqlite::params![key, digest_for(item)],
+    );
+}
+
+fn emoji_op(core: &Core, device_id: &str) -> Option<Item> {
+    let payload = crate::extensions::emoji::encode_for_sync(core)?;
+    if payload.trim().is_empty() || payload == "[]" {
+        return None;
+    }
+    let hash = crate::extensions::emoji::payload_hash(&payload);
+    if hash == LAST_EMOJI.load(Ordering::SeqCst) {
+        return None;
+    }
+    let now = cloud::now_ms();
+    Some(Item {
+        content_type: "emoji_sync".into(),
+        content: payload,
+        content_hash: hash,
+        hash_version: 2,
+        deleted_at: 0,
+        html_content: None,
+        content_blob_hash: None,
+        html_blob_hash: None,
+        source_app: "TieZ".into(),
+        timestamp: now,
+        updated_at: now,
+        updated_by: device_id.into(),
+        preview: "emoji".into(),
+        is_pinned: false,
+        tags: Vec::new(),
+        use_count: 0,
+        pinned_order: 0,
+    })
+}
+
+fn syncable_settings(core: &Core) -> BTreeMap<String, String> {
+    let Ok(map) = tiez_core::services::settings::get_settings(&core.db) else { return BTreeMap::new() };
+    map.into_iter().filter(|(key, _)| setting_eligible(key)).collect()
+}
+
+fn setting_eligible(key: &str) -> bool {
+    !matches!(
+        key,
+        "app.anon_id"
+            | "clipboard_relay_shared_key"
+            | "app.emoji_favorites"
+            | "app.last_ping_date"
+            | "app.window_width"
+            | "app.window_height"
+            | "app.tag_manager_size"
+            | "cloud_sync_enabled"
+            | "cloud_sync_auto"
+            | "cloud_sync_provider"
+            | "cloud_sync_server"
+            | "cloud_sync_api_key"
+            | "cloud_sync_interval_sec"
+            | "cloud_sync_snapshot_interval_min"
+            | "cloud_sync_cursor"
+            | "cloud_sync_webdav_url"
+            | "cloud_sync_webdav_username"
+            | "cloud_sync_webdav_password"
+            | "cloud_sync_webdav_base_path"
+            | "cloud_sync_content_prefs"
+            | "cloud_sync_webdav_local_seq"
+            | "cloud_sync_webdav_op_cursor_map"
+            | "cloud_sync_webdav_blob_cache"
+            | "cloud_sync_webdav_last_snapshot_push_at"
+            | "cloud_sync_webdav_last_snapshot_pull_at"
+            | "cloud_sync_webdav_last_head_rebuild_at"
+            | "cloud_sync_settings_applied_at"
+    )
+}
+
+fn setting_i64(core: &Core, key: &str, default: i64) -> i64 {
+    tiez_core::services::settings::get_settings(&core.db)
+        .ok()
+        .and_then(|map| map.get(key).cloned())
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(default)
+}
+
+fn save_i64(core: &Core, key: &str, value: i64) -> Result<(), String> {
+    core.save_setting(key.into(), value.to_string()).map_err(|e| e.to_string())
+}
+
+fn load_map(core: &Core, key: &str) -> HashMap<String, i64> {
+    let raw = tiez_core::services::settings::get_settings(&core.db).ok().and_then(|map| map.get(key).cloned()).unwrap_or_default();
+    if raw.trim().is_empty() { HashMap::new() } else { serde_json::from_str(&raw).unwrap_or_default() }
+}
+
+fn save_map(core: &Core, key: &str, map: &HashMap<String, i64>) {
+    let mut entries: Vec<(String, i64)> = map.iter().map(|(k, v)| (k.clone(), *v)).collect();
+    entries.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    entries.truncate(BLOB_CACHE_MAX);
+    let payload = serde_json::to_string(&entries.into_iter().collect::<HashMap<_, _>>()).unwrap_or_else(|_| "{}".into());
+    let _ = core.save_setting(key.into(), payload);
+}
+
+fn load_cursor_map(core: &Core) -> HashMap<String, i64> {
+    load_map(core, OP_CURSOR)
+}
+
+fn save_cursor_map(core: &Core, map: &HashMap<String, i64>) {
+    let payload = serde_json::to_string(map).unwrap_or_else(|_| "{}".into());
+    let _ = core.save_setting(OP_CURSOR.into(), payload);
+}
+
+fn same_device(left: &str, right: &str) -> bool {
+    normalize_id(left).is_some_and(|id| normalize_id(right) == Some(id))
+}
+
+pub fn normalize_id(id: &str) -> Option<String> {
+    let trimmed = id.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let short = trimmed.split('-').next().unwrap_or("");
+    if (short.len() == 8 || short.len() == 9) && short.chars().all(|c| c.is_ascii_hexdigit()) {
+        Some(short.to_string())
+    } else {
+        None
+    }
+}
+
+fn decrypt_text(value: String) -> String {
+    if value.starts_with(ENCRYPT_PREFIX) {
+        encryption::decrypt_value(&value).unwrap_or(value)
+    } else {
+        value
+    }
+}
+
+fn inline_image(content: &str, data_dir: &Path) -> Option<String> {
+    let resource = read_local_image(Path::new(content), &managed_image_roots(data_dir), MAX_INLINE)?;
+    let payload = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, resource.bytes);
+    Some(format!("data:{};base64,{payload}", resource.mime))
+}
+
+fn image_data_url(bytes: &[u8]) -> Option<String> {
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        let trimmed = text.trim();
+        if trimmed.starts_with("data:image/") {
+            return Some(trimmed.to_string());
+        }
+    }
+    let reader = image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format().ok()?;
+    let mime = match reader.format()? {
+        image::ImageFormat::Png => "image/png",
+        image::ImageFormat::Jpeg => "image/jpeg",
+        image::ImageFormat::Gif => "image/gif",
+        image::ImageFormat::WebP => "image/webp",
+        image::ImageFormat::Bmp => "image/bmp",
+        _ => return None,
+    };
+    let payload = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
+    Some(format!("data:{mime};base64,{payload}"))
+}
+
+fn rewrite_rich_html(html: &str, data_dir: &Path) -> String {
+    rewrite_fallback(&rewrite_img_src(html, data_dir), data_dir)
+}
+
+fn rewrite_img_src(html: &str, data_dir: &Path) -> String {
+    let lower = html.to_ascii_lowercase();
+    let mut out = String::new();
+    let mut offset = 0usize;
+    while let Some(rel) = lower[offset..].find("<img") {
+        let start = offset + rel;
+        out.push_str(&html[offset..start]);
+        let Some(end_rel) = lower[start..].find('>') else {
+            out.push_str(&html[start..]);
+            return out;
+        };
+        let end = start + end_rel;
+        out.push_str(&rewrite_one_tag(&html[start..=end], data_dir));
+        offset = end + 1;
+    }
+    out.push_str(&html[offset..]);
+    out
+}
+
+fn rewrite_one_tag(tag: &str, data_dir: &Path) -> String {
+    let lower = tag.to_ascii_lowercase();
+    let Some(src_at) = lower.find("src=") else { return tag.to_string() };
+    let rest = &tag[src_at + 4..];
+    let quote = rest.chars().next().unwrap_or('\0');
+    if quote != '"' && quote != '\'' {
+        return tag.to_string();
+    }
+    let body = &rest[1..];
+    let Some(end) = body.find(quote) else { return tag.to_string() };
+    let src = &body[..end];
+    let Some(data_url) = rich_path_to_data_url(src, data_dir) else { return tag.to_string() };
+    let mut rewritten = String::new();
+    rewritten.push_str(&tag[..src_at + 5]);
+    rewritten.push_str(&data_url);
+    rewritten.push_str(&rest[1 + end..]);
+    rewritten
+}
+
+fn rich_path_to_data_url(raw: &str, data_dir: &Path) -> Option<String> {
+    let value = raw.trim();
+    if value.is_empty() || value.starts_with("data:") || value.starts_with("http://") || value.starts_with("https://") || value.starts_with("//") || value.starts_with("asset:") || value.starts_with("tauri:") || value.starts_with("blob:") {
+        return None;
+    }
+    let path_raw = value.strip_prefix("file://").unwrap_or(value);
+    let path_raw = if path_raw.starts_with('/') && path_raw.as_bytes().get(2) == Some(&b':') { &path_raw[1..] } else { path_raw };
+    let decoded = urlencoding::decode(path_raw).map(|v| v.into_owned()).unwrap_or_else(|_| path_raw.to_string());
+    let clean = decoded.split(['?', '#']).next().unwrap_or("").trim();
+    let absolute = clean.starts_with('/') || (clean.len() >= 3 && clean.as_bytes()[1] == b':' && matches!(clean.as_bytes()[2], b'\\' | b'/'));
+    if !absolute { return None }
+    inline_image(clean, data_dir)
+}
+
+fn rewrite_fallback(html: &str, data_dir: &Path) -> String {
+    const PREFIX: &str = "<!--TIEZ_RICH_IMAGE:";
+    const SUFFIX: &str = "-->";
+    let Some(start) = html.rfind(PREFIX) else { return html.to_string() };
+    let marker_start = start + PREFIX.len();
+    let Some(end_rel) = html[marker_start..].find(SUFFIX) else { return html.to_string() };
+    let marker_end = marker_start + end_rel;
+    let payload = html[marker_start..marker_end].trim();
+    if payload.is_empty() || payload.starts_with("data:image/") || payload.starts_with("http://asset.localhost/") || payload.starts_with("https://asset.localhost/") {
+        return html.to_string();
+    }
+    let Some(data_url) = inline_image(payload, data_dir) else { return html.to_string() };
+    format!("{}{data_url}{}", &html[..marker_start], &html[marker_end..])
+}
