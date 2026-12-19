@@ -40,20 +40,25 @@ Var UserMutex
 !insertmacro MUI_PAGE_FINISH
 !insertmacro MUI_UNPAGE_CONFIRM
 !insertmacro MUI_UNPAGE_INSTFILES
-!insertmacro MUI_LANGUAGE "English"
 !insertmacro MUI_LANGUAGE "SimpChinese"
+!insertmacro MUI_LANGUAGE "English"
 
 !macro CheckLegacy NAME
+  ${Do}
   System::Call 'kernel32::OpenMutexW(i 0x100000, i 0, w "${NAME}") p.r0 ?e'
   Pop $1
   ${If} $0 P<> 0
     System::Call 'kernel32::CloseHandle(p r0)'
-    MessageBox MB_ICONSTOP "Exit the legacy TieZ host from its tray menu before installing GPUI."
+    MessageBox MB_RETRYCANCEL|MB_ICONEXCLAMATION "旧版 TieZ 仍在后台运行，暂时不能安装。$\r$\n$\r$\n1. 点击任务栏右下角的“显示隐藏的图标”（向上箭头）。$\r$\n2. 右键 TieZ 托盘图标，选择“退出”。仅关闭面板不会退出。$\r$\n3. 等待保存完成，再点“重试”。$\r$\n$\r$\n安装器不会强制结束进程，也不会删除旧版或用户数据。" IDRETRY +2
     Abort
+    ${Continue}
   ${ElseIf} $1 != 2
-    MessageBox MB_ICONSTOP "Cannot establish that the legacy TieZ host is closed."
+    MessageBox MB_RETRYCANCEL|MB_ICONSTOP "暂时无法确认旧版 TieZ 是否已退出。$\r$\n请先从右下角托盘菜单退出 TieZ，等待保存完成后重试；如果仍无法确认，请取消安装。$\r$\n为保护剪贴板数据，本次不会绕过检查。" IDRETRY +2
     Abort
+    ${Continue}
   ${EndIf}
+  ${Break}
+  ${Loop}
 !macroend
 
 ; Match the Rust UserGuard name using this installer's own token SID. This
@@ -93,7 +98,7 @@ Function ${PREFIX}AcquireUserMutex
   StrCpy $UserMutex $0
   ${If} $0 P= 0
   ${OrIf} $1 == 183
-    MessageBox MB_ICONSTOP "Your account has a GPUI host or installer (possibly in another session). Close your host or finish that installation first. No process will be terminated."
+    MessageBox MB_ICONSTOP "当前账户还有 TieZ GPUI 或安装器在运行，可能位于另一登录会话。$\r$\n请从托盘菜单退出 TieZ，或等其他安装完成，再重新运行本安装器。$\r$\n安装器不会强制结束任何进程。"
     Abort
   ${EndIf}
 FunctionEnd
@@ -169,7 +174,7 @@ Function .onInit
   StrCpy $SetupMutex $0
   ${If} $0 P= 0
   ${OrIf} $1 == 183
-    MessageBox MB_ICONSTOP "Another GPUI installer is active."
+    MessageBox MB_ICONSTOP "另一个 TieZ GPUI 安装器正在运行。请先完成或取消它，再重新安装。"
     Abort
   ${EndIf}
   System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\TieZ.GPUI.Instance") p.r0 ?e'
@@ -177,7 +182,7 @@ Function .onInit
   StrCpy $InstanceMutex $0
   ${If} $0 P= 0
   ${OrIf} $1 == 183
-    MessageBox MB_ICONSTOP "Exit TieZ GPUI from its tray menu before installing. No process will be killed."
+    MessageBox MB_ICONSTOP "TieZ GPUI 仍在后台运行。$\r$\n请点击右下角“显示隐藏的图标”，右键 TieZ 托盘图标并选择“退出”。$\r$\n等待保存完成后，重新运行安装器。仅关闭面板不会退出，安装器不会强制结束进程。"
     Abort
   ${EndIf}
   Call AcquireUserMutex
@@ -258,7 +263,7 @@ Function un.onInit
   Pop $1
   ${If} $0 P= 0
   ${OrIf} $1 == 183
-    MessageBox MB_ICONSTOP "Exit TieZ GPUI from the tray before uninstalling."
+    MessageBox MB_ICONSTOP "卸载前请从右下角托盘菜单退出 TieZ GPUI。仅关闭面板不会退出。$\r$\n等待保存完成后，重新运行卸载程序。用户数据会保留。"
     Abort
   ${EndIf}
   ; Keep the handle until the uninstaller process exits.
