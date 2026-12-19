@@ -1,0 +1,452 @@
+//! Stage 3C extension hub.
+//!
+//! The main panel only opens a lane, posts a [`Request`], and paints
+//! [`render_lane`]. Cloud sync, LAN transfer, emoji, and OCR do not call each
+//! other. Handoff details are in `docs/stage3c-gpui-extensions-handoff.md`.
+
+mod cloud;
+mod emoji;
+mod ocr;
+mod transfer;
+mod view;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::Sender;
+
+use gpui::{AnyElement, Context, Entity, IntoElement, Window};
+use gpui_component::input::InputState;
+use tiez_core::Core;
+
+use crate::model::PanelModel;
+use crate::ops::OpRequest;
+
+pub use cloud::Status as CloudStatus;
+pub use emoji::EmojiGroup;
+pub use ocr::Snapshot as OcrSnapshot;
+pub use transfer::Status as TransferStatus;
+
+static PULSE_ARMED: AtomicBool = AtomicBool::new(false);
+
+/// Which extension surface is covering the history list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Lane {
+    Cloud,
+    Transfer,
+    Emoji,
+    Ocr,
+}
+
+/// The one text field shared by the extension forms.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Field {
+    WebdavUrl,
+    WebdavUser,
+    WebdavPassword,
+    WebdavBase,
+    Interval,
+    Snapshot,
+    TransferPort,
+    TransferPath,
+    TransferChat,
+    TransferFile,
+    EmojiPath,
+}
+
+impl Field {
+    fn label(self) -> &'static str {
+        match self {
+            Field::WebdavUrl => "WebDAV 地址",
+            Field::WebdavUser => "WebDAV 用户名",
+            Field::WebdavPassword => "WebDAV 密码",
+            Field::WebdavBase => "同步目录",
+            Field::Interval => "增量间隔（秒）",
+            Field::Snapshot => "全量间隔（分钟）",
+            Field::TransferPort => "端口",
+            Field::TransferPath => "保存目录",
+            Field::TransferChat => "发给手机的文字",
+            Field::TransferFile => "发给手机的文件路径",
+            Field::EmojiPath => "要收藏的图片路径",
+        }
+    }
+
+    pub fn setting_key(self) -> Option<&'static str> {
+        match self {
+            Field::WebdavUrl => Some("cloud_sync_webdav_url"),
+            Field::WebdavUser => Some("cloud_sync_webdav_username"),
+            Field::WebdavPassword => Some("cloud_sync_webdav_password"),
+            Field::WebdavBase => Some("cloud_sync_webdav_base_path"),
+            Field::Interval => Some("cloud_sync_interval_sec"),
+            Field::Snapshot => Some("cloud_sync_snapshot_interval_min"),
+            Field::TransferPort => Some("file_server_port"),
+            Field::TransferPath => Some("file_transfer_path"),
+            Field::TransferChat | Field::TransferFile | Field::EmojiPath => None,
+        }
+    }
+}
+
+/// Work the ops thread may run. The UI never touches `Core` itself.
+#[derive(Debug, Clone)]
+pub enum Request {
+    Boot,
+    Pulse,
+    Save { key: String, value: String },
+    CloudNow,
+    TransferToggle { enabled: bool, port: u16 },
+    TransferIp { ip: String },
+    TransferSend { text: String },
+    TransferShare { path: String },
+    EmojiAdd { path: String },
+    EmojiRemove { path: String },
+    EmojiPaste { text: String },
+    EmojiPasteImage { path: String },
+    Ocr { id: i64, force: bool },
+    Copy { text: String },
+}
+
+#[derive(Debug)]
+pub struct Reply {
+    pub hint: Option<String>,
+    pub reload_history: bool,
+    pub cloud: Option<CloudStatus>,
+    pub transfer: Option<TransferStatus>,
+    pub favorites: Option<Vec<String>>,
+    pub ocr: Option<OcrSnapshot>,
+}
+
+/// Panel-owned extension state. Background work goes through [`perform`].
+pub struct Hub {
+    pub lane: Option<Lane>,
+    pub editing: Option<Field>,
+    pub draft: Entity<InputState>,
+    pub booted: bool,
+    pub cloud_enabled: bool,
+    pub cloud_auto: bool,
+    pub interval: String,
+    pub snapshot_min: String,
+    pub webdav_url: String,
+    pub webdav_user: String,
+    pub webdav_password: String,
+    pub webdav_base: String,
+    pub sync_text: bool,
+    pub sync_image: bool,
+    pub sync_file: bool,
+    pub sync_emoji: bool,
+    pub cloud: CloudStatus,
+    pub transfer_enabled: bool,
+    pub transfer_port: String,
+    pub transfer_auto_open: bool,
+    pub transfer_auto_close: bool,
+    pub transfer_auto_copy: bool,
+    pub transfer: TransferStatus,
+    pub emoji_enabled: bool,
+    pub emoji_tab: String,
+    pub favorites: Vec<String>,
+    pub groups: Vec<EmojiGroup>,
+    pub ocr: OcrSnapshot,
+}
+
+impl Hub {
+    pub fn new(draft: Entity<InputState>) -> Self {
+        Self {
+            lane: None,
+            editing: None,
+            draft,
+            booted: false,
+            cloud_enabled: false,
+            cloud_auto: true,
+            interval: "120".into(),
+            snapshot_min: "720".into(),
+            webdav_url: String::new(),
+            webdav_user: String::new(),
+            webdav_password: String::new(),
+            webdav_base: "tiez-sync".into(),
+            sync_text: true,
+            sync_image: true,
+            sync_file: true,
+            sync_emoji: true,
+            cloud: CloudStatus {
+                state: "disabled".into(),
+                error: String::new(),
+                uploaded: 0,
+                received: 0,
+                last_sync_at: None,
+                apply_generation: 0,
+            },
+            transfer_enabled: false,
+            transfer_port: "12345".into(),
+            transfer_auto_open: false,
+            transfer_auto_close: false,
+            transfer_auto_copy: false,
+            transfer: TransferStatus {
+                enabled: false,
+                port: 0,
+                ip: String::new(),
+                ips: Vec::new(),
+                path: String::new(),
+                messages: Vec::new(),
+                error: String::new(),
+            },
+            emoji_enabled: true,
+            emoji_tab: "emoji".into(),
+            favorites: Vec::new(),
+            groups: emoji::groups(),
+            ocr: OcrSnapshot::idle(),
+        }
+    }
+
+    pub fn open(&mut self, lane: Lane) {
+        self.lane = Some(lane);
+    }
+
+    pub fn close(&mut self) {
+        self.lane = None;
+        self.editing = None;
+    }
+
+    pub fn ingest(&mut self, map: &std::collections::HashMap<String, String>) {
+        let flag = |key: &str, default: bool| {
+            map.get(key).map(|v| v == "true").unwrap_or(default)
+        };
+        self.cloud_enabled = flag("cloud_sync_enabled", false);
+        self.cloud_auto = map.get("cloud_sync_auto").map(|v| v != "false").unwrap_or(true);
+        self.interval = map.get("cloud_sync_interval_sec").cloned().unwrap_or_else(|| "120".into());
+        self.snapshot_min = map.get("cloud_sync_snapshot_interval_min").cloned().unwrap_or_else(|| "720".into());
+        self.webdav_url = map.get("cloud_sync_webdav_url").cloned().unwrap_or_default();
+        self.webdav_user = map.get("cloud_sync_webdav_username").cloned().unwrap_or_default();
+        self.webdav_password = map.get("cloud_sync_webdav_password").cloned().unwrap_or_default();
+        self.webdav_base = map.get("cloud_sync_webdav_base_path").cloned().filter(|v| !v.is_empty()).unwrap_or_else(|| "tiez-sync".into());
+        if let Some(raw) = map.get("cloud_sync_content_prefs") {
+            if let Ok(prefs) = serde_json::from_str::<serde_json::Value>(raw) {
+                self.sync_text = prefs.get("text").and_then(|v| v.as_bool()).unwrap_or(true);
+                self.sync_image = prefs.get("image").and_then(|v| v.as_bool()).unwrap_or(true);
+                self.sync_file = prefs.get("file_path").and_then(|v| v.as_bool()).unwrap_or(true);
+                self.sync_emoji = prefs.get("emoji").and_then(|v| v.as_bool()).unwrap_or(true);
+            }
+        }
+        self.transfer_enabled = flag("file_server_enabled", false);
+        self.transfer_port = map.get("file_server_port").cloned().unwrap_or_else(|| "12345".into());
+        self.transfer_auto_open = flag("file_transfer_auto_open", false);
+        self.transfer_auto_close = flag("file_transfer_auto_close", false);
+        self.transfer_auto_copy = flag("file_transfer_auto_copy", false);
+        self.emoji_enabled = map.get(emoji::ENABLED_KEY).map(|v| v != "false").unwrap_or(true);
+        self.emoji_tab = map.get(emoji::TAB_KEY).cloned().unwrap_or_else(|| "emoji".into());
+        let saved = map.get("app.emoji_favorites").cloned().unwrap_or_else(|| "[]".into());
+        self.favorites = emoji::parse_paths(&saved);
+        if self.cloud.state == "disabled" && self.cloud_enabled {
+            self.cloud.state = "idle".into();
+        }
+    }
+
+    pub fn field_value(&self, field: Field) -> String {
+        match field {
+            Field::WebdavUrl => self.webdav_url.clone(),
+            Field::WebdavUser => self.webdav_user.clone(),
+            Field::WebdavPassword => self.webdav_password.clone(),
+            Field::WebdavBase => self.webdav_base.clone(),
+            Field::Interval => self.interval.clone(),
+            Field::Snapshot => self.snapshot_min.clone(),
+            Field::TransferPort => self.transfer_port.clone(),
+            Field::TransferPath => self.transfer.path.clone(),
+            Field::TransferChat | Field::TransferFile | Field::EmojiPath => String::new(),
+        }
+    }
+
+    pub fn content_prefs_json(&self) -> String {
+        serde_json::json!({
+            "text": self.sync_text,
+            "image": self.sync_image,
+            "file_path": self.sync_file,
+            "emoji": self.sync_emoji,
+        })
+        .to_string()
+    }
+
+    pub fn apply(&mut self, reply: Reply) -> (Option<String>, bool) {
+        if let Some(status) = reply.cloud {
+            if status.state != "unchanged" {
+                let generation = status.apply_generation;
+                self.cloud = status;
+                if generation != 0 && generation == cloud::generation() {
+                    cloud::clear_apply();
+                }
+            }
+        }
+        if let Some(status) = reply.transfer {
+            self.transfer_enabled = status.enabled;
+            if status.port > 0 {
+                self.transfer_port = status.port.to_string();
+            }
+            self.transfer = status;
+        }
+        if let Some(paths) = reply.favorites {
+            self.favorites = paths;
+        }
+        if let Some(ocr) = reply.ocr {
+            self.ocr = ocr;
+            self.lane = Some(Lane::Ocr);
+        }
+        (reply.hint, reply.reload_history)
+    }
+}
+
+pub fn arm_background(runtime: &'static tokio::runtime::Runtime, requeue: Sender<OpRequest>) {
+    if PULSE_ARMED.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    runtime.spawn(async move {
+        loop {
+            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            let _ = requeue.send(OpRequest::Ext(Request::Pulse));
+        }
+    });
+}
+
+pub fn perform(
+    core: &Core,
+    request: Request,
+    runtime: &'static tokio::runtime::Runtime,
+    requeue: &Sender<OpRequest>,
+) -> Reply {
+    let mut reply = Reply {
+        hint: None,
+        reload_history: false,
+        cloud: None,
+        transfer: None,
+        favorites: None,
+        ocr: None,
+    };
+    match request {
+        Request::Boot => {
+            arm_background(runtime, requeue.clone());
+            reply.transfer = Some(transfer::boot_if_enabled(core, runtime));
+            reply.hint = Some("扩展服务已按设置就绪".into());
+        }
+        Request::Pulse => {
+            reply.cloud = Some(cloud::pulse(core, runtime));
+            reply.transfer = Some(transfer::snapshot(core));
+            reply.reload_history = reply.cloud.as_ref().is_some_and(|s| s.received > 0);
+        }
+        Request::Save { key, value } => {
+            let saved = save_setting(core, &key, &value);
+            reply.hint = Some(match saved {
+                Ok(()) => format!("已保存 {key}"),
+                Err(err) => format!("保存失败: {err}"),
+            });
+            if key == "file_server_port" {
+                if transfer::snapshot(core).enabled {
+                    let port = value.parse().unwrap_or(12345);
+                    let _ = transfer::toggle(core, runtime, false, port);
+                    reply.transfer = Some(transfer::toggle(core, runtime, true, port));
+                }
+            }
+        }
+        Request::CloudNow => {
+            reply.cloud = Some(cloud::sync_now(core, runtime));
+            reply.reload_history = reply.cloud.as_ref().is_some_and(|s| s.received > 0);
+            reply.hint = Some("云同步已执行".into());
+        }
+        Request::TransferToggle { enabled, port } => {
+            reply.transfer = Some(transfer::toggle(core, runtime, enabled, port));
+            reply.hint = Some(if enabled { "局域网接收已打开".into() } else { "局域网接收已关闭".into() });
+        }
+        Request::TransferIp { ip } => {
+            transfer::set_display_ip(ip);
+            reply.transfer = Some(transfer::snapshot(core));
+        }
+        Request::TransferSend { text } => {
+            let _ = transfer::send_text(text);
+            reply.transfer = Some(transfer::snapshot(core));
+            reply.hint = Some("已放入传输记录，手机轮询后可见".into());
+        }
+        Request::TransferShare { path } => {
+            reply.hint = Some(match transfer::share_file(path) {
+                Ok(_) => "已共享该文件".into(),
+                Err(err) => err,
+            });
+            reply.transfer = Some(transfer::snapshot(core));
+        }
+        Request::EmojiAdd { path } => match emoji::add_favorite_file(core, &path) {
+            Ok(paths) => {
+                reply.favorites = Some(paths);
+                cloud::request_soon();
+                reply.cloud = Some(cloud::pulse(core, runtime));
+                reply.reload_history = reply.cloud.as_ref().is_some_and(|s| s.received > 0);
+                reply.hint = Some("已加入表情收藏".into());
+            }
+            Err(err) => reply.hint = Some(err),
+        },
+        Request::EmojiRemove { path } => match emoji::remove_favorite(core, &path) {
+            Ok(paths) => {
+                reply.favorites = Some(paths);
+                cloud::request_soon();
+                reply.cloud = Some(cloud::pulse(core, runtime));
+                reply.reload_history = reply.cloud.as_ref().is_some_and(|s| s.received > 0);
+                reply.hint = Some("已移除表情".into());
+            }
+            Err(err) => reply.hint = Some(err),
+        },
+        Request::EmojiPaste { text } => {
+            reply.hint = Some(match emoji::paste_text(core, runtime, text) {
+                Ok(()) => "已粘贴表情".into(),
+                Err(err) => format!("粘贴失败: {err}"),
+            });
+        }
+        Request::EmojiPasteImage { path } => {
+            reply.hint = Some(match emoji::paste_image(core, runtime, path) {
+                Ok(()) => "已粘贴收藏表情".into(),
+                Err(err) => format!("粘贴失败: {err}"),
+            });
+        }
+        Request::Ocr { id, force } => {
+            reply.ocr = Some(ocr::analyze(core, runtime, id, force));
+            reply.hint = Some("图片识别完成".into());
+        }
+        Request::Copy { text } => {
+            reply.hint = Some(match emoji::copy_text(runtime, text) {
+                Ok(()) => "已复制到剪贴板".into(),
+                Err(err) => format!("复制失败: {err}"),
+            });
+        }
+    }
+    reply
+}
+
+fn save_setting(core: &Core, key: &str, value: &str) -> Result<(), String> {
+    match key {
+        "file_transfer_auto_close" => tiez_core::services::settings::set_file_server_auto_close(
+            &core.settings,
+            &core.db,
+            value == "true",
+        )
+        .map_err(|e| e.to_string()),
+        "file_transfer_auto_copy" => {
+            tiez_core::services::settings::set_auto_copy_file(&core.settings, &core.db, value == "true")
+                .map_err(|e| e.to_string())
+        }
+        "file_transfer_auto_open" => {
+            tiez_core::services::settings::set_file_transfer_auto_open(&core.db, value == "true")
+                .map_err(|e| e.to_string())
+        }
+        _ => core.save_setting(key.to_string(), value.to_string()).map_err(|e| e.to_string()),
+    }
+}
+
+pub fn render_lane(model: &mut PanelModel, window: &mut Window, cx: &mut Context<PanelModel>) -> AnyElement {
+    view::render_lane(model, window, cx).into_any_element()
+}
+
+pub fn field_label(field: Field) -> &'static str {
+    field.label()
+}
+
+pub fn cloud_apply_active() -> bool {
+    cloud::apply_active()
+}
+
+pub fn request_cloud_soon() {
+    cloud::request_soon();
+}
+
+pub fn emoji_tab_key() -> &'static str {
+    emoji::TAB_KEY
+}

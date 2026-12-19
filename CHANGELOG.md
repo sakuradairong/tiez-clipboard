@@ -6,6 +6,10 @@ The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0
 
 ## [Unreleased]
 
+### Added
+
+- GPUI 主面板增加云同步、局域网文件传输、表情和图片识别入口。四项功能走独立扩展模块，经现有操作线程复用 `tiez-core`；原 React 前端、Tauri 和根工具链保持不变。云同步目前只接 WebDAV 设备快照，文件传输只接基础收发页面。详见[扩展交接说明](docs/stage3c-gpui-extensions-handoff.md)。本阶段只做了编译检查，没有运行程序。
+
 ### Changed
 
 - 将剪贴板管线、SQLite 存储、设置、备份及原生粘贴抽到独立的 `crates/tiez-core`。Tauri 通过适配层继续使用原有命令和事件。贡献者需分别检查两个 Cargo 项目，详见[核心接入说明](docs/stage1-core-handoff.md)。本阶段仅验证 Windows。

@@ -7,7 +7,7 @@
 //! blocks on storage.
 
 use std::collections::HashMap;
-use std::sync::mpsc::Receiver;
+use std::sync::mpsc::{Receiver, Sender};
 
 use tiez_core::domain::models::ClipboardEntry;
 use tiez_core::services::clipboard::ClipboardData;
@@ -40,6 +40,8 @@ pub enum OpRequest {
     /// Full paste closed loop via `core.copy_entry(entry, true, rich)`.
     /// Must run on the Tokio runtime (core sleeps with tokio::time).
     PasteEntry { entry: ClipboardEntry, rich: bool },
+    /// Stage 3C extension work. Still runs on this thread so SQLite stays single-owner.
+    Ext(crate::extensions::Request),
 }
 
 #[derive(Debug)]
@@ -76,6 +78,7 @@ pub enum OpReply {
     Settings(HashMap<String, String>),
     Injected { kind: &'static str, error: Option<String> },
     PasteDone { entry_id: i64, rich: bool, error: Option<String> },
+    Ext(crate::extensions::Reply),
 }
 
 fn err_string(e: &tiez_core::error::AppError) -> String {
@@ -103,24 +106,26 @@ fn tags_info_reply(core: &Core) -> OpReply {
 /// Entry point of the ops worker thread.
 pub fn spawn_worker(
     core: Core,
+    tx: Sender<OpRequest>,
     rx: Receiver<OpRequest>,
     ui_tx: smol::channel::Sender<UiMsg>,
     runtime: &'static tokio::runtime::Runtime,
 ) {
     std::thread::Builder::new()
         .name("tiez-gpui-ops".into())
-        .spawn(move || worker_loop(core, rx, ui_tx, runtime))
+        .spawn(move || worker_loop(core, tx, rx, ui_tx, runtime))
         .expect("spawn ops worker");
 }
 
 fn worker_loop(
     core: Core,
+    tx: Sender<OpRequest>,
     rx: Receiver<OpRequest>,
     ui_tx: smol::channel::Sender<UiMsg>,
     runtime: &'static tokio::runtime::Runtime,
 ) {
     while let Ok(req) = rx.recv() {
-        let reply = handle(&core, req, runtime);
+        let reply = handle(&core, req, runtime, &tx);
         // UI loop is long-lived; send never blocks on an unbounded channel.
         let _ = ui_tx.send_blocking(UiMsg::Op(reply));
     }
@@ -130,6 +135,7 @@ fn handle(
     core: &Core,
     req: OpRequest,
     runtime: &'static tokio::runtime::Runtime,
+    requeue: &Sender<OpRequest>,
 ) -> OpReply {
     match req {
         OpRequest::LoadHistory { limit, offset, content_type, epoch } => {
@@ -245,6 +251,7 @@ fn handle(
                 Err(e) => OpReply::PasteDone { entry_id, rich, error: Some(err_string(&e)) },
             }
         }
+        OpRequest::Ext(request) => OpReply::Ext(crate::extensions::perform(core, request, runtime, requeue)),
     }
 }
 

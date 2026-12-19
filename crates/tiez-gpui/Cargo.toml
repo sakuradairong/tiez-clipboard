@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 tiez-core = { path = "../tiez-core" }
-tokio = { version = "1", features = ["rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "io-util", "sync"] }
 base64 = "0.22"
 gpui = "0.3"
 gpui_platform = "0.3"
@@ -21,6 +21,13 @@ image = { version = "0.25", default-features = false, features = ["png", "jpeg",
 smol = "2"
 smallvec = "1"
 log = "0.4"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+rusqlite = { version = "0.31", features = ["bundled"] }
+qrcode = { version = "0.14", default-features = false, features = ["image"] }
+urlencoding = "2"
+uuid = { version = "1", features = ["v4"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [

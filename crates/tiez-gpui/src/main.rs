@@ -17,6 +17,7 @@
 //! (`%APPDATA%\com.tiez` + portable/redirect rules via
 //! `tiez_core::startup::resolve_data_dir`).
 
+mod extensions;
 mod host;
 mod model;
 mod ops;
@@ -174,7 +175,7 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
 
     // Ops worker thread owns all core DB access; paste runs on Tokio.
     let (ops_tx, ops_rx) = ops::channel();
-    ops::spawn_worker(core.clone(), ops_rx, ui_tx.clone(), runtime);
+    ops::spawn_worker(core.clone(), ops_tx.clone(), ops_rx, ui_tx.clone(), runtime);
 
     win32::log_memory("startup");
 
