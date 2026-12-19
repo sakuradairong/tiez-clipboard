@@ -200,14 +200,14 @@ fn palette(theme_id: &str, light: bool) -> Palette {
             line_strong: ca(0x0f172a, 0.18),
         },
         (Kind::Minimal, false) => Palette {
-            window: c(0x12151b),
-            panel: c(0x171b23),
-            input: c(0x1b2029),
-            element: c(0x161a22),
+            window: c(0x111419),
+            panel: c(0x171b21),
+            input: c(0x1d222a),
+            element: c(0x171b21),
             fg: c(0xf8fafc),
             fg_secondary: c(0x94a3b8),
             fg_muted: c(0x94a3b8),
-            accent: c(0x7b9bd1),
+            accent: c(0x60a5fa),
             line_strong: ca(0xffffff, 0.18),
         },
         (Kind::Retro, true) => Palette {
@@ -268,8 +268,8 @@ fn palette(theme_id: &str, light: bool) -> Palette {
         },
         (Kind::Mica, false) => Palette {
             window: c(0x111419), panel: c(0x181c22), input: c(0x1d222a),
-            element: c(0x181d24), fg: c(0xe8edf4), fg_secondary: c(0xb6c1cf),
-            fg_muted: c(0x95a3b5), accent: c(0x7b9bd1),
+            element: c(0x171b21), fg: c(0xe8edf4), fg_secondary: c(0xb6c1cf),
+            fg_muted: c(0x95a3b5), accent: c(0x60a5fa),
             line_strong: ca(0xb9c6d8, 0.18),
         },
         (Kind::Acrylic, true) => Palette {
