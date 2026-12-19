@@ -39,6 +39,9 @@ class Drawing:
             self.line([(x+12,y+15),(x+12,y+21)],color)
         elif kind == 'more':
             for dx in (6,12,18): self.box(x+dx,y+12,1,1,color,r=1)
+        elif kind == 'grip':
+            for dx in (7, 13):
+                for dy in (7, 12, 17): self.box(x+dx,y+dy,1,1,color,r=1)
         elif kind == 'open':
             self.line([(x+14,y+5),(x+21,y+5),(x+21,y+12)],color)
             self.line([(x+21,y+5),(x+10,y+16)],color)
@@ -52,7 +55,7 @@ class Drawing:
 
 
 def main_panel():
-    p = Drawing('主面板 · 362 × 752 逻辑像素 · 示意布局')
+    p = Drawing('第二轮 · 文本 67 / 图片 145 / 等比图高 100')
     x,y = 20,72
     p.text(x+13,y+11,'TieZ',14,bold=True)
     for i,kind in enumerate(('pin','more','settings','close')): p.icon(x+232+i*29,y+6,kind)
@@ -65,26 +68,39 @@ def main_panel():
         p.box(cx,y+80,w,22,'#243349' if label=='全部' else CARD,r=10)
         p.text(cx+8,y+83,label,10,ACCENT if label=='全部' else MUTED)
         cx+=w+4
-    p.text(x+13,y+109,'置顶  3  ·  收起',11,MUTED)
+    p.text(x+13,y+109,'置顶  4  ·  收起',11,MUTED)
+    base = p.im.copy()
     examples = [
-        ('文本  演示编辑器','2天前','项目备忘：周五整理资料','标签：示例',True,False),
-        ('链接  演示浏览器','1天前','https://example.invalid/notes','',True,False),
-        ('富文本  演示文档','3小时前','每一步都留一点思考时间。','',True,False),
-        ('图片  演示画板','5分钟前','','',False,True),
-        ('文本  演示编辑器','2分钟前','这是一条很长的虚构文字，用来展示…','',False,False),
-        ('代码  演示编辑器','刚刚','let greeting = "你好，世界";','',False,False),
+        ('文本  演示编辑器','2天前','项目备忘：周五整理资料',True,0),
+        ('链接  演示浏览器','1天前','https://example.invalid/notes',True,0),
+        ('富文本  演示文档','3小时前','每一步都留一点思考时间。',True,0),
+        ('文本  演示编辑器','1小时前','整理完成后，记得留出备份。',True,0),
+        ('图片  演示画板','5分钟前','',False,1),
+        ('图片  演示画板','2分钟前','',False,2),
+        ('图片  演示画板','刚刚','',False,1),
     ]
-    for i,(meta,when,title,tag,pinned,is_image) in enumerate(examples):
-        cy=y+133+i*96
-        p.box(x+8,cy,346,92,'#242c37' if i==0 else CARD,ACCENT if i==0 else LINE,9)
-        p.text(x+21,cy+7,meta,10,MUTED)
+    cy=y+133
+    for i,(meta,when,title,pinned,image_kind) in enumerate(examples):
+        height = 145 if image_kind else 67
+        p.box(x+8,cy,346,height-4,'#242c37' if i==0 else CARD,ACCENT if i==0 else LINE,9)
+        if pinned: p.icon(x+17,cy+1,'grip')
+        p.text(x+(41 if pinned else 21),cy+8,meta,10,MUTED)
         p.icon(x+207,cy,'open');p.icon(x+237,cy,'pin',ACCENT if pinned else MUTED);p.icon(x+267,cy,'more')
         p.text(x+299,cy+8,when,9,MUTED)
-        if is_image:
-            p.box(x+21,cy+29,104,48,'#88a6c3',r=3)
-            p.d.polygon([(int(a*SCALE),int(b*SCALE)) for a,b in [(x+22,cy+75),(x+53,cy+42),(x+82,cy+69),(x+103,cy+48),(x+124,cy+75)]],fill='#426b69')
+        if image_kind == 1:
+            p.box(x+21,cy+35,160,100,'#88a6c3',r=3)
+            p.d.polygon([(int(a*SCALE),int(b*SCALE)) for a,b in [(x+22,cy+134),(x+71,cy+66),(x+110,cy+112),(x+149,cy+74),(x+180,cy+134)]],fill='#426b69')
+        elif image_kind == 2:
+            p.box(x+21,cy+35,54,100,'#284252',r=3)
+            for j in range(5): p.box(x+27,cy+45+j*16,42,10,'#507386',r=2)
         else: p.text(x+21,cy+34,title,13)
-        if tag: p.text(x+21,cy+69,'#示例',10,MUTED)
+        cy += height
+    # Crop to the viewport; overscanned rows never paint into the annotation.
+    clip = p.im.crop(((x+8)*SCALE,(y+133)*SCALE,(x+354)*SCALE,(y+727)*SCALE))
+    p.im = base
+    p.im.paste(clip,((x+8)*SCALE,(y+133)*SCALE))
+    p.d = ImageDraw.Draw(p.im)
+    p.box(x+357,y+136,2,205,'#536174',r=1)
     p.box(x+1,y+727,360,24,BG,r=0)
     p.text(x+9,y+733,'1/12 · 全部字段',9,MUTED)
     p.text(x+181,y+733,'↑↓ 选择 · Enter 粘贴 · 更多 ...',9,MUTED)
@@ -92,7 +108,7 @@ def main_panel():
 
 
 def settings_home():
-    p=Drawing('设置首页 · 与主面板同壳同尺寸 · 示意布局')
+    p=Drawing('第二轮 · 同壳设置 · 标题与内容空白可拖动')
     x,y=20,72
     p.icon(x+9,y+6,'back');p.text(x+45,y+11,'设置',14,bold=True)
     p.icon(x+290,y+6,'pin');p.icon(x+321,y+6,'close')
