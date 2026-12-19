@@ -137,7 +137,7 @@ fn render_transfer(model: &mut PanelModel, window: &mut Window, cx: &mut Context
     body = body.child(note(&format!("保存目录：{path}")));
     body = body.child(note(&page));
     if auto_close {
-        body = body.child(note("勾选后，5 分钟没有轮询、上传、文字、下载、WebSocket 或分片就会关闭本机接收服务，并写回 file_server_enabled=false。原版只记录时间。"));
+        body = body.child(note("开启后，5 分钟没有活动会自动关闭接收服务。"));
     }
     if !error.is_empty() {
         body = body.child(note(&format!("异常：{error}")));
@@ -208,7 +208,7 @@ fn render_transfer(model: &mut PanelModel, window: &mut Window, cx: &mut Context
     }
     lane_shell(
         "局域网文件传输",
-        "手机页走 HTTP。/ws 接收身份并广播在线设备。/upload_chunk 按到达顺序追加，单请求仍不超过 32MB，拼好不超过 256MB 和 1024 片。",
+        "在同一局域网用浏览器收发文件。请仅连接可信设备。",
         model,
         window,
         cx,
@@ -419,7 +419,7 @@ fn lane_shell(
         .child(
             div()
                 .id("ext-scroll")
-                .flex_1()
+                .w_full().flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
                 .child(body),
@@ -504,8 +504,8 @@ fn field_row(model: &mut PanelModel, field: Field, cx: &mut Context<PanelModel>)
         .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _e, window, cx| {
             this.begin_field(field, window, cx);
         }))
-        .child(div().w(px(120.)).text_size(px(11.)).child(label))
-        .child(div().flex_1().truncate().text_size(px(12.)).child(SharedString::from(shown)));
+        .child(div().flex_none().w(px(104.)).text_size(px(11.)).child(label))
+        .child(div().flex_1().min_w_0().truncate().text_size(px(12.)).child(SharedString::from(shown)));
     let row = if droppable {
         row.on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, window, cx| {
             this.prefill_dropped_path(field, paths, window, cx);
@@ -580,7 +580,6 @@ fn toggle(
 fn note(text: &str) -> AnyElement {
     div()
         .text_size(px(11.))
-        .text_color(gpui::rgb(0x64748b))
         .child(SharedString::from(text.to_string()))
         .into_any_element()
 }

@@ -247,7 +247,7 @@ impl Render for PreviewModel {
                             .flex()
                             .items_center()
                             .justify_center()
-                            .child(gpui::img(img).max_size_full()),
+                            .child(gpui::img(img).max_size_full().object_fit(gpui::ObjectFit::Contain)),
                     );
                 }
                 None => {
@@ -300,6 +300,7 @@ impl Render for PreviewModel {
             .border_color(border)
             .bg(bg)
             .text_color(fg)
+            .font_family("Microsoft YaHei UI")
             .overflow_hidden()
             .when_some(bg_layer, |root, layer| root.child(layer))
             .child(header)

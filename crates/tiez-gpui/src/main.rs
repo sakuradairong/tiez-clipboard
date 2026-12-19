@@ -207,12 +207,12 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
         .get("app.window_width")
         .and_then(|v| v.parse::<u32>().ok())
         .map(|v| (v as f32).clamp(360., 900.))
-        .unwrap_or(420.);
+        .unwrap_or(362.);
     let height = settings
         .get("app.window_height")
         .and_then(|v| v.parse::<u32>().ok())
         .map(|v| (v as f32).clamp(480., 1200.))
-        .unwrap_or(640.);
+        .unwrap_or(752.);
 
     // Hotkey: CLI > app.hotkey setting > Alt+Shift+V fallback. Smoke forces
     // the fallback so the injected chord always matches the registered one.
@@ -237,7 +237,7 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
 
     win32::log_memory("startup");
 
-    gpui_platform::application().with_quit_mode(gpui::QuitMode::Explicit).run(move |cx: &mut App| {
+    gpui_platform::application().with_assets(ui::UiAssets).with_quit_mode(gpui::QuitMode::Explicit).run(move |cx: &mut App| {
         gpui_component::init(cx);
         model::install_keybindings(cx);
 
@@ -285,7 +285,7 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
                 .open_window(options, move |window, cx| {
                     let input = cx.new(|cx| {
                         gpui_component::input::InputState::new(window, cx)
-                            .placeholder("搜索剪贴板 / search…")
+                            .placeholder("搜索剪贴板…")
                     });
                     cx.new(|cx| {
                         model::PanelModel::new(

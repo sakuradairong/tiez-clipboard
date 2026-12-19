@@ -44,6 +44,8 @@ pub enum UiEvent {
     Show,
     OpenSettings,
     OpenDesktopSettings,
+    OpenFeedback,
+    OpenExtension(crate::extensions::Lane),
     SystemThemeChanged,
     Quit,
     SetAutostart(bool),
@@ -200,10 +202,17 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
             model.desktop.open = false;
             model.on_open_settings(&crate::model::OpenSettingsAct, window, cx);
         }
+        UiEvent::OpenExtension(lane) => {
+            model.settings_open = false;
+            model.desktop.open = false;
+            model.toggle_lane(lane, cx);
+        }
         UiEvent::OpenDesktopSettings => {
-            model.show_panel(window, cx);
             model.desktop.open = true;
-            model.activate_for_input(cx);
+            cx.notify();
+        }
+        UiEvent::OpenFeedback => {
+            model.desktop.send(Command::OpenUrl("https://github.com/sakuradairong/tiez-clipboard/issues".into()));
         }
         UiEvent::SystemThemeChanged => {
             let _ = model.ops_tx.send(OpRequest::GetSettings);
@@ -472,18 +481,6 @@ pub(crate) fn join_bounded(thread: std::thread::JoinHandle<()>, label: &str) {
     else { eprintln!("[shutdown] {label} did not stop within 1 second; detaching until process exit"); }
 }
 
-pub fn button(cx: &mut Context<PanelModel>) -> AnyElement {
-    let color = cx.theme().accent;
-    div().id("desktop-settings-toggle").cursor_pointer().px_2().py_1()
-        .rounded(px(6.)).text_size(px(11.)).text_color(color)
-        .border_1().border_color(color.opacity(0.3))
-        .hover(|s| s.bg(color.opacity(0.15)))
-        .on_mouse_down(gpui::MouseButton::Left, cx.listener(|model, _, window, cx| {
-            dispatch(model, UiEvent::OpenDesktopSettings, window, cx);
-        }))
-        .child("桌面").into_any_element()
-}
-
 pub fn render(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElement {
     if !model.desktop.open { return div().into_any_element(); }
     let theme = cx.theme().clone();
@@ -526,7 +523,7 @@ pub fn render(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElemen
             })))
         .child(control("desktop-update", if busy { "正在处理更新…" } else { "检查更新" }, !busy,
             cx.listener(|model, _, window, cx| dispatch(model, UiEvent::CheckUpdates, window, cx))))
-        .child(div().text_color(theme.muted_foreground).child("更新默认关闭。签名、GPUI 产物或发布配置不足时禁止安装；安装和重启需再次确认。"))
+        .child(div().text_color(theme.muted_foreground).child("此版本暂未开放自动更新。"))
         .child(div().text_color(theme.muted_foreground).child("关闭面板会继续后台驻留。静默启动和开机启动均不主动弹出面板。"))
         .child(div().text_color(theme.muted_foreground).child("系统通知不包含剪贴板内容；隐藏托盘时暂停通知。"));
     if let Some(update) = available {

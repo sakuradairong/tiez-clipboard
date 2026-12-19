@@ -1,17 +1,10 @@
-//! Settings center: a standalone, movable normal window listing the
+//! Settings center embedded in the main shell, listing the
 //! settings the GPUI host owns (appearance + capture/general behavior) and
 //! persisting every change through the ops worker (`OpRequest::SaveSetting`),
 //! i.e. through `tiez-core` validation and the settings repository.
 //!
-//! Mirrors the old frontend's settings groups (外观 / 通用) from
-//! `src/features/settings/components/groups/`. Groups not owned by stage 3B
-//! (tray/autostart/cloud sync/file transfer/AI/data import) are intentionally
-//! absent here; see `docs/stage3b-gpui-aux-report.md`.
-//!
-//! Lifecycle: opened once, then shown/hidden (never closed) — `on_should_close`
-//! intercepts the titlebar X and Esc dispatches the panel's `DismissPanel`
-//! action, which is bound globally. The window applies the shared global
-//! theme automatically (gpui-component refreshes all windows).
+//! Home contains only groups backed by current host features. Navigation never
+//! moves or activates another HWND; writes retain the existing ops bridge.
 
 use std::collections::HashMap;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
@@ -21,11 +14,11 @@ use gpui::{
 };
 use gpui_component::{ActiveTheme, Sizable as _, h_flex, input::Input, input::InputState, v_flex};
 
-use crate::model::DismissPanel;
+
 use crate::ops::{OpReply, OpRequest};
 use crate::theme;
 use crate::ui;
-use crate::win32;
+
 
 /// One saved appearance preset (`app.appearance_presets`): raw JSON kept for
 /// lossless re-save, plus the profile used for applying.
@@ -170,7 +163,7 @@ fn parse_hex_color(text: &str) -> Option<u32> {
 
 /// Settings the GPUI host exposes. Tuples: (setting key, human label).
 const TOGGLES_GENERAL: [(&str, &str); 7] = [
-    ("app.persistent", "持久化存储（关闭仅保留会话）"),
+    ("app.persistent", "保存剪贴板历史"),
     ("app.deduplicate", "剪贴板去重"),
     ("app.delete_after_paste", "粘贴后删除条目"),
     ("app.move_to_top_after_paste", "粘贴后移动到顶部"),
@@ -194,6 +187,9 @@ pub struct SettingsConfig {
     pub writes_enabled: Arc<AtomicBool>,
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum Section { General, Clipboard, Appearance, About }
+
 pub struct SettingsModel {
     desktop_ui: smol::channel::Sender<crate::UiMsg>,
     writes_enabled: Arc<AtomicBool>,
@@ -203,7 +199,7 @@ pub struct SettingsModel {
     /// Mirror of the persisted settings (reconciled by `OpReply::Settings`).
     vals: HashMap<String, String>,
     focus_handle: gpui::FocusHandle,
-    hwnd: usize,
+    section: Option<Section>,
     /// Hex input for the accent color (`app.theme_customization`).
     accent_input: Entity<InputState>,
     /// Name input for saving the current look as an appearance preset.
@@ -218,13 +214,12 @@ impl SettingsModel {
         cx: &mut Context<Self>,
         config: SettingsConfig,
     ) -> Self {
-        let hwnd = crate::model::hwnd_of(window).unwrap_or(0);
-        if hwnd != 0 { win32::install_passive_caption(win32::HWND(hwnd as *mut _)); }
+
         let accent_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("强调色 #4f7dff / accent hex…")
+            InputState::new(window, cx).placeholder("强调色，例如 #7b9bd1")
         });
         let preset_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("预设名称 / preset name…"));
+            cx.new(|cx| InputState::new(window, cx).placeholder("输入预设名称"));
         let this = Self {
             desktop_ui: config.desktop_ui,
             writes_enabled: config.writes_enabled,
@@ -233,7 +228,7 @@ impl SettingsModel {
             hotkey_label: config.hotkey_label,
             vals: HashMap::new(),
             focus_handle: cx.focus_handle(),
-            hwnd: hwnd as usize,
+            section: None,
             accent_input,
             preset_input,
             hint: None,
@@ -498,32 +493,14 @@ impl SettingsModel {
         }
     }
 
-    /// Esc in the settings window: hide (the panel keeps its own Esc habit).
-    pub fn on_dismiss_panel(&mut self, _: &DismissPanel, _w: &mut Window, cx: &mut Context<Self>) {
-        self.hide(cx);
+    pub fn title(&self) -> &'static str {
+        match self.section { None => "设置", Some(Section::Appearance) => "界面设置", Some(Section::General) => "常规设置", Some(Section::Clipboard) => "剪贴板设置", Some(Section::About) => "关于与快捷键" }
     }
 
-    pub fn hide(&mut self, _cx: &mut Context<Self>) {
-        if self.hwnd != 0 {
-            win32::hide_panel_window(win32::HWND(self.hwnd as *mut _));
-        }
+    pub fn go_back(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.section.take().is_some() { cx.notify(); true } else { false }
     }
 
-    /// Show + focus (X button and Esc only hide, so the entity stays valid).
-    pub fn show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.writes_enabled.load(Ordering::SeqCst) { return; }
-        let _ = self.ops_tx.send(OpRequest::GetSettings);
-        if self.hwnd != 0 {
-            let (left, _, right, _) = win32::window_monitor_work_area(win32::HWND(self.hwnd as *mut _));
-            let (w, h) = (680i32, 560i32);
-            let x = left + ((right - left - w) / 2).max(0);
-            let y = 120;
-            win32::show_panel_at(win32::HWND(self.hwnd as *mut _), x, y, w, h, false);
-        }
-        window.activate_window();
-        self.focus_handle.focus(window, cx);
-        cx.notify();
-    }
 }
 
 impl Focusable for SettingsModel {
@@ -540,35 +517,64 @@ impl Render for SettingsModel {
 
         let mut root = v_flex()
             .id("settings-root")
+            .window_control_area(gpui::WindowControlArea::Drag)
             .track_focus(&self.focus_handle)
-            .on_action(cx.listener(Self::on_dismiss_panel))
-            .size_full()
+            .w_full().flex_1().min_h_0()
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .overflow_y_scroll()
-            .px_4()
+            .px_3()
             .py_3()
             .gap_2();
 
+        if self.section.is_none() {
+            for (id, title, detail, section) in [
+                ("nav-general", "常规设置", "保存与启动习惯", Section::General),
+                ("nav-clipboard", "剪贴板设置", "采集、去重与粘贴", Section::Clipboard),
+                ("nav-appearance", "界面设置", "主题、字号与个人预设", Section::Appearance),
+            ] {
+                root = root.child(nav_card(id, title, detail, cx.listener(move |m, _, _, cx| { m.section = Some(section); cx.notify(); }), cx));
+            }
+            for (id, title, detail, lane) in [
+                ("nav-cloud", "云端同步", "WebDAV 与同步范围", crate::extensions::Lane::Cloud),
+                ("nav-transfer", "局域网文件传输", "接收服务与设备互传", crate::extensions::Lane::Transfer),
+                ("nav-emoji", "表情与收藏", "字符表情与本地收藏", crate::extensions::Lane::Emoji),
+            ] {
+                root = root.child(nav_card(id, title, detail, cx.listener(move |m, _, _, _| {
+                    let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenExtension(lane)));
+                }), cx));
+            }
+            root = root.child(nav_card("nav-desktop", "桌面与更新", "托盘、开机启动与通知", cx.listener(|m, _, _, _| {
+                let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenDesktopSettings));
+            }), cx));
+            root = root.child(nav_card("nav-about", "关于与快捷键", "版本、操作帮助与数据位置", cx.listener(|m, _, _, cx| { m.section = Some(Section::About); cx.notify(); }), cx));
+            root = root.child(nav_card("nav-feedback", "问题反馈", "打开项目问题页面", cx.listener(|m, _, _, _| {
+                let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenFeedback));
+            }), cx));
+            root = root.child(div().pt_3().text_center().text_size(px(11.)).text_color(cx.theme().muted_foreground)
+                .child(SharedString::from(format!("TieZ GPUI v{}", env!("CARGO_PKG_VERSION")))));
+            return root;
+        }
+        if self.section == Some(Section::Appearance) {
         root = root
             .child(section_title("外观"))
             .child(self.render_theme_picker(cx))
             .child(self.render_color_mode_picker(cx))
-            .child(self.render_toggle_row("app.compact_mode", "紧凑预览（悬停条目显示浮窗）", compact, cx));
+            .child(self.render_toggle_row("app.compact_mode", "悬停显示内容预览", compact, cx));
 
         // Steppers; surface opacity only applies to material-capable themes.
         for (key, label, _min, _max, step) in STEPPERS {
             if key == "app.surface_opacity" && !surface_supported {
                 continue;
             }
-            root = root.child(self.render_stepper(key, label, step, cx));
+            root = root.child(self.render_stepper(key, if key == "app.surface_opacity" { "材质透明度（暂未启用）" } else { label }, step, cx));
         }
         if !surface_supported {
             root = root.child(
                 div()
                     .text_size(px(10.5))
                     .text_color(cx.theme().muted_foreground)
-                    .child("当前主题不使用表面不透明度（云母/毛玻璃/樱花支持；GPUI 暂以不透明呈现，等待原生材质接入）"),
+                    .child("当前主题使用实色背景。"),
             );
         }
 
@@ -578,7 +584,7 @@ impl Render for SettingsModel {
                     .text_size(px(10.5))
                     .text_color(cx.theme().muted_foreground)
                     .child(SharedString::from(format!(
-                        "商店主题 {theme_id}：样式缓存在旧版网页界面（localStorage），GPUI 无法读取，按默认配色回退渲染；主题选择与持久化保持不变"
+                        "旧版主题 {theme_id} 暂以默认配色显示，已保留原选择。"
                     ))),
             );
         }
@@ -616,12 +622,18 @@ impl Render for SettingsModel {
             .child(section_title("外观预设"))
             .child(self.render_presets(cx));
 
-        root = root.child(section_title("通用"));
+        }
+        if matches!(self.section, Some(Section::General | Section::Clipboard)) {
+        root = root.child(section_title(self.title()));
+
         for (key, label) in TOGGLES_GENERAL {
+            let general = matches!(key, "app.persistent" | "app.silent_start");
+            if general != (self.section == Some(Section::General)) { continue; }
             let on = self.val_bool(key);
             root = root.child(self.render_toggle_row(key, label, on, cx));
         }
 
+        }
         if let Some(hint) = self.hint.clone() {
             root = root.child(
                 div()
@@ -630,30 +642,20 @@ impl Render for SettingsModel {
                     .child(SharedString::from(hint)),
             );
         }
-        root = root
-            .child(section_title("桌面与退出"))
-            .child(div().id("settings-desktop").cursor_pointer().p_2()
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|m, _, _, cx| {
-                    if !m.writes_enabled.load(Ordering::SeqCst) { return; }
-                    m.hide(cx);
-                    let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenDesktopSettings));
-                })).child("托盘、开机启动、通知与更新…"))
-            .child(div().id("settings-quit").cursor_pointer().p_2()
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|m, _, _, _| {
-                    if !m.writes_enabled.load(Ordering::SeqCst) { return; }
-                    let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::Quit));
-                })).child("退出 贴汁"))
-            .child(section_title("说明"))
-            .child(
-                div()
-                    .text_size(px(11.))
-                    .line_height(relative(1.5))
-                    .text_color(cx.theme().muted_foreground)
-                    .child(SharedString::from(format!(
-                        "数据目录: {}\n主面板热键: {}\n桌面功能见上方入口；云同步、文件传输、表情与识别从主面板进入\n设置立即生效并持久化到 SQLite（settings 表）",
-                        self.data_dir, self.hotkey_label
-                    ))),
-            );
+        if self.section == Some(Section::General) {
+            root = root.child(nav_card("settings-desktop", "桌面与更新", "托盘、启动和通知", cx.listener(|m, _, _, _| {
+                let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenDesktopSettings));
+            }), cx));
+        }
+        if self.section == Some(Section::About) {
+            root = root.child(section_title("关于 TieZ"))
+                .child(div().text_size(px(13.)).child(SharedString::from(format!("TieZ GPUI v{}", env!("CARGO_PKG_VERSION")))))
+                .child(div().text_size(px(12.)).line_height(relative(1.7)).child(SharedString::from(format!(
+                    "呼出面板：{}\n↑ ↓ 选择 · Enter 粘贴\nShift+Enter 纯文本粘贴\nAlt+P 置顶 · Alt+G 标签\nAlt+D 详情 · Alt+X 删除\nAlt+↑ ↓ 调整置顶顺序\nAlt+S 设置 · Esc 返回\nCtrl+Shift+Del 清空历史", self.hotkey_label))))
+                .child(section_title("数据位置"))
+                .child(div().w_full().text_size(px(11.)).overflow_hidden().child(SharedString::from(self.data_dir.replace('\\', "\\\u{200b}"))))
+                .child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).child("设置自动保存。关闭面板后，TieZ 会继续在托盘运行。"));
+        }
 
         root
     }
@@ -670,7 +672,7 @@ impl SettingsModel {
             row = row.child(
                 div()
                     .id(SharedString::from(format!("theme-{}", meta.id)))
-                    .cursor_pointer()
+                    .occlude().cursor_pointer()
                     .px_2()
                     .py_1()
                     .rounded(px(6.))
@@ -706,7 +708,7 @@ impl SettingsModel {
             row = row.child(
                 div()
                     .id(SharedString::from(format!("mode-{mode}")))
-                    .cursor_pointer()
+                    .occlude().cursor_pointer()
                     .px_2()
                     .py_1()
                     .rounded(px(6.))
@@ -744,7 +746,8 @@ impl SettingsModel {
         let border = cx.theme().border;
         h_flex()
             .id(SharedString::from(format!("toggle-{key}")))
-            .cursor_pointer()
+            .occlude().cursor_pointer()
+            .w_full().items_center().gap_2()
             .justify_between()
             .py_1()
             .px_1()
@@ -753,11 +756,11 @@ impl SettingsModel {
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _ev, _w, cx| {
                 this.toggle_key(key, cx);
             }))
-            .child(div().text_size(px(12.)).child(SharedString::from(label.to_string())))
+            .child(div().flex_1().min_w_0().text_size(px(12.)).child(SharedString::from(label.to_string())))
             .child(
                 // Simple TieZ-like switch: track + knob.
                 div()
-                    .w(px(34.))
+                    .flex_none().w(px(34.))
                     .h(px(18.))
                     .rounded(px(9.))
                     .border_1()
@@ -787,8 +790,10 @@ impl SettingsModel {
         let border = cx.theme().border;
         let fallback = if key == "app.surface_opacity" { 50 } else { 13 };
         let value = self.val_i32(key, fallback);
+        let (_, _, min, max, _) = STEPPERS.iter().find(|(k, ..)| *k == key).copied().unwrap_or((key, "", 0, 100, 1));
         let suffix = if key == "app.surface_opacity" { "%" } else { "" };
         h_flex()
+            .w_full().items_center().gap_2()
             .justify_between()
             .py_1()
             .px_1()
@@ -796,14 +801,14 @@ impl SettingsModel {
             .child(
                 h_flex()
                     .gap_1()
-                    .child(div().text_size(px(12.)).child(SharedString::from(label.to_string()))),
+                    .child(div().flex_1().min_w_0().text_size(px(12.)).child(SharedString::from(label.to_string()))),
             )
             .child(
                 h_flex()
                     .gap_1()
                     .items_center()
                     .child(
-                        stepper_btn(format!("step-down-{key}"), "−", border, cx.listener(
+                        stepper_btn(format!("step-down-{key}"), "−", border, value > min, cx.listener(
                             move |this, _ev, _w, cx| this.step_key(key, -step, cx),
                         )),
                     )
@@ -815,7 +820,7 @@ impl SettingsModel {
                             .child(SharedString::from(format!("{value}{suffix}"))),
                     )
                     .child(
-                        stepper_btn(format!("step-up-{key}"), "+", border, cx.listener(
+                        stepper_btn(format!("step-up-{key}"), "+", border, value < max, cx.listener(
                             move |this, _ev, _w, cx| this.step_key(key, step, cx),
                         )),
                     ),
@@ -837,16 +842,17 @@ impl SettingsModel {
     ) -> AnyElement {
         let border = cx.theme().border;
         h_flex()
+            .w_full().items_center().gap_2()
             .justify_between()
             .py_1()
             .px_1()
             .gap_2()
-            .child(div().text_size(px(12.)).child(SharedString::from(label.to_string())))
+            .child(div().flex_1().min_w_0().text_size(px(12.)).child(SharedString::from(label.to_string())))
             .child(
                 h_flex()
                     .gap_1()
                     .items_center()
-                    .child(stepper_btn(format!("down-{id}"), "−", border, on_down))
+                    .child(stepper_btn(format!("down-{id}"), "−", border, value > 0, on_down))
                     .child(
                         div()
                             .w(px(44.))
@@ -854,7 +860,7 @@ impl SettingsModel {
                             .text_size(px(12.))
                             .child(SharedString::from(format!("{value}{suffix}"))),
                     )
-                    .child(stepper_btn(format!("up-{id}"), "+", border, on_up)),
+                    .child(stepper_btn(format!("up-{id}"), "+", border, value < if id == "radius" { 24 } else { 100 }, on_up)),
             )
             .into_any_element()
     }
@@ -878,6 +884,7 @@ impl SettingsModel {
             (format!("文件缺失（回退默认）: {path}"), true)
         };
         h_flex()
+            .w_full().items_center().gap_2()
             .justify_between()
             .py_1()
             .px_1()
@@ -885,7 +892,7 @@ impl SettingsModel {
             .child(
                 div()
                     .text_size(px(12.))
-                    .max_w(px(420.))
+                    .flex_1().min_w_0()
                     .truncate()
                     .text_color(if has { cx.theme().foreground } else { cx.theme().muted_foreground })
                     .child(SharedString::from(status)),
@@ -898,7 +905,7 @@ impl SettingsModel {
                     .child(
                         div()
                             .id("bg-pick")
-                            .cursor_pointer()
+                            .occlude().cursor_pointer()
                             .px_2()
                             .py_0p5()
                             .rounded(px(6.))
@@ -916,7 +923,7 @@ impl SettingsModel {
                         row.child(
                             div()
                                 .id("bg-clear")
-                                .cursor_pointer()
+                                .occlude().cursor_pointer()
                                 .px_2()
                                 .py_0p5()
                                 .rounded(px(6.))
@@ -1027,6 +1034,7 @@ impl SettingsModel {
             .map(|hex| format!("#{hex:06x}"))
             .unwrap_or_else(|| "未设置".to_string());
         h_flex()
+            .w_full().flex_wrap()
             .gap_2()
             .py_1()
             .items_center()
@@ -1037,13 +1045,15 @@ impl SettingsModel {
                     .border_color(border)
                     .bg(cx.theme().input)
                     .px_1()
-                    .w(px(150.))
-                    .child(Input::new(&self.accent_input).small()),
+                    .flex_1().min_w(px(140.))
+                    .occlude().on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                        if let Some(hwnd) = crate::model::hwnd_of(window) { crate::win32::activate_panel(crate::win32::HWND(hwnd as *mut _)); }
+                    }).child(Input::new(&self.accent_input).small()),
             )
             .child(
                 div()
                     .id("accent-apply")
-                    .cursor_pointer()
+                    .occlude().cursor_pointer()
                     .px_2()
                     .py_0p5()
                     .rounded(px(6.))
@@ -1060,7 +1070,7 @@ impl SettingsModel {
             .child(
                 div()
                     .id("accent-clear")
-                    .cursor_pointer()
+                    .occlude().cursor_pointer()
                     .px_2()
                     .py_0p5()
                     .rounded(px(6.))
@@ -1077,7 +1087,7 @@ impl SettingsModel {
                 // Old "恢复主题默认": drop the whole customization override.
                 div()
                     .id("customization-reset")
-                    .cursor_pointer()
+                    .occlude().cursor_pointer()
                     .px_2()
                     .py_0p5()
                     .rounded(px(6.))
@@ -1107,6 +1117,7 @@ impl SettingsModel {
         let mut column = v_flex().gap_1().py_1();
         column = column.child(
             h_flex()
+                .w_full().flex_wrap()
                 .gap_2()
                 .items_center()
                 .child(
@@ -1116,13 +1127,15 @@ impl SettingsModel {
                         .border_color(border)
                         .bg(cx.theme().input)
                         .px_1()
-                        .w(px(180.))
-                        .child(Input::new(&self.preset_input).small()),
+                        .flex_1().min_w(px(140.))
+                        .occlude().on_mouse_down(gpui::MouseButton::Left, |_, window, _| {
+                            if let Some(hwnd) = crate::model::hwnd_of(window) { crate::win32::activate_panel(crate::win32::HWND(hwnd as *mut _)); }
+                        }).child(Input::new(&self.preset_input).small()),
                 )
                 .child(
                     div()
                         .id("preset-save")
-                        .cursor_pointer()
+                        .occlude().cursor_pointer()
                         .px_2()
                         .py_0p5()
                         .rounded(px(6.))
@@ -1173,7 +1186,7 @@ impl SettingsModel {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("preset-apply-{id}")))
-                                    .cursor_pointer()
+                                    .occlude().cursor_pointer()
                                     .px_2()
                                     .py_0p5()
                                     .rounded(px(6.))
@@ -1190,7 +1203,7 @@ impl SettingsModel {
                             .child(
                                 div()
                                     .id(SharedString::from(format!("preset-del-{id_for_delete}")))
-                                    .cursor_pointer()
+                                    .occlude().cursor_pointer()
                                     .px_2()
                                     .py_0p5()
                                     .rounded(px(6.))
@@ -1214,11 +1227,12 @@ fn stepper_btn(
     id: String,
     label: &'static str,
     border: gpui::Hsla,
+    enabled: bool,
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     div()
         .id(SharedString::from(id))
-        .cursor_pointer()
+        .occlude().cursor_pointer()
         .w(px(22.))
         .h(px(20.))
         .flex()
@@ -1228,8 +1242,9 @@ fn stepper_btn(
         .text_size(px(12.))
         .border_1()
         .border_color(border)
-        .hover(|s| s.bg(border.opacity(0.15)))
-        .on_mouse_down(gpui::MouseButton::Left, on_click)
+        .opacity(if enabled { 1.0 } else { 0.4 })
+        .when(enabled, |d| d.hover(|s| s.bg(border.opacity(0.15)))
+            .on_mouse_down(gpui::MouseButton::Left, on_click))
         .child(label)
         .into_any_element()
 }
@@ -1241,4 +1256,18 @@ fn section_title(title: &'static str) -> AnyElement {
         .font_weight(gpui::FontWeight::SEMIBOLD)
         .child(title)
         .into_any_element()
+}
+
+fn nav_card(id: &'static str, title: &'static str, detail: &'static str,
+    listener: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+    cx: &Context<SettingsModel>) -> AnyElement {
+    h_flex().id(id).w_full().flex_none().min_h(px(52.)).px_3().py_2().gap_2()
+        .items_center().rounded(px(11.)).bg(cx.theme().secondary)
+        .border_1().border_color(cx.theme().border.opacity(0.5)).occlude().cursor_pointer()
+        .hover(|s| s.bg(cx.theme().secondary_hover))
+        .on_mouse_down(gpui::MouseButton::Left, listener)
+        .child(v_flex().flex_1().min_w_0().gap_1()
+            .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+            .child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).child(detail)))
+        .child(div().flex_none().child("›")).into_any_element()
 }
