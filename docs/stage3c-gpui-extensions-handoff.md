@@ -15,8 +15,9 @@
 | `Hub` | 面板持有的扩展状态。`ingest` 读设置，`apply` 收回复。 |
 | `perform` | ops 线程上的唯一分发函数。 |
 | `render_lane` | 唯一绘制函数。 |
-| `arm_background` | 由 `Request::Boot` 调用一次，之后每 5 秒把 `Request::Pulse` 送回 ops 通道。 |
+| `arm_background` | 由 `Request::Boot` 调用一次，之后每 5 秒把 `Request::Pulse` 送回 ops 通道。退出请求之后不再投递。 |
 | `cloud_apply_active` / `request_cloud_soon` | 同步回声防护，以及“下次 pulse 不必等满间隔”。 |
+| `shutdown` | 给 3A 的退出排空。本分支不主动调用它。 |
 
 `cloud`、`transfer`、`emoji`、`ocr`、`relay`、`view` 互不调用业务。`cloud_protocol` 只由 `cloud` 调用。表情收藏保存成功后，入口会 `request_soon` 再 `pulse` 一次，这样在自动同步开启时不必再等满间隔。除此之外，模块之间没有直接调用。`relay` 只在用户明确查询、生成、写入、清除或迁入时由入口调用。Boot 和 Pulse 不打开密钥库。
 
@@ -35,6 +36,19 @@
 `Request::Boot` 在第一次 `GetSettings` 回复之后发出，且 `--smoke` 不发。因此 `cargo check` 和冒烟都不会按设置去连云或监听端口。默认 `cloud_sync_enabled` 与 `file_server_enabled` 都是 false。
 
 一次云同步会占住这条 ops 线程，最长约 45 秒（HTTP 超时）。这段时间里置顶、删除、粘贴等请求会在通道里排队。这是单连接所有者的代价，不是另开了一条数据库线程。传输监听在 Tokio 任务上；绑定端口的短等待仍在 ops 线程，而且只在用户打开接收服务或 Boot 看到 `file_server_enabled=true` 时发生。Pulse 会取走空闲关闭提示，但不会打开密钥库。
+
+## 2.1 退出时先排空扩展写入
+
+3A 要启动 Core 写入屏障之前，按这个顺序调用 `crates/tiez-gpui/src/extensions/shutdown.rs`。调用方是 3A 的退出线程，不是 GPUI 界面线程。`wait_for_drain` 会睡在调用它的线程上。界面线程只可以调用 `poll_drain`，它只读原子计数。
+
+1. `begin_shutdown()`。只把「停止接收」置位，立刻返回。已经开始的云同步、OCR 和传输写入继续跑完。这里没有取消函数。
+2. 退出线程调用 `wait_for_drain(EXIT_DRAIN_TIMEOUT)`。`EXIT_DRAIN_TIMEOUT` 是 8 秒，和 3A 的退出恢复时间相同。
+3. 得到 `DrainOutcome::Ready` 时，在途计数已经是 0。这时 3A 才可以启动 Core 写入屏障。
+4. 得到 `DrainOutcome::StillRunning(snapshot)` 时，恢复路径不得把它当成成功，也不得取消底层的同步、识别或传输调用。屏障不要启动。`snapshot.ready_for_core_barrier()` 在这种结果里是 false。进程可以继续留着这些调用，直到它们自己结束。
+
+`perform` 在置位之后直接拒绝新的扩展请求，提示「扩展宿主正在退出，已拒绝新的云同步、识别和传输任务」。5 秒脉冲也不再入队。传输接受循环看到置位后退出，不再 `spawn` 新连接，也不 `abort` 已经在跑的连接。已经接受的连接把整段处理和随后的剪贴板收尾记在传输计数里。空闲关闭若在置位前触发，仍会写 `file_server_enabled`，这次写入计入传输计数。置位之后的退出不再为了自己写这条设置。
+
+计数分四路：`cloud`（脉冲、立即同步、会顺带同步的表情收藏变更）、`ocr`、`transfer`（传输请求和已经在跑的接收），`other`（其余设置、粘贴和接力密钥）。同一数据库只运行一个主机。这个接口没有在退出路径上被调用过，编译检查也不会走到 8 秒等待。
 
 ## 3. 云同步
 
@@ -123,4 +137,4 @@ WebDAV 路径与旧客户端相同：`{base}/devices`、`settings`、`ops`、`bl
 
 未改 `src/`、`src-tauri/`、`crates/tiez-core` 的源码，也未改根目录 `rust-toolchain.toml`。GPUI 自己的工具链仍是 `crates/tiez-gpui/rust-toolchain.toml` 里的 1.100.1。依赖只加在 `crates/tiez-gpui/Cargo.toml`：`serde`、`serde_json`、`reqwest`（rustls，无 blocking）、`rusqlite`（bundled）、`qrcode`、`urlencoding`、`sha2`（附件内容哈希，不是构建校验）、`sha1`（WebSocket 握手摘要，不是构建校验）、`getrandom` 0.2、`keyring` 4.1.5 且只开 `v1`。不再用 `uuid` 生成设备号。Tokio 有 `net`、`io-util`、`sync`、`macros`。
 
-检查命令只有在 `crates/tiez-gpui` 目录执行的 `cargo +1.100.1 check`。传输和接力密钥这轮检查结束时退出码为 0，输出里没有警告。没有测试、没有 `--smoke`、没有启动 exe、没有绑定端口、没有打开密钥库、没有 GitNexus。编译通过不等于同步、监听、粘贴、识别、空闲关闭或接力密钥已经在桌面上跑通。
+检查命令只有在 `crates/tiez-gpui` 目录执行的 `cargo +1.100.1 check`。退出排空这轮检查结束时退出码为 0，输出里没有警告。没有测试、没有 `--smoke`、没有启动 exe、没有绑定端口、没有打开密钥库、没有 GitNexus。编译通过不等于同步、监听、粘贴、识别、空闲关闭、接力密钥或 8 秒退出排空已经在桌面上跑通。

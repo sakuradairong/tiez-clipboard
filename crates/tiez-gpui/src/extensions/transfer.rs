@@ -206,7 +206,7 @@ fn start(core: &Core, runtime: &'static tokio::runtime::Runtime, port: u16) -> R
     let _ = core.save_setting("file_server_port".into(), bound_port.to_string());
     let task = runtime.spawn(async move {
         loop {
-            if server().stop.load(Ordering::SeqCst) {
+            if server().stop.load(Ordering::SeqCst) || crate::extensions::shutdown::requested() {
                 break;
             }
             if idle_due() {
@@ -214,9 +214,13 @@ fn start(core: &Core, runtime: &'static tokio::runtime::Runtime, port: u16) -> R
                 break;
             }
             let accepted = tokio::time::timeout(std::time::Duration::from_millis(400), listener.accept()).await;
+            if crate::extensions::shutdown::requested() {
+                break;
+            }
             let Ok(Ok((stream, _))) = accepted else { continue };
             let core = core.clone();
             tokio::spawn(async move {
+                let _guard = crate::extensions::shutdown::enter_transfer_write();
                 if let Err(err) = handle_client(stream, core).await {
                     eprintln!("[file-transfer] {err}");
                 }
@@ -677,7 +681,9 @@ fn register_received(core: &Core, target: &Path, safe_name: &str, sender_id: &st
         tiez_core::services::clipboard::process_new_entry(core, data, Some(sender_name.to_string()), None);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let path = stored.clone();
+            let guard = crate::extensions::shutdown::enter_transfer_write();
             handle.spawn(async move {
+                let _guard = guard;
                 let _ = tiez_core::services::clipboard_ops::prepare_clipboard_payload(&path, "file", None, false).await;
             });
         }
@@ -924,6 +930,7 @@ fn idle_due() -> bool {
 }
 
 fn mark_idle_stop(core: &Core) {
+    let _guard = crate::extensions::shutdown::enter_transfer_write();
     let state = server();
     state.stop.store(true, Ordering::SeqCst);
     state.port.store(0, Ordering::SeqCst);
@@ -992,7 +999,9 @@ async function poll(){try{const res=await fetch('/poll?last_id='+last); const ro
 fn copy_received_text(text: &str) {
     if let Ok(handle) = tokio::runtime::Handle::try_current() {
         let text = text.to_string();
+        let guard = crate::extensions::shutdown::enter_transfer_write();
         handle.spawn(async move {
+            let _guard = guard;
             let _ = tiez_core::services::clipboard_ops::set_plain_text_from_app(&text).await;
         });
     }

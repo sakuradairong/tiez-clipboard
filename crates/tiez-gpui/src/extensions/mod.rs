@@ -9,6 +9,7 @@ mod cloud_protocol;
 mod emoji;
 mod ocr;
 mod relay;
+pub mod shutdown;
 mod transfer;
 mod view;
 
@@ -327,6 +328,9 @@ pub fn arm_background(runtime: &'static tokio::runtime::Runtime, requeue: Sender
     runtime.spawn(async move {
         loop {
             tokio::time::sleep(std::time::Duration::from_secs(5)).await;
+            if shutdown::requested() {
+                break;
+            }
             let _ = requeue.send(OpRequest::Ext(Request::Pulse));
         }
     });
@@ -346,6 +350,10 @@ pub fn perform(
         favorites: None,
         ocr: None,
         relay: None,
+    };
+    let Some(_guard) = shutdown::try_enter(write_kind(&request)) else {
+        reply.hint = Some("扩展宿主正在退出，已拒绝新的云同步、识别和传输任务".into());
+        return reply;
     };
     match request {
         Request::Boot => {
@@ -467,6 +475,30 @@ pub fn perform(
         }
     }
     reply
+}
+
+fn write_kind(request: &Request) -> shutdown::WriteKind {
+    match request {
+        Request::Pulse | Request::CloudNow | Request::EmojiAdd { .. } | Request::EmojiRemove { .. } => {
+            shutdown::WriteKind::Cloud
+        }
+        Request::Ocr { .. } => shutdown::WriteKind::Ocr,
+        Request::Boot
+        | Request::TransferToggle { .. }
+        | Request::TransferIp { .. }
+        | Request::TransferSend { .. }
+        | Request::TransferShare { .. } => shutdown::WriteKind::Transfer,
+        Request::Save { key, .. } if key.starts_with("file_") => shutdown::WriteKind::Transfer,
+        Request::Save { .. }
+        | Request::EmojiPaste { .. }
+        | Request::EmojiPasteImage { .. }
+        | Request::Copy { .. }
+        | Request::RelayStatus
+        | Request::RelayGenerate
+        | Request::RelayStore { .. }
+        | Request::RelayClear
+        | Request::RelayMigrate => shutdown::WriteKind::Other,
+    }
 }
 
 fn save_setting(core: &Core, key: &str, value: &str) -> Result<(), String> {
