@@ -153,7 +153,7 @@ impl Category {
             Category::Text => "文本",
             Category::RichText => "富文本",
             Category::Image => "图片",
-            Category::Url => "链接",
+            Category::Url => "URL",
             Category::Code => "代码",
             Category::File => "文件",
             Category::Video => "视频",
@@ -172,6 +172,8 @@ pub enum Overlay {
     TagEditor { entry_id: i64, tags: Vec<String>, input: Entity<InputState> },
     /// Clear-history confirmation (Enter = confirm, Esc = cancel).
     ConfirmClear,
+    ConfirmDelete { entry_id: i64 },
+    TagManager { input: Entity<InputState>, editing: Option<String>, deleting: Option<String> },
 }
 
 /// Counters observed from `tiez_core::Event`s — used by the smoke suite and
@@ -225,11 +227,13 @@ pub struct PanelModel {
     pub selected: usize,
     pub input: Entity<InputState>,
     pub scroll: ListState,
+    pub category_scroll: gpui::ScrollHandle,
     list_rows: Vec<crate::card_layout::RowKey>,
     pub row_focus: HashMap<i64, gpui::FocusHandle>,
     pub overlay: Overlay,
     pub tags_info: HashMap<String, i32>,
     pub tag_colors: HashMap<String, String>,
+    pub tag_operation_pending: bool,
     pub shared: Arc<HostShared>,
     pub visible: bool,
     pub pinned_mode: bool,
@@ -372,6 +376,8 @@ impl PanelModel {
             scroll: ListState::new(0, ListAlignment::Top, px(300.)),
             list_rows: Vec::new(), row_focus: HashMap::new(),
             overlay: Overlay::None,
+            category_scroll: gpui::ScrollHandle::new(),
+            tag_operation_pending: false,
             tags_info: HashMap::new(),
             tag_colors: HashMap::new(),
             shared,
@@ -464,7 +470,7 @@ impl PanelModel {
                     // this reply could leave the echo guard set after recovery.
                     let _ = self.extensions.apply(reply);
                 }
-                UiMsg::Op(reply @ (OpReply::SettingSaved { .. } | OpReply::AppearanceSaved { .. } | OpReply::Settings(_))) => {
+                UiMsg::Op(reply @ (OpReply::SettingSaved { .. } | OpReply::AppearanceSaved { .. } | OpReply::Settings(_) | OpReply::PreferencesReset { .. } | OpReply::BackupDone { .. })) => {
                     self.forward_op_reply(&reply, cx);
                 }
                 _ => {}
@@ -797,6 +803,25 @@ impl PanelModel {
         // snapshots, saves, content fetches) from the same single bridge.
         self.forward_op_reply(&reply, cx);
         match reply {
+            OpReply::TagManaged { error } => {
+                self.tag_operation_pending = false;
+                if error.is_none() {
+                    if let Overlay::TagManager { input, editing, deleting } = &mut self.overlay {
+                        *editing = None; *deleting = None;
+                        input.update(cx, |s, cx| s.set_value("", window, cx));
+                    }
+                }
+                self.status_hint = error.map(|e| format!("标签操作失败: {e}"));
+                let _ = self.ops_tx.send(OpRequest::TagsInfo);
+                self.request_list();
+                cx.notify();
+            }
+            OpReply::PreferencesReset { error } => {
+                self.status_hint = error.map(|e| format!("恢复设置未全部完成: {e}"));
+                let _ = self.ops_tx.send(OpRequest::GetSettings);
+                cx.notify();
+            }
+            OpReply::BackupDone { .. } => { cx.notify(); }
             OpReply::History { entries, limit, offset: _, content_type: _, db_rows, epoch, error } => {
                 // Drop replies that predate a newer request: they would wipe
                 // event-driven upserts with an outdated page.
@@ -1008,7 +1033,7 @@ impl PanelModel {
                             format!("已粘贴纯文本条目 #{entry_id}")
                         });
                     }
-                    Some(e) => self.paste_status = Some(format!("粘贴失败: {e}")),
+                    Some(e) => { self.status_hint = Some(format!("粘贴失败: {e}")); self.paste_status = self.status_hint.clone(); }
                 }
                 cx.notify();
             }
@@ -1151,6 +1176,22 @@ impl PanelModel {
             return;
         }
         match &self.overlay {
+            Overlay::ConfirmDelete { entry_id } => {
+                let _ = self.ops_tx.send(OpRequest::Delete { id: *entry_id });
+                self.overlay = Overlay::None;
+                cx.notify();
+            }
+            Overlay::TagManager { input, editing, deleting } => {
+                if self.tag_operation_pending { return; }
+                let request = if let Some(name) = deleting {
+                    OpRequest::DeleteTag { name: name.clone() }
+                } else {
+                    OpRequest::ManageTag { old: editing.clone(), name: input.read(cx).value().to_string() }
+                };
+                self.tag_operation_pending = self.ops_tx.send(request).is_ok();
+                if !self.tag_operation_pending { self.status_hint = Some("标签操作失败：操作线程已停止".into()); }
+                cx.notify();
+            }
             Overlay::TagEditor { entry_id, tags, input } => {
                 let mut tags = tags.clone();
                 let new_tag = input.read(cx).value().trim().to_string();
@@ -1164,6 +1205,7 @@ impl PanelModel {
             }
             Overlay::ConfirmClear => {
                 let _ = self.ops_tx.send(OpRequest::ClearHistory);
+                self.overlay = Overlay::None;
                 self.status_hint = Some("正在清空历史…".into());
                 cx.notify();
             }
@@ -1259,6 +1301,10 @@ impl PanelModel {
         if self.desktop.quitting { return; }
         self.hover_preview_ended(cx);
         self.tools_open = false;
+        self.action_menu = None;
+        self.overlay = Overlay::None;
+        self.pin_drag_source = None;
+        self.pin_drop_target = None;
         if self.settings_page.is_none() {
             let config = settings::SettingsConfig {
                 ops_tx: self.ops_tx.clone(), data_dir: self.data_dir.clone(),
@@ -1312,8 +1358,21 @@ impl PanelModel {
 
     pub fn on_delete_selected(&mut self, _: &DeleteSelectedAct, _w: &mut Window, cx: &mut Context<Self>) {
         if let Some(id) = self.selected_entry_id() {
-            let _ = self.ops_tx.send(OpRequest::Delete { id });
+            self.overlay = Overlay::ConfirmDelete { entry_id: id };
         }
+        cx.notify();
+    }
+
+    pub fn open_tag_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.hover_preview_ended(cx);
+        self.pin_drag_source = None;
+        self.pin_drop_target = None;
+        self.tools_open = false;
+        self.action_menu = None;
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder("新建标签，或选择标签重命名"));
+        self.overlay = Overlay::TagManager { input: input.clone(), editing: None, deleting: None };
+        input.focus_handle(cx).focus(window, cx);
+        let _ = self.ops_tx.send(OpRequest::TagsInfo);
         cx.notify();
     }
 
@@ -1502,6 +1561,9 @@ impl PanelModel {
     }
 
     pub fn on_request_clear_history(&mut self, _: &RequestClearHistoryAct, _w: &mut Window, cx: &mut Context<Self>) {
+        self.tools_open = false; self.action_menu = None;
+        self.pin_drag_source = None; self.pin_drop_target = None;
+        self.hover_preview_ended(cx);
         self.overlay = Overlay::ConfirmClear;
         cx.notify();
     }
@@ -1761,20 +1823,6 @@ impl PanelModel {
             }
         }
         let _ = cx;
-    }
-
-    pub fn status_line(&self) -> String {
-        if let Some(s) = &self.paste_status {
-            return s.clone();
-        }
-        let search_mode = if self.tag_only { "仅标签" } else { "全部字段" };
-        format!(
-            "{}/{} · {} · 热键 {}",
-            if self.filtered.is_empty() { 0 } else { self.selected + 1 },
-            self.filtered.len(),
-            search_mode,
-            self.hotkey_label
-        )
     }
 
     // ------------------------------------------------------------------
