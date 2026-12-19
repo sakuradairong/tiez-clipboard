@@ -1,0 +1,250 @@
+{
+  "format": 1,
+  "installed_notice_bundle": "DEPENDENCY-LICENSES.txt",
+  "file_reference_base": "Matching source tree third-party/licenses; the referenced terms and exact-version notices are embedded in the installed bundle, not separate installed paths.",
+  "scope": "Windows x86_64-pc-windows-msvc, default GPUI release, normal/build dependencies; not a binary symbol-retention proof.",
+  "common_sources": [
+    {
+      "file": "common/Apache-2.0.txt",
+      "source": "serde 1.0.230/LICENSE-APACHE, original standard Apache-2.0 terms; not a recovered root file from each supplemented project."
+    },
+    {
+      "file": "common/BSL-1.0.txt",
+      "source": "error-code 3.4.0/LICENSE, original standard BSL-1.0 terms; not a recovered clipboard-win root file."
+    },
+    {
+      "file": "common/MIT-terms.txt",
+      "source": "rust-i18n 4.2.4/LICENSE, verbatim Permission... grant and disclaimer fragment; excludes the unrelated Longbridge copyright line and does not resolve missing project-specific notices."
+    },
+    {
+      "file": "rust-i18n-4.2.4/LICENSE",
+      "source": "rust-i18n 4.2.4 monorepo root, same declared VCS revision as macro/support; original Longbridge copyright retained."
+    }
+  ],
+  "packages": [
+    {
+      "name": "accesskit",
+      "version": "0.24.1",
+      "declared_license": "MIT OR Apache-2.0",
+      "selected_license": "Apache-2.0",
+      "build_relationship": "target",
+      "dependency_chain": "tiez-gpui -> gpui -> accesskit",
+      "terms": "common/Apache-2.0.txt",
+      "exact_version_files": [
+        "accesskit-0.24.1/PACKAGE.txt",
+        "accesskit-0.24.1/SOURCE-NOTICES.txt"
+      ],
+      "source": "Cargo registry index.crates.io-1949cf8c6b5b557f/accesskit-0.24.1",
+      "same_declared_monorepo_revision": null,
+      "remaining": "LICENSE.chromium referenced by exact-version source is absent; project-root license/NOTICE not recovered."
+    },
+    {
+      "name": "accesskit_consumer",
+      "version": "0.38.0",
+      "declared_license": "MIT OR Apache-2.0",
+      "selected_license": "Apache-2.0",
+      "build_relationship": "target",
+      "dependency_chain": "tiez-gpui -> gpui_platform -> gpui_platform_windows -> accesskit_windows -> accesskit_consumer",
+      "terms": "common/Apache-2.0.txt",
+      "exact_version_files": [
+        "accesskit_consumer-0.38.0/PACKAGE.txt",
+        "accesskit_consumer-0.38.0/SOURCE-NOTICES.txt"
+      ],
+      "source": "Cargo registry index.crates.io-1949cf8c6b5b557f/accesskit_consumer-0.38.0",
+      "same_declared_monorepo_revision": null,
+      "remaining": "Project-root license/NOTICE not recovered; source copyright headers retained."
+    },
+    {
+      "name": "accesskit_windows",
+      "version": "0.34.0",
+      "declared_license": "MIT OR Apache-2.0",
+      "selected_license": "Apache-2.0",
+      "build_relationship": "target",
+      "dependency_chain": "tiez-gpui -> gpui_platform -> gpui_platform_windows -> accesskit_windows",
+      "terms": "common/Apache-2.0.txt",
+      "exact_version_files": [
+        "accesskit_windows-0.34.0/PACKAGE.txt",
+        "accesskit_windows-0.34.0/SOURCE-NOTICES.txt"
+      ],
+      "source": "Cargo registry index.crates.io-1949cf8c6b5b557f/accesskit_windows-0.34.0",
+      "same_declared_monorepo_revision": null,
+      "remaining": "Project-root license/NOTICE not recovered; source copyright headers retained."
+    },
+    {
+      "name": "clipboard-win",
+      "version": "5.5.0",
+      "declared_license": "BSL-1.0",
+      "selected_license": "BSL-1.0",
+      "build_relationship": "target",
+      "dependency_chain": "tiez-gpui -> tiez-core -> arboard -> clipboard-win",
+      "terms": "common/BSL-1.0.txt",
+      "exact_version_files": [
+        "clipboard-win-5.5.0/PACKAGE.txt",
+        "clipboard-win-5.5.0/SOURCE-NOTICES.txt"
+      ],
+      "source": "Cargo registry index.crates.io-1949cf8c6b5b557f/clipboard-win-5.5.0",
+      "same_declared_monorepo_revision": null,
+      "remaining": "Original project license file absent; standard BSL terms and exact-version author metadata retained. BSL contains a machine-executable-object-code notice exception."
+    },
+    {
+      "name": "lyon_geom",
+      "version": "1.0.20",
+      "declared_license": "MIT OR Apache-2.0",
+      "selected_license": "Apache-2.0",
+      "build_relationship": "target",
+      "dependency_chain": "tiez-gpui -> gpui -> lyon_path -> lyon_geom",
+      "terms": "common/Apache-2.0.txt",
+      "exact_version_files": [
+        "lyon_geom-1.0.20/PACKAGE.txt",
+        "lyon_geom-1.0.20/SOURCE-NOTICES.txt"
+      ],
+      "source": "Cargo registry index.crates.io-1949cf8c6b5b557f/lyon_geom-1.0.20",
+      "same_declared_monorepo_revision": null,
+      "remaining": "Project-root license/NOTICE not recovered; exact-version author metadata retained without inventing copyright years."
+    },
+    {
+      "name": "lyon_path",
+      "version": "1.0.19",
+      "declared_license": "MIT OR Apache-2.0",
+      "selected_license": "Apache-2.0",
+      "build_relationship": "target",
+      "dependency_chain": "tiez-gpui -> gpui -> lyon_path",
+      "terms": "common/Apache-2.0.txt",
+      "exact_version_files": [
+        "lyon_path-1.0.19/PACKAGE.txt",
+        "lyon_path-1.0.19/SOURCE-NOTICES.txt"
+      ],
+      "source": "Cargo registry index.crates.io-1949cf8c6b5b557f/lyon_path-1.0.19",
+      "same_declared_monorepo_revision": null,
+      "remaining": "Project-root license/NOTICE not recovered; exact-version author metadata retained without inventing copyright years."
+    },
+    {
+      "name": "mac",
+      "version": "0.1.1",
+      "declared_license": "MIT/Apache-2.0",
+      "selected_license": "Apache-2.0",
+      "build_relationship": "target-macro-rules",
+      "dependency_chain": "tiez-gpui -> gpui-component -> gpui-base -> html5ever -> mac (macro utilities, not macOS)",
+      "terms": "common/Apache-2.0.txt",
+      "exact_version_files": [
+        "mac-0.1.1/PACKAGE.txt",
+        "mac-0.1.1/SOURCE-NOTICES.txt"
+      ],
+      "source": "Cargo registry index.crates.io-1949cf8c6b5b557f/mac-0.1.1",
+      "same_declared_monorepo_revision": null,
+      "remaining": "README explicitly offers MIT/Apache-2.0; project-root license/NOTICE absent."
+    },
+    {
+      "name": "profiling",
+      "version": "1.0.18",
+      "declared_license": "MIT OR Apache-2.0",
+      "selected_license": "Apache-2.0",
+      "build_relationship": "target",
+      "dependency_chain": "tiez-gpui -> gpui -> profiling",
+      "terms": "common/Apache-2.0.txt",
+      "exact_version_files": [
+        "profiling-1.0.18/PACKAGE.txt",
+        "profiling-1.0.18/SOURCE-NOTICES.txt"
+      ],
+      "source": "Cargo registry index.crates.io-1949cf8c6b5b557f/profiling-1.0.18",
+      "same_declared_monorepo_revision": null,
+      "remaining": "Project-root license/NOTICE absent; README license section retained. Logo/fonts are not copied from this package."
+    },
+    {
+      "name": "profiling-procmacros",
+      "version": "1.0.18",
+      "declared_license": "MIT OR Apache-2.0",
+      "selected_license": "Apache-2.0",
+      "build_relationship": "host-proc-macro",
+      "dependency_chain": "tiez-gpui -> gpui -> profiling -> profiling-procmacros",
+      "terms": "common/Apache-2.0.txt",
+      "exact_version_files": [
+        "profiling-procmacros-1.0.18/PACKAGE.txt",
+        "profiling-procmacros-1.0.18/SOURCE-NOTICES.txt"
+      ],
+      "source": "Cargo registry index.crates.io-1949cf8c6b5b557f/profiling-procmacros-1.0.18",
+      "same_declared_monorepo_revision": null,
+      "remaining": "Compiler proc-macro DLL is not installed; retain generated-code attribution conservatively. Project-root license/NOTICE absent."
+    },
+    {
+      "name": "rust-i18n-macro",
+      "version": "4.2.4",
+      "declared_license": "MIT",
+      "selected_license": "MIT",
+      "build_relationship": "host-proc-macro",
+      "dependency_chain": "tiez-gpui -> gpui-component -> rust-i18n -> rust-i18n-macro",
+      "terms": "rust-i18n-4.2.4/LICENSE",
+      "exact_version_files": [
+        "rust-i18n-macro-4.2.4/PACKAGE.txt",
+        "rust-i18n-macro-4.2.4/SOURCE-NOTICES.txt"
+      ],
+      "source": "Cargo registry index.crates.io-1949cf8c6b5b557f/rust-i18n-macro-4.2.4",
+      "same_declared_monorepo_revision": "5f3ea5ba03395f2f2908e3587e01788cfdfd3555",
+      "remaining": "No standalone subcrate file; exact-version monorepo-root LICENSE recovered from same declared VCS revision."
+    },
+    {
+      "name": "rust-i18n-support",
+      "version": "4.2.4",
+      "declared_license": "MIT",
+      "selected_license": "MIT",
+      "build_relationship": "target-and-host",
+      "dependency_chain": "tiez-gpui -> gpui-component -> rust-i18n -> rust-i18n-support; also host codegen via rust-i18n-macro",
+      "terms": "rust-i18n-4.2.4/LICENSE",
+      "exact_version_files": [
+        "rust-i18n-support-4.2.4/PACKAGE.txt",
+        "rust-i18n-support-4.2.4/SOURCE-NOTICES.txt"
+      ],
+      "source": "Cargo registry index.crates.io-1949cf8c6b5b557f/rust-i18n-support-4.2.4",
+      "same_declared_monorepo_revision": "5f3ea5ba03395f2f2908e3587e01788cfdfd3555",
+      "remaining": "No standalone subcrate file; exact-version monorepo-root LICENSE recovered from same declared VCS revision."
+    },
+    {
+      "name": "seahash",
+      "version": "4.1.0",
+      "declared_license": "MIT",
+      "selected_license": "MIT",
+      "build_relationship": "target",
+      "dependency_chain": "tiez-gpui -> gpui -> seahash",
+      "terms": "common/MIT-terms.txt",
+      "exact_version_files": [
+        "seahash-4.1.0/PACKAGE.txt",
+        "seahash-4.1.0/SOURCE-NOTICES.txt"
+      ],
+      "source": "Cargo registry index.crates.io-1949cf8c6b5b557f/seahash-4.1.0",
+      "same_declared_monorepo_revision": null,
+      "remaining": "Original project license and copyright notice not recovered; standard grant fragment is NOT a complete project-specific notice."
+    },
+    {
+      "name": "svg_fmt",
+      "version": "0.4.5",
+      "declared_license": "MIT/Apache-2.0",
+      "selected_license": "Apache-2.0",
+      "build_relationship": "target",
+      "dependency_chain": "tiez-gpui -> gpui -> etagere -> svg_fmt",
+      "terms": "common/Apache-2.0.txt",
+      "exact_version_files": [
+        "svg_fmt-0.4.5/PACKAGE.txt",
+        "svg_fmt-0.4.5/SOURCE-NOTICES.txt"
+      ],
+      "source": "Cargo registry index.crates.io-1949cf8c6b5b557f/svg_fmt-0.4.5",
+      "same_declared_monorepo_revision": null,
+      "remaining": "Project-root license/NOTICE absent; exact-version author metadata retained without inventing copyright years."
+    },
+    {
+      "name": "taffy",
+      "version": "0.16.1",
+      "declared_license": "MIT",
+      "selected_license": "MIT",
+      "build_relationship": "target",
+      "dependency_chain": "tiez-gpui -> gpui -> taffy",
+      "terms": "common/MIT-terms.txt",
+      "exact_version_files": [
+        "taffy-0.16.1/PACKAGE.txt",
+        "taffy-0.16.1/SOURCE-NOTICES.txt"
+      ],
+      "source": "Cargo registry index.crates.io-1949cf8c6b5b557f/taffy-0.16.1",
+      "same_declared_monorepo_revision": null,
+      "remaining": "Original project license and copyright notice not recovered; standard grant fragment is NOT a complete project-specific notice."
+    }
+  ]
+}

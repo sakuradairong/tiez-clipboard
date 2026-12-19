@@ -1,0 +1,23 @@
+[package]
+edition = "2024"
+rust-version = "1.85"
+name = "accesskit_consumer"
+version = "0.38.0"
+authors = ["The AccessKit contributors"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "AccessKit consumer library (internal)"
+readme = "README.md"
+keywords = [
+    "gui",
+    "ui",
+    "accessibility",
+]
+categories = ["gui"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/AccessKit/accesskit"
+resolver = "2"

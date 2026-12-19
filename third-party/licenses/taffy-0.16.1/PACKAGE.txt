@@ -1,0 +1,34 @@
+[package]
+edition = "2024"
+rust-version = "1.85"
+name = "taffy"
+version = "0.16.1"
+authors = [
+    "Alice Cecile <alice.i.cecile@gmail.com>",
+    "Johnathan Kelley <jkelleyrtp@gmail.com>",
+    "Nico Burns <nico@nicoburns.com>",
+]
+build = false
+include = [
+    "src/**/*",
+    "examples/**/*",
+    "Cargo.toml",
+    "README.md",
+]
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "A flexible UI layout library "
+readme = "README.md"
+keywords = [
+    "cross-platform",
+    "layout",
+    "flexbox",
+    "css-grid",
+    "grid",
+]
+categories = ["gui"]
+license = "MIT"
+repository = "https://github.com/DioxusLabs/taffy"

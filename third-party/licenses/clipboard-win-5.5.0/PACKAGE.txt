@@ -1,0 +1,27 @@
+[package]
+edition = "2018"
+name = "clipboard-win"
+version = "5.5.0"
+authors = ["Douman <douman@gmx.se>"]
+build = false
+include = [
+    "**/*.rs",
+    "Cargo.toml",
+    "README.md",
+]
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Provides simple way to interact with Windows clipboard."
+documentation = "https://docs.rs/crate/clipboard-win"
+readme = "README.md"
+keywords = [
+    "Windows",
+    "winapi",
+    "clipboard",
+]
+categories = ["os::windows-apis"]
+license = "BSL-1.0"
+repository = "https://github.com/DoumanAsh/clipboard-win"

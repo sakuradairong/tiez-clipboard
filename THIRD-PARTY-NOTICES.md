@@ -12,6 +12,20 @@ It can include build-time dependencies; it is not a claim that every listed crat
 is linked into the executable. Before external distribution, review entries whose
 upstream crate lacks license text and supply any required notices and source offers.
 
+The fourteen previously flagged exact versions now have reviewed local supplements
+in `third-party/licenses/catalog.json`. Their standard terms, original published
+author metadata, and available source copyright/license comments are included in
+`DEPENDENCY-LICENSES.txt`; the catalog is installed as `LICENSE-PROVENANCE.json`.
+The rust-i18n macro/support pair uses its original same-version monorepo-root MIT
+license, including the Longbridge copyright. Nine dual-licensed packages select
+their offered Apache-2.0 branch with locally sourced standard legal text; Boost
+terms and the binary exception accompany clipboard-win. Common MIT terms alone
+do not fill the missing SeaHash/Taffy project notices. AccessKit's referenced
+Chromium license and other unavailable original root/NOTICE evidence remain open.
+See the [local provenance notes](third-party/licenses/README.md) and
+[follow-up report](docs/stage4-license-session-followup.md). No missing year,
+copyright holder or project-specific license text has been invented.
+
 Key libraries include GPUI (Apache-2.0), gpui-component (Apache-2.0), SQLite and its
 Rust bindings, Windows bindings, image codecs, OCR/QR libraries and the established
 Minisign verifier. Their licenses are independent of TieZ's license. GPUI asset
