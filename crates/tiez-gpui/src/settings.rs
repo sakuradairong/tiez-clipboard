@@ -15,7 +15,7 @@ use gpui::{
 use gpui_component::{ActiveTheme, Sizable as _, h_flex, input::Input, input::InputState, v_flex};
 
 
-use crate::ops::{OpReply, OpRequest};
+use crate::ops::{BackupAction, OpReply, OpRequest};
 use crate::theme;
 use crate::ui;
 
@@ -188,7 +188,18 @@ pub struct SettingsConfig {
 }
 
 #[derive(Clone, Copy, PartialEq)]
-enum Section { General, Clipboard, Appearance, About }
+enum Section { General, Clipboard, Appearance, Mqtt, Ai, DefaultApps, Data, Advanced, About }
+
+/// Defaults are taken from database::seed_defaults. Only settings actively
+/// owned by this host are reset; connection details and user assets survive.
+pub const INITIAL_PREFERENCES: [(&str, &str); 7] = [
+    ("app.persistent", "false"), ("app.deduplicate", "true"),
+    ("app.delete_after_paste", "false"), ("app.move_to_top_after_paste", "true"),
+    ("app.capture_files", "false"), ("app.capture_rich_text", "false"),
+    ("app.silent_start", "true"),
+];
+
+pub fn initial_appearance() -> HashMap<String, String> { profile_to_settings(&serde_json::Value::Null) }
 
 pub struct SettingsModel {
     desktop_ui: smol::channel::Sender<crate::UiMsg>,
@@ -204,6 +215,11 @@ pub struct SettingsModel {
     accent_input: Entity<InputState>,
     /// Name input for saving the current look as an appearance preset.
     preset_input: Entity<InputState>,
+    backup_input: Entity<InputState>,
+    confirm_reset: bool,
+    reset_pending: bool,
+    backup_pending: bool,
+    restore_candidate: Option<tiez_core::services::backup::BackupInfo>,
     /// Transient feedback line (save/apply results, validation problems).
     pub hint: Option<String>,
 }
@@ -220,6 +236,7 @@ impl SettingsModel {
         });
         let preset_input =
             cx.new(|cx| InputState::new(window, cx).placeholder("输入预设名称"));
+        let backup_input = cx.new(|cx| InputState::new(window, cx).placeholder("备份文件完整路径（.tiez-backup）"));
         let this = Self {
             desktop_ui: config.desktop_ui,
             writes_enabled: config.writes_enabled,
@@ -231,6 +248,8 @@ impl SettingsModel {
             section: None,
             accent_input,
             preset_input,
+            backup_input, confirm_reset: false, reset_pending: false,
+            backup_pending: false, restore_candidate: None,
             hint: None,
         };
         this.focus_handle.focus(window, cx);
@@ -265,7 +284,7 @@ impl SettingsModel {
     /// Persist one value. Optimistic: `vals` updates now, the core confirms
     /// via `SettingsChanged` → panel `GetSettings` → forwarded snapshot.
     pub fn set_key(&mut self, key: &str, value: String, cx: &mut Context<Self>) {
-        if !self.writes_enabled.load(Ordering::SeqCst) { return; }
+        if self.reset_pending || !self.writes_enabled.load(Ordering::SeqCst) { return; }
         if self.vals.get(key).is_some_and(|v| v == &value) {
             return;
         }
@@ -289,7 +308,7 @@ impl SettingsModel {
         settings: HashMap<String, String>,
         cx: &mut Context<Self>,
     ) {
-        if !self.writes_enabled.load(Ordering::SeqCst) { return; }
+        if self.reset_pending || !self.writes_enabled.load(Ordering::SeqCst) { return; }
         let _ = self.ops_tx.send(OpRequest::SaveAppearance { settings });
         cx.notify();
     }
@@ -467,6 +486,24 @@ impl SettingsModel {
 
     pub fn on_op_reply(&mut self, reply: &OpReply, cx: &mut Context<Self>) {
         match reply {
+            OpReply::PreferencesReset { error } => {
+                self.reset_pending = false;
+                self.hint = Some(match error { Some(e) => format!("部分设置可能已恢复，未全部完成：{e}"), None => "已恢复本机常规、剪贴板与界面初始设置。历史、凭据、连接配置及外观预设均保留。".into() });
+                let _ = self.ops_tx.send(OpRequest::GetSettings);
+                cx.notify();
+            }
+            OpReply::BackupDone { action, result } => {
+                self.backup_pending = false;
+                match result {
+                    Ok(info) => match action {
+                        BackupAction::Inspect => { self.restore_candidate = Some(info.clone()); self.hint = None; }
+                        BackupAction::Create => self.hint = Some(format!("备份已保存：{}（{} 条记录）", info.path, info.entry_count)),
+                        BackupAction::Restore => { self.restore_candidate = None; self.hint = Some("已安排恢复。请从托盘正常退出，再手动启动；下次启动会替换当前数据并保留回滚副本。".into()); }
+                    },
+                    Err(e) => { self.restore_candidate = None; self.hint = Some(format!("备份操作失败：{e}")); }
+                }
+                cx.notify();
+            }
             OpReply::Settings(map) => {
                 self.vals = map.clone();
                 cx.notify();
@@ -494,10 +531,12 @@ impl SettingsModel {
     }
 
     pub fn title(&self) -> &'static str {
-        match self.section { None => "设置", Some(Section::Appearance) => "界面设置", Some(Section::General) => "常规设置", Some(Section::Clipboard) => "剪贴板设置", Some(Section::About) => "关于与快捷键" }
+        match self.section { None => "设置", Some(Section::Appearance) => "界面设置", Some(Section::General) => "常规设置", Some(Section::Clipboard) => "剪贴板设置", Some(Section::About) => "关于与快捷键", Some(Section::Mqtt) => "验证码同步（MQTT）", Some(Section::Ai) => "AI 助手设置", Some(Section::DefaultApps) => "默认打开程序", Some(Section::Data) => "数据管理", Some(Section::Advanced) => "高级设置" }
     }
 
     pub fn go_back(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.confirm_reset { self.confirm_reset = false; cx.notify(); return true; }
+        if self.restore_candidate.take().is_some() { cx.notify(); return true; }
         if self.section.take().is_some() { cx.notify(); true } else { false }
     }
 
@@ -523,36 +562,48 @@ impl Render for SettingsModel {
             .bg(cx.theme().background)
             .text_color(cx.theme().foreground)
             .overflow_y_scroll()
-            .px_3()
-            .py_3()
-            .gap_2();
+            .px_2()
+            .py_5()
+            .gap(px(10.));
 
         if self.section.is_none() {
+            if self.confirm_reset {
+                return root.child(section_title("恢复初始设置？"))
+                    .child(div().text_size(px(12.)).child("恢复本机常规、剪贴板采集与界面偏好。不会删除历史、标签、收藏、外观预设、连接配置或任何凭据；不会修改开机启动等系统设置。"))
+                    .child(nav_card("reset-cancel", "取消", "", cx.listener(|m, _, _, cx| { m.confirm_reset = false; cx.notify(); }), cx))
+                    .child(nav_card("reset-confirm", "确认恢复", "", cx.listener(|m, _, _, cx| {
+                        if m.reset_pending || !m.writes_enabled.load(Ordering::SeqCst) { return; }
+                        m.confirm_reset = false;
+                        m.reset_pending = m.ops_tx.send(OpRequest::ResetPreferences).is_ok();
+                        m.hint = Some(if m.reset_pending { "正在恢复设置…".into() } else { "恢复失败：设置工作线程已停止".into() });
+                        cx.notify();
+                    }), cx));
+            }
             for (id, title, detail, section) in [
-                ("nav-general", "常规设置", "保存与启动习惯", Section::General),
-                ("nav-clipboard", "剪贴板设置", "采集、去重与粘贴", Section::Clipboard),
-                ("nav-appearance", "界面设置", "主题、字号与个人预设", Section::Appearance),
+                ("nav-general", "常规设置", "", Section::General),
+                ("nav-clipboard", "剪贴板设置", "", Section::Clipboard),
+                ("nav-appearance", "界面设置", "", Section::Appearance),
+                ("nav-mqtt", "验证码同步（MQTT）", "", Section::Mqtt),
             ] {
                 root = root.child(nav_card(id, title, detail, cx.listener(move |m, _, _, cx| { m.section = Some(section); cx.notify(); }), cx));
             }
-            for (id, title, detail, lane) in [
-                ("nav-cloud", "云端同步", "WebDAV 与同步范围", crate::extensions::Lane::Cloud),
-                ("nav-transfer", "局域网文件传输", "接收服务与设备互传", crate::extensions::Lane::Transfer),
-                ("nav-emoji", "表情与收藏", "字符表情与本地收藏", crate::extensions::Lane::Emoji),
+            root = root.child(self.lane_card("nav-cloud", "云端同步  Beta", crate::extensions::Lane::Cloud, cx))
+                .child(nav_card("nav-ai", "AI 助手设置", "", cx.listener(|m, _, _, cx| { m.section = Some(Section::Ai); m.hint = None; cx.notify(); }), cx))
+                .child(self.lane_card("nav-transfer", "局域网文件传输", crate::extensions::Lane::Transfer, cx));
+            for (id, title, detail, section) in [
+                ("nav-apps", "默认打开程序", "", Section::DefaultApps),
+                ("nav-data", "数据管理", "", Section::Data),
+                ("nav-advanced", "高级设置", "应用策略、技术信息记录、正则替换清洗的迁移情况", Section::Advanced),
             ] {
-                root = root.child(nav_card(id, title, detail, cx.listener(move |m, _, _, _| {
-                    let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenExtension(lane)));
-                }), cx));
+                root = root.child(nav_card(id, title, detail, cx.listener(move |m, _, _, cx| { m.section = Some(section); m.hint = None; cx.notify(); }), cx));
             }
-            root = root.child(nav_card("nav-desktop", "桌面与更新", "托盘、开机启动与通知", cx.listener(|m, _, _, _| {
-                let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenDesktopSettings));
-            }), cx));
-            root = root.child(nav_card("nav-about", "关于与快捷键", "版本、操作帮助与数据位置", cx.listener(|m, _, _, cx| { m.section = Some(Section::About); cx.notify(); }), cx));
-            root = root.child(nav_card("nav-feedback", "问题反馈", "打开项目问题页面", cx.listener(|m, _, _, _| {
-                let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenFeedback));
-            }), cx));
-            root = root.child(div().pt_3().text_center().text_size(px(11.)).text_color(cx.theme().muted_foreground)
-                .child(SharedString::from(format!("TieZ GPUI v{}", env!("CARGO_PKG_VERSION")))));
+            root = root.child(h_flex().justify_center().gap_3().pt_3()
+                .child(footer_button("nav-feedback", "feedback", "问题反馈", cx.listener(|m, _, _, _| { let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenFeedback)); }), cx))
+                .child(footer_button("nav-reset", "reset", "恢复初始设置", cx.listener(|m, _, _, cx| { if !m.reset_pending { m.confirm_reset = true; cx.notify(); } }), cx)))
+                .child(div().pt_3().text_center().text_size(px(11.)).text_color(cx.theme().muted_foreground)
+                    .child(SharedString::from(format!("TieZ v{}", env!("CARGO_PKG_VERSION")))))
+                .child(nav_card("nav-about", "关于与快捷键", "", cx.listener(|m, _, _, cx| { m.section = Some(Section::About); cx.notify(); }), cx));
+            if let Some(hint) = &self.hint { root = root.child(div().text_size(px(11.)).child(SharedString::from(hint.clone()))); }
             return root;
         }
         if self.section == Some(Section::Appearance) {
@@ -643,9 +694,59 @@ impl Render for SettingsModel {
             );
         }
         if self.section == Some(Section::General) {
-            root = root.child(nav_card("settings-desktop", "桌面与更新", "托盘、启动和通知", cx.listener(|m, _, _, _| {
+            root = root.child(nav_card("settings-desktop", "桌面与更新", "", cx.listener(|m, _, _, _| {
                 let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenDesktopSettings));
             }), cx));
+        }
+        if self.section == Some(Section::Mqtt) {
+            root = root.child(section_title("验证码同步（MQTT）"))
+                .child(div().text_size(px(12.)).child("此 GPUI 版本尚未迁移 MQTT 连接、订阅和验证码通知。原连接配置已保留；这里不提供无法生效的开关。"));
+        }
+        if self.section == Some(Section::Ai) {
+            root = root.child(section_title("AI 助手设置"))
+                .child(div().text_size(px(12.)).child("此 GPUI 版本尚未迁移 AI 模型配置、任务处理、翻译和润色。原配置已保留。图片文字识别仍可使用本机 OCR。"))
+                .child(self.lane_card("ai-ocr", "图片文字识别", crate::extensions::Lane::Ocr, cx));
+        }
+        if self.section == Some(Section::DefaultApps) {
+            root = root.child(section_title("默认打开程序"))
+                .child(div().text_size(px(12.)).child("自定义程序选择器与按类型打开功能尚未迁移。原程序映射已保留；当前可用条目详情、复制和粘贴。"));
+        }
+        if self.section == Some(Section::Data) {
+            root = root.child(section_title("数据位置"))
+                .child(div().text_size(px(11.)).child(SharedString::from(self.data_dir.replace('\\', "\\\u{200b}"))))
+                .child(section_title("备份与恢复"))
+                .child(div().text_size(px(12.)).child("填写完整备份文件路径。创建备份使用新文件名；恢复会在下次启动替换当前数据，先保留自己的备份。备份可能包含私人记录，请妥善保存。"))
+                .child(div().occlude().capture_any_mouse_down(cx.listener(|_, e: &gpui::MouseDownEvent, window, _| {
+                    #[cfg(windows)]
+                    if e.button == gpui::MouseButton::Left {
+                        if let Some(hwnd) = crate::model::hwnd_of(window) { crate::win32::activate_panel(crate::win32::HWND(hwnd as *mut _)); }
+                    }
+                })).child(Input::new(&self.backup_input).small()));
+            if self.backup_pending {
+                root = root.child(div().text_size(px(12.)).child("正在处理备份，请稍候…"));
+            } else if let Some(info) = self.restore_candidate.clone() {
+                root = root.child(div().text_size(px(12.)).child(SharedString::from(format!("待恢复：{}\n{} 条记录，{} 个文件，{} 字节。此操作替换下次启动时的当前数据，不能与恢复初始设置混淆。", info.path, info.entry_count, info.file_count, info.total_bytes))))
+                    .child(nav_card("restore-cancel", "取消恢复", "", cx.listener(|m, _, _, cx| { m.restore_candidate = None; cx.notify(); }), cx))
+                    .child(nav_card("restore-confirm", "确认安排恢复", "", cx.listener(|m, _, _, cx| {
+                        if let Some(info) = m.restore_candidate.take() { m.post_backup(info.path, BackupAction::Restore, cx); }
+                    }), cx));
+            } else {
+                root = root.child(nav_card("backup-create", "创建备份", "", cx.listener(|m, _, _, cx| {
+                    let path = m.backup_input.read(cx).value().trim().to_string(); m.post_backup(path, BackupAction::Create, cx);
+                }), cx))
+                .child(nav_card("backup-inspect", "读取备份信息并准备恢复", "", cx.listener(|m, _, _, cx| {
+                    let path = m.backup_input.read(cx).value().trim().to_string(); m.post_backup(path, BackupAction::Inspect, cx);
+                }), cx));
+            }
+            root = root.child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).child("数据目录迁移、JSON 导入导出和旧版完整数据工具尚未迁移。"));
+        }
+        if self.section == Some(Section::Advanced) {
+            root = root.child(section_title("高级设置"))
+                .child(self.render_toggle_row("app.privacy_protection", "采集时保护敏感内容", self.val_bool("app.privacy_protection"), cx))
+                .child(div().text_size(px(12.)).child("沿用 Core 已有隐私采集规则；不会改写已保存的历史。应用独立策略、技术信息记录、自定义正则清洗编辑器尚未迁移，原设置保留。"))
+                .child(self.lane_card("advanced-emoji", "表情与收藏", crate::extensions::Lane::Emoji, cx))
+                .child(nav_card("advanced-desktop", "桌面与更新", "", cx.listener(|m, _, _, _| { let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenDesktopSettings)); }), cx))
+                .child(nav_card("advanced-about", "关于与快捷键", "", cx.listener(|m, _, _, cx| { m.section = Some(Section::About); cx.notify(); }), cx));
         }
         if self.section == Some(Section::About) {
             root = root.child(section_title("关于 TieZ"))
@@ -662,6 +763,22 @@ impl Render for SettingsModel {
 }
 
 impl SettingsModel {
+    fn lane_card(&self, id: &'static str, title: &'static str, lane: crate::extensions::Lane, cx: &Context<Self>) -> AnyElement {
+        nav_card(id, title, "", cx.listener(move |m, _, _, _| { let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenExtension(lane))); }), cx)
+    }
+
+    fn post_backup(&mut self, path: String, action: BackupAction, cx: &mut Context<Self>) {
+        if self.backup_pending || !self.writes_enabled.load(Ordering::SeqCst) { return; }
+        let file = std::path::Path::new(&path);
+        if !file.is_absolute() || file.extension().is_none_or(|ext| ext != "tiez-backup") {
+            self.hint = Some("请填写以 .tiez-backup 结尾的完整绝对路径".into()); cx.notify(); return;
+        }
+        self.hint = None;
+        self.backup_pending = self.ops_tx.send(OpRequest::Backup { path, action }).is_ok();
+        if !self.backup_pending { self.hint = Some("备份失败：设置工作线程已停止".into()); }
+        cx.notify();
+    }
+
     fn render_theme_picker(&self, cx: &mut Context<Self>) -> gpui::Div {
         let accent = cx.theme().accent;
         let current = self.theme_id();
@@ -1265,12 +1382,22 @@ fn section_title(title: &'static str) -> AnyElement {
 fn nav_card(id: &'static str, title: &'static str, detail: &'static str,
     listener: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
     cx: &Context<SettingsModel>) -> AnyElement {
-    ui::keyboard_button(h_flex().id(id).w_full().flex_none().min_h(px(52.)).px_3().py_2().gap_2()
-        .items_center().rounded(px(11.)).bg(cx.theme().secondary)
+    ui::keyboard_button(h_flex().id(id).w_full().flex_none().min_h(px(if detail.is_empty() { 44. } else { 78. })).px_3().py_2().gap_2()
+        .items_center().rounded(px(10.)).bg(cx.theme().secondary)
         .border_1().border_color(cx.theme().border.opacity(0.5)).occlude().cursor_pointer()
         .hover(|s| s.bg(cx.theme().secondary_hover)), cx.theme().accent, listener)
         .child(v_flex().flex_1().min_w_0().gap_1()
             .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
-            .child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).child(detail)))
+            .when(!detail.is_empty(), |d| d.child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).child(detail))))
         .child(div().flex_none().child("›")).into_any_element()
+}
+
+fn footer_button(id: &'static str, icon: &'static str, title: &'static str,
+    listener: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+    cx: &Context<SettingsModel>) -> AnyElement {
+    ui::keyboard_button(h_flex().id(id).flex_none().h(px(40.)).px_3().gap_2().items_center().occlude()
+        .rounded(px(10.)).bg(cx.theme().secondary).border_1().border_color(cx.theme().border.opacity(0.5)).cursor_pointer()
+        .hover(|s| s.bg(cx.theme().secondary_hover)), cx.theme().accent, listener)
+        .child(gpui::svg().path(SharedString::from(format!("ui/{icon}.svg"))).size(px(16.)).text_color(cx.theme().foreground))
+        .child(div().text_size(px(12.)).child(title)).into_any_element()
 }

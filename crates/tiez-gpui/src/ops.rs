@@ -46,9 +46,16 @@ pub enum OpRequest {
     /// Full paste closed loop via `core.copy_entry(entry, true, rich)`.
     /// Must run on the Tokio runtime (core sleeps with tokio::time).
     PasteEntry { entry: ClipboardEntry, rich: bool },
+    ManageTag { old: Option<String>, name: String },
+    DeleteTag { name: String },
+    ResetPreferences,
+    Backup { path: String, action: BackupAction },
     /// Stage 3C extension work. UI requests still serialize on this thread.
     Ext(crate::extensions::Request),
 }
+
+#[derive(Debug, Clone, Copy)]
+pub enum BackupAction { Create, Inspect, Restore }
 
 #[derive(Debug)]
 pub enum OpReply {
@@ -87,11 +94,22 @@ pub enum OpReply {
     AppearanceSaved { error: Option<String> },
     Injected { kind: &'static str, error: Option<String> },
     PasteDone { entry_id: i64, rich: bool, error: Option<String> },
+    TagManaged { error: Option<String> },
+    PreferencesReset { error: Option<String> },
+    BackupDone { action: BackupAction, result: Result<tiez_core::services::backup::BackupInfo, String> },
     Ext(crate::extensions::Reply),
 }
 
 fn err_string(e: &tiez_core::error::AppError) -> String {
     format!("{e:?}")
+}
+
+fn save_preference(core: &Core, key: String, value: String) -> Result<(), String> {
+    if key == "app.deduplicate" {
+        tiez_core::services::settings::set_deduplication(&core.settings, &core.db, value == "true").map_err(|e| e.to_string())
+    } else {
+        core.save_setting(key, value).map_err(|e| e.to_string())
+    }
 }
 
 /// `get_all_tags_info` (AppError) + `get_colors` (String) have different
@@ -147,6 +165,46 @@ fn handle(
     requeue: &Sender<OpRequest>,
 ) -> OpReply {
     match req {
+        OpRequest::ManageTag { old, name } => {
+            let name = name.trim().to_string();
+            let result = if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
+                Err("标签名称应为 1–80 个字符，不能包含控制字符".into())
+            } else if let Some(old) = old {
+                tiez_core::services::history::rename_tag_globally(core, &core.db, &core.session, old, name).map_err(|e| e.to_string())
+            } else {
+                tiez_core::services::history::create_new_tag(&core.db, name).map_err(|e| e.to_string())
+            };
+            if result.is_ok() { core.host.publish(tiez_core::Event::ClipboardChanged); core.host.publish(tiez_core::Event::SyncRequested); }
+            OpReply::TagManaged { error: result.err() }
+        }
+        OpRequest::DeleteTag { name } => {
+            let result = tiez_core::services::history::delete_tag_from_all(&core.db, &core.session, &core.data_dir, name);
+            if result.is_ok() { core.host.publish(tiez_core::Event::ClipboardChanged); core.host.publish(tiez_core::Event::SyncRequested); }
+            OpReply::TagManaged { error: result.err().map(|e| e.to_string()) }
+        }
+        OpRequest::ResetPreferences => {
+            // Deliberate allowlist: never clear the settings table, credentials,
+            // network configuration, identity, user presets, history or OS state.
+            let appearance = crate::settings::initial_appearance();
+            let result = tiez_core::services::settings::save_appearance_settings(&core.db, appearance, |_| Ok(()))
+                .map_err(|e| e.to_string()).and_then(|_| {
+                    for (key, value) in crate::settings::INITIAL_PREFERENCES {
+                        save_preference(core, key.into(), value.into()).map_err(|e| format!("{key}: {e}"))?;
+                    }
+                    Ok(())
+                });
+            OpReply::PreferencesReset { error: result.err() }
+        }
+        OpRequest::Backup { path, action } => {
+            use tiez_core::services::backup;
+            let result = match action {
+                BackupAction::Create if std::path::Path::new(&path).exists() => Err("目标已存在，请使用新的文件名，避免覆盖原备份".into()),
+                BackupAction::Create => backup::create_backup(&core.db, &core.data_dir, path, env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string()),
+                BackupAction::Inspect => backup::inspect_backup(path).map_err(|e| e.to_string()),
+                BackupAction::Restore => backup::schedule_backup_restore(&core.data_dir, path).map_err(|e| e.to_string()),
+            };
+            OpReply::BackupDone { action, result }
+        }
         OpRequest::Shutdown { attempt, deadline } => {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             let error = if !crate::extensions::shutdown::is_current(attempt) || remaining.is_zero() {
@@ -237,9 +295,9 @@ fn handle(
         OpRequest::TagsInfo => {
             tags_info_reply(core)
         }
-        OpRequest::SaveSetting { key, value } => match core.save_setting(key.clone(), value.clone()) {
+        OpRequest::SaveSetting { key, value } => match save_preference(core, key.clone(), value.clone()) {
             Ok(()) => OpReply::SettingSaved { key, value, error: None },
-            Err(e) => OpReply::SettingSaved { key, value, error: Some(err_string(&e)) },
+            Err(e) => OpReply::SettingSaved { key, value, error: Some(e) },
         },
         OpRequest::GetSettings => {
             OpReply::Settings(tiez_core::services::settings::get_settings(&core.db).unwrap_or_default())

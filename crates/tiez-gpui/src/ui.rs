@@ -83,7 +83,7 @@ pub fn render_panel(
                 .child(render_category_bar(model, cx))
                 .child(render_pinned_toggle(model, cx)))
             .child(render_main_column(model, window, cx))
-            .child(render_footer(model, cx)))
+            .when(model.status_hint.as_ref().is_some_and(|s| ["失败", "异常", "不可用", "未全部", "不能", "无法", "错误"].iter().any(|word| s.contains(word))), |root| root.child(render_footer(model, cx))))
         .child(render_menu(model, cx))
         .child(render_overlay(model, cx))
         .child(crate::desktop::render(model, cx))
@@ -110,7 +110,7 @@ fn render_header(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
             Some(crate::extensions::Lane::Ocr) => "图片识别",
             None => "TieZ",
         }};
-    h_flex().w_full().flex_none().h(px(38.)).px_3().gap_1().items_center()
+    h_flex().w_full().flex_none().h(px(38.)).px_3().gap(px(2.)).items_center()
         .when(settings_open || subpage, |row| row.child(icon_button("settings-back", "back", "返回", muted, cx.listener(|m, _, w, cx| {
             if m.settings_open { m.settings_back(w, cx); } else { m.on_dismiss(&crate::model::DismissPanel, w, cx); }
         }))))
@@ -119,7 +119,9 @@ fn render_header(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
             .text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
         .child(icon_button("pin-mode", "pin", "钉住窗口 · Alt+Shift+N", if model.pinned_mode { accent } else { muted }, cx.listener(|m, _, w, cx| m.on_toggle_pin_mode(&crate::model::TogglePinModeAct, w, cx))))
         .when(!settings_open && !subpage, |row| row
-            .child(icon_button("tools", "more", "工具与快捷键", muted, cx.listener(|m, _, _, cx| { m.tools_open = !m.tools_open; m.action_menu = None; cx.notify(); })))
+            .child(icon_button("clear-history", "trash", "清空历史（保留置顶与标签） · Ctrl+Shift+Del", muted, cx.listener(|m, _, w, cx| m.on_request_clear_history(&crate::model::RequestClearHistoryAct, w, cx))))
+            .child(icon_button("tags", "tag", "标签管理", muted, cx.listener(|m, _, w, cx| m.open_tag_manager(w, cx))))
+            .child(icon_button("emoji", "smile", "表情与收藏", muted, cx.listener(|m, _, _, cx| { m.extensions_from_settings = false; m.toggle_lane(crate::extensions::Lane::Emoji, cx); })))
             .child(icon_button("settings", "settings", "设置 · Alt+S", muted, cx.listener(|m, _, w, cx| m.on_open_settings(&crate::model::OpenSettingsAct, w, cx)))))
         .child(icon_button("panel-close", "close", "隐藏面板 · Esc", muted, cx.listener(|m, _, _, cx| m.hide_panel(cx))))
 }
@@ -133,30 +135,51 @@ fn render_search_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Di
             .capture_any_mouse_down(cx.listener(|m, event: &gpui::MouseDownEvent, _, cx| {
                 if event.button == gpui::MouseButton::Left { m.activate_for_input(cx); }
             }))
-            .child(Input::new(&input).small()))
+            .child(h_flex().w_full().items_center().gap_1()
+                .child(gpui::svg().path("ui/search.svg").size(px(14.)).text_color(theme.muted_foreground))
+                .when(model.tag_only, |row| row.child(div().flex_none().text_size(px(10.)).text_color(theme.accent).child("仅标签")))
+                .child(Input::new(&input).small().flex_1().min_w_0())))
         .when(!model.query.is_empty(), |row| row.child(icon_button("search-clear", "close", "清空搜索", theme.muted_foreground, cx.listener(|m, _, w, cx| m.clear_search(w, cx)))))
 }
 
 fn render_pinned_toggle(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> impl IntoElement {
     let count = model.entries.iter().filter(|e| e.is_pinned).count();
-    let text = format!("置顶  {}  ·  {}", count, if model.pinned_collapsed { "展开" } else { "收起" });
-    h_flex().id("pinned-group").w_full().flex_none().px_3().h(px(26.)).items_center()
+    let color = cx.theme().muted_foreground;
+    keyboard_button(h_flex().id("pinned-group").w_full().flex_none().px_3().h(px(26.)).gap_1().items_center()
         .cursor_pointer().text_size(px(11.)).text_color(cx.theme().muted_foreground)
-        .hover(|s| s.bg(cx.theme().secondary.opacity(0.5)))
-        .on_mouse_down(gpui::MouseButton::Left, cx.listener(|m, _, _, cx| {
+        .border_1().border_color(color.opacity(0.0))
+        .hover(|s| s.bg(cx.theme().secondary.opacity(0.5))), cx.theme().accent,
+        cx.listener(|m, _, _, cx| {
             m.pinned_collapsed = !m.pinned_collapsed; m.recompute_filtered(cx); cx.notify();
-        })).child(SharedString::from(text))
+        }))
+        .child(gpui::svg().path(if model.pinned_collapsed { "ui/chevron-right.svg" } else { "ui/chevron-down.svg" }).size(px(12.)).text_color(color))
+        .child("置顶")
+        .child(div().px_1().rounded_full().bg(cx.theme().accent.opacity(0.16)).text_color(cx.theme().accent).text_size(px(9.)).child(SharedString::from(count.to_string())))
 }
 
 pub(crate) fn icon_button(id: &'static str, icon: &'static str, label: &'static str, color: Hsla,
     listener: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static) -> AnyElement {
     keyboard_button(div().id(id).flex_none().size(px(26.)).flex().items_center().justify_center()
-        .rounded(px(6.)).text_color(color).cursor_pointer()
+        .rounded(px(6.)).bg(color.opacity(0.06)).text_color(color).cursor_pointer()
         .border_1().border_color(color.opacity(0.0))
         .hover(|s| s.bg(color.opacity(0.13)))
         .tooltip(move |window, cx| gpui_component::tooltip::Tooltip::new(label).build(window, cx)), color, listener)
         .child(gpui::svg().path(SharedString::from(format!("ui/{icon}.svg"))).size(px(15.)).text_color(color))
         .into_any_element()
+}
+
+fn card_button(id: &'static str, icon: &'static str, label: &'static str, color: Hsla,
+    listener: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static) -> AnyElement {
+    keyboard_button(div().id(id).size(px(18.)).flex_none().flex().items_center().justify_center()
+        .rounded(px(4.)).border_1().border_color(color.opacity(0.0)).cursor_pointer()
+        .hover(|s| s.bg(color.opacity(0.15)))
+        .tooltip(move |w, cx| gpui_component::tooltip::Tooltip::new(label).build(w, cx)), color, listener)
+        .child(gpui::svg().path(SharedString::from(format!("ui/{icon}.svg"))).size(px(12.)).text_color(color)).into_any_element()
+}
+
+fn type_icon(kind: &str) -> &'static str {
+    match kind { "image" => "ui/image.svg", "url" => "ui/link.svg", "file" => "ui/file.svg",
+        "code" => "ui/code.svg", "video" => "ui/video.svg", _ => "ui/text.svg" }
 }
 
 /// All custom buttons share Tab focus, a visible focus ring and Enter/Space.
@@ -167,7 +190,16 @@ pub(crate) fn keyboard_button(
 ) -> gpui::Stateful<Div> {
     let listener = std::rc::Rc::new(listener);
     let keyboard = listener.clone();
+    let enter = listener.clone();
     element.focusable().focus_visible(|s| s.border_color(color))
+        // GPUI dispatches matching key bindings before raw on_key_down.
+        // Consume the panel's global Enter action at the focused button,
+        // otherwise it pastes the selected row before this callback runs.
+        .on_action(move |_: &crate::model::PasteSelected, window, cx| {
+            cx.stop_propagation(); window.prevent_default();
+            enter(&gpui::MouseDownEvent::default(), window, cx);
+        })
+        .on_action(|_: &crate::model::PasteSelectedPlain, _, cx| cx.stop_propagation())
         .on_key_down(move |ev, window, cx| {
             if ev.keystroke.key == "enter" || ev.keystroke.key == "space" {
                 cx.stop_propagation();
@@ -192,17 +224,27 @@ fn render_category_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> 
         .pb_2()
         .gap_1()
         .overflow_x_scroll()
+        .track_scroll(&model.category_scroll)
+        .on_scroll(cx.listener(|m, event: &gpui::ScrollEvent, _, cx| {
+            let delta = event.delta.pixel_delta(px(20.));
+            if delta.x == px(0.) && delta.y != px(0.) {
+                let handle = &m.category_scroll;
+                let mut offset = handle.offset();
+                offset.x = (offset.x + delta.y).clamp(-handle.max_offset().x.max(px(0.)), px(0.));
+                handle.set_offset(offset); cx.stop_propagation(); cx.notify();
+            }
+        }))
         .flex_none();
 
     let categories = [
         Category::All,
         Category::Text,
-        Category::RichText,
         Category::Image,
+        Category::File,
         Category::Url,
         Category::Code,
-        Category::File,
         Category::Video,
+        Category::RichText,
         Category::Pinned,
     ];
     for category in categories {
@@ -210,24 +252,22 @@ fn render_category_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> 
         let c = category.clone();
         let label = category.label().to_string();
         row = row.child(
-            div()
+            keyboard_button(div()
                 .id(SharedString::from(format!("cat-{label}"))).flex_none()
                 .cursor_pointer()
                 .px_2()
                 .py_0p5()
-                .rounded(px(6.))
+                .rounded_full().border_1().border_color(theme.border.opacity(0.65))
                 .text_size(px(11.))
                 .when(active, |d| {
-                    d.text_color(accent)
-                        .bg(accent.opacity(0.16))
+                    d.text_color(rgb(0x08111e))
+                        .bg(accent)
                         .font_weight(gpui::FontWeight::SEMIBOLD)
                 })
                 .when(!active, |d| d.text_color(muted))
-                .hover(|s| s.bg(accent.opacity(0.12)))
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
+                .hover(|s| s.bg(accent.opacity(0.25))), accent,
                     cx.listener(move |this, _ev, _window, cx| {
-                        this.set_category(c.clone(), cx);
+                        this.set_category(if this.category == c { Category::All } else { c.clone() }, cx);
                     }),
                 )
                 .child(SharedString::from(label)),
@@ -242,7 +282,7 @@ fn render_category_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> 
         let color = tag_color(&model.tag_colors, &tag, accent);
         let tag_for_listener = tag.clone();
         row = row.child(
-            div()
+            keyboard_button(div()
                 .id(SharedString::from(format!("tag-{tag}"))).flex_none()
                 .cursor_pointer()
                 .px_2()
@@ -259,9 +299,7 @@ fn render_category_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> 
                 .when(!active, |d| {
                     d.border_1().border_color(color.opacity(0.4))
                 })
-                .hover(|s| s.bg(color.opacity(0.14)))
-                .on_mouse_down(
-                    gpui::MouseButton::Left,
+                .hover(|s| s.bg(color.opacity(0.14))), accent,
                     cx.listener(move |this, _ev, _window, cx| {
                         let t = tag_for_listener.clone();
                         if matches!(&this.category, Category::Tag(cur) if *cur == t) {
@@ -283,6 +321,7 @@ fn render_list(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> impl Int
     let count = model.filtered.len();
 
     div().id("entry-list-viewport")
+        .window_control_area(gpui::WindowControlArea::Drag)
         .capture_any_mouse_up(cx.listener(|m, event: &gpui::MouseUpEvent, _, cx| {
             if event.button == gpui::MouseButton::Left { m.load_more_for_viewport(cx); }
         }))
@@ -292,7 +331,7 @@ fn render_list(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> impl Int
         .w_full().relative()
         .flex_1()
         .min_h_0()
-        .px_2()
+        .px_1()
         .py_1()
         .overflow_hidden()
         .child(
@@ -304,7 +343,7 @@ fn render_list(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> impl Int
         .when(count == 0, |d| {
             let empty = if model.loading { "加载中…" } else { if model.query.is_empty() { "还没有内容，复制文字或图片即可开始" } else { "没有找到内容，试试更短的关键词" } };
             d.child(
-                v_flex()
+                v_flex().id("empty-list-drag").window_control_area(gpui::WindowControlArea::Drag)
                     .absolute().inset_0().px_4()
                     .size_full()
                     .items_center()
@@ -363,19 +402,23 @@ fn render_card(model: &mut PanelModel, row: usize, cx: &mut Context<PanelModel>)
                 if let Some(current) = m.filtered.iter().position(|&i| m.entries[i].id == id) { m.hover_preview_started(current, cx); }
             } else { m.hover_preview_ended(cx); }
         }))
-        .child(v_flex().w_full().h_full().min_w_0().px_3().py_1().rounded(px(9.))
+        .child(v_flex().occlude().w_full().h_full().min_w_0().px_3().py_1().rounded(px(9.))
             .border_1().border_color(if selected { theme.accent.opacity(0.5) } else { theme.border.opacity(0.45) })
             .bg(if selected { theme.secondary_hover } else { theme.secondary })
             .hover(|s| s.bg(theme.secondary_hover))
             .child(h_flex().w_full().h(px(HEADER_HEIGHT)).flex_none().gap_1().items_center()
                 .when(pinned, |header| header.child(pin_grip(id, !model.pin_reorder_pending, cx)))
-                .child(div().flex_1().min_w_0().truncate().text_size(px(10.)).text_color(theme.muted_foreground)
-                    .child(SharedString::from(format!("{}  {}", type_name(&entry.content_type), short_source(&entry.source_app)))))
-                .child(icon_button("act-detail", "open", "查看详情 · Alt+D", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.on_open_detail(&crate::model::OpenDetailAct, w, cx); } })))
-                .child(icon_button("act-pin", "pin", "置顶 / 取消置顶 · Alt+P", if pinned { theme.accent } else { theme.muted_foreground }, cx.listener(move |m, _, w, cx| {
+                .child(gpui::svg().path(type_icon(&entry.content_type)).size(px(14.)).text_color(theme.muted_foreground))
+                .child(div().flex_1().min_w_0())
+                .when(matches!(entry.content_type.as_str(), "text" | "rich_text"), |row| row.child(card_button("act-plain", "copy", "纯文本粘贴 · Shift+Enter", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.paste_selected(false, w, cx); } }))))
+                .child(card_button("act-detail", "detail", "查看详情 · Alt+D", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.on_open_detail(&crate::model::OpenDetailAct, w, cx); } })))
+                .child(card_button("act-pin", "pin", "置顶 / 取消置顶 · Alt+P", if pinned { theme.accent } else { theme.muted_foreground }, cx.listener(move |m, _, w, cx| {
                     if m.select_entry(id) { m.on_pin_selected(&crate::model::PinSelectedAct, w, cx); }
                 })))
-                .child(icon_button("act-more", "more", "更多操作", theme.muted_foreground, cx.listener(move |m, _, _, cx| { if m.select_entry(id) { m.action_menu = Some(id); m.tools_open = false; cx.notify(); } })))
+                .child(card_button("act-tag", "tag", "管理条目标签 · Alt+G", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.on_tag_editor(&crate::model::TagEditorAct, w, cx); } })))
+                .when(is_image, |row| row.child(card_button("act-ocr", "scan", "识别图片文字", theme.muted_foreground, cx.listener(move |m, _, _, cx| { if m.select_entry(id) { m.recognize_selected(cx); } }))))
+                .child(card_button("act-delete", "close", "删除条目（需要确认） · Alt+X", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.on_delete_selected(&crate::model::DeleteSelectedAct, w, cx); } })))
+                .child(card_button("act-more", "more", "更多操作", theme.muted_foreground, cx.listener(move |m, _, _, cx| { if m.select_entry(id) { m.action_menu = Some(id); m.tools_open = false; cx.notify(); } })))
                 .child(div().flex_none().w(px(46.)).text_right().text_size(px(10.)).text_color(theme.muted_foreground).child(SharedString::from(relative_time(entry.timestamp)))))
             .child(div().h(px(4.)).flex_none())
             .child(body)
@@ -418,7 +461,7 @@ fn pin_grip(id: i64, enabled: bool, cx: &Context<PanelModel>) -> AnyElement {
 fn relative_time(ms: i64) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(ms);
     let minutes = now.saturating_sub(ms).max(0) / 60_000;
-    if minutes < 1 { "刚刚".into() } else if minutes < 60 { format!("{minutes}分钟前") }
+    if minutes < 1 { "<1分钟".into() } else if minutes < 60 { format!("{minutes}分钟前") }
     else if minutes < 1440 { format!("{}小时前", minutes / 60) } else { format!("{}天前", minutes / 1440) }
 }
 
@@ -466,13 +509,7 @@ fn menu_item(id: &'static str, label: &'static str, color: Hsla,
 fn render_footer(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
     let theme = cx.theme();
     let (border, secondary, muted) = (theme.border, theme.secondary, theme.muted_foreground);
-    let status = model.status_line();
-    let default_hint = if model.extensions.lane.is_some() {
-        "Enter 保存当前输入 · Esc 返回列表"
-    } else {
-        "↑↓ 选择 · Enter 粘贴 · 更多操作见 ..."
-    };
-    let hint = model.status_hint.clone().unwrap_or_else(|| default_hint.to_string());
+    let hint = model.status_hint.clone().unwrap_or_default();
 
     h_flex()
         .px_2()
@@ -484,8 +521,8 @@ fn render_footer(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
         .bg(secondary.opacity(0.35))
         .text_size(px(10.))
         .text_color(muted)
-        .child(div().id("footer-drag-status").window_control_area(gpui::WindowControlArea::Drag).flex_1().min_w_0().truncate().child(SharedString::from(status)))
-        .child(div().id("footer-drag-hint").window_control_area(gpui::WindowControlArea::Drag).flex_1().min_w_0().truncate().child(SharedString::from(hint)))
+        .child(div().flex_1().min_w_0().child(SharedString::from(hint)))
+        .child(icon_button("dismiss-error", "close", "关闭提示", muted, cx.listener(|m, _, _, cx| { m.status_hint = None; cx.notify(); })))
 
 }
 
@@ -499,6 +536,8 @@ fn render_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEl
         Overlay::Detail { .. } => render_detail_overlay(model, cx).into_any_element(),
         Overlay::TagEditor { .. } => render_tag_editor_overlay(model, cx).into_any_element(),
         Overlay::ConfirmClear => render_confirm_clear_overlay(model, cx).into_any_element(),
+        Overlay::ConfirmDelete { .. } => render_confirm_delete(model, cx),
+        Overlay::TagManager { .. } => render_tag_manager(model, cx),
     }
 }
 
@@ -511,6 +550,66 @@ fn overlay_backdrop(cx: &Context<PanelModel>) -> Div {
         .flex()
         .flex_col()
         .rounded(px(10.))
+}
+
+fn render_confirm_delete(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElement {
+    let Overlay::ConfirmDelete { entry_id } = model.overlay else { return div().into_any_element(); };
+    let protected = model.entries.iter().find(|e| e.id == entry_id).is_some_and(|e| e.is_pinned || !e.tags.is_empty());
+    overlay_backdrop(cx).justify_center().p_4().gap_3()
+        .child(div().text_size(px(14.)).child("删除这条记录？"))
+        .child(div().text_size(px(12.)).child(if protected { "这条记录已置顶或带标签。确认后将删除记录及其托管附件，无法撤销。" } else { "确认后将删除记录及其托管附件，无法撤销。" }))
+        .child(menu_item("delete-cancel", "取消 · Esc", cx.theme().accent, cx.listener(|m, _, _, cx| { m.overlay = Overlay::None; cx.notify(); })))
+        .child(menu_item("delete-confirm", "确认删除 · Enter", cx.theme().accent, cx.listener(|m, _, w, cx| m.on_paste_selected(&crate::model::PasteSelected, w, cx))))
+        .into_any_element()
+}
+
+fn render_tag_manager(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElement {
+    let Overlay::TagManager { input, editing, deleting } = &model.overlay else { return div().into_any_element(); };
+    let input = input.clone();
+    let editing = editing.clone();
+    let deleting = deleting.clone();
+    let accent = cx.theme().accent;
+    let mut root = overlay_backdrop(cx).p_3().gap_2()
+        .child(h_flex().items_center()
+            .child(div().id("tag-manager-title").flex_1().window_control_area(gpui::WindowControlArea::Drag).child("标签管理"))
+            .child(icon_button("tag-manager-close", "close", "返回 · Esc", accent, cx.listener(|m, _, _, cx| { m.overlay = Overlay::None; cx.notify(); }))));
+    if let Some(hint) = model.status_hint.as_ref().filter(|s| s.contains("失败")) { root = root.child(div().text_size(px(12.)).child(SharedString::from(hint.clone()))); }
+    if model.tag_operation_pending { return root.child(div().text_size(px(12.)).child("正在保存标签…")).into_any_element(); }
+    if let Some(name) = deleting {
+        return root.child(div().text_size(px(12.)).child(SharedString::from(format!("删除标签“{name}”也会删除带此标签的全部记录（含置顶记录）及托管附件，无法撤销。"))))
+            .child(menu_item("tag-delete-cancel", "取消删除", accent, cx.listener(|m, _, _, cx| { if let Overlay::TagManager { deleting, .. } = &mut m.overlay { *deleting = None; } cx.notify(); })))
+            .child(menu_item("tag-delete-confirm", "确认删除标签及记录 · Enter", accent, cx.listener(|m, _, w, cx| m.on_paste_selected(&crate::model::PasteSelected, w, cx))))
+            .into_any_element();
+    }
+    root = root.child(div().occlude().capture_any_mouse_down(cx.listener(|m, e: &gpui::MouseDownEvent, _, cx| { if e.button == gpui::MouseButton::Left { m.activate_for_input(cx); } }))
+            .child(Input::new(&input).small()))
+        .child(menu_item("tag-save", if editing.is_some() { "保存重命名 · Enter" } else { "新建标签 · Enter" }, accent, cx.listener(|m, _, w, cx| m.on_paste_selected(&crate::model::PasteSelected, w, cx))));
+    let mut items = v_flex().id("all-tags-scroll").flex_1().min_h_0().overflow_y_scroll().gap_1();
+    let mut tags: Vec<_> = model.tags_info.iter().collect();
+    tags.sort_by(|a, b| a.0.cmp(b.0));
+    if tags.is_empty() { items = items.child(div().text_size(px(12.)).child("还没有标签，可先新建一个。")); }
+    for (index, (name, count)) in tags.into_iter().enumerate() {
+        let filter = name.clone(); let rename = name.clone(); let delete = name.clone();
+        let input = input.clone();
+        let mut row = h_flex().id(SharedString::from(format!("manage-tag-{index}"))).items_center().gap_1()
+            .child(keyboard_button(div().id("tag-filter").flex_1().min_w_0().truncate().cursor_pointer().border_1().border_color(accent.opacity(0.0)), accent,
+                cx.listener(move |m, _, _, cx| { m.overlay = Overlay::None; m.set_category(Category::Tag(filter.clone()), cx); }))
+                .text_color(tag_color(&model.tag_colors, name, accent)).child(SharedString::from(format!("{name}  {count}"))))
+            .child(card_button("tag-rename", "edit", "重命名标签", accent, cx.listener(move |m, _, w, cx| {
+                if let Overlay::TagManager { editing, .. } = &mut m.overlay { *editing = Some(rename.clone()); }
+                input.update(cx, |s, cx| s.set_value(rename.clone(), w, cx)); cx.notify();
+            })))
+            .child(card_button("tag-delete", "trash", "删除标签及全部关联记录（需要确认）", accent, cx.listener(move |m, _, _, cx| {
+                if let Overlay::TagManager { deleting, .. } = &mut m.overlay { *deleting = Some(delete.clone()); } cx.notify();
+            })));
+        for (hex, value) in [(0x60a5fa, "#60a5fa"), (0xf472b6, "#f472b6"), (0x34d399, "#34d399")] {
+            let tag = name.clone();
+            row = row.child(keyboard_button(div().id(SharedString::from(format!("color-{hex}"))).size(px(14.)).rounded_full().bg(rgb(hex)).border_1().border_color(accent.opacity(0.0)).cursor_pointer(), accent,
+                cx.listener(move |m, _, _, _| { let _ = m.ops_tx.send(crate::ops::OpRequest::SetTagColor { tag: tag.clone(), color: value.into() }); })));
+        }
+        items = items.child(row);
+    }
+    root.child(items).into_any_element()
 }
 
 fn render_detail_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElement {
@@ -919,6 +1018,24 @@ pub struct UiAssets;
 impl gpui::AssetSource for UiAssets {
     fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
         let bytes: &[u8] = match path {
+            "ui/detail.svg" => include_bytes!("../../../assets/ui/detail.svg"),
+            "ui/trash.svg" => include_bytes!("../../../assets/ui/trash.svg"),
+            "ui/tag.svg" => include_bytes!("../../../assets/ui/tag.svg"),
+            "ui/smile.svg" => include_bytes!("../../../assets/ui/smile.svg"),
+            "ui/search.svg" => include_bytes!("../../../assets/ui/search.svg"),
+            "ui/copy.svg" => include_bytes!("../../../assets/ui/copy.svg"),
+            "ui/scan.svg" => include_bytes!("../../../assets/ui/scan.svg"),
+            "ui/text.svg" => include_bytes!("../../../assets/ui/text.svg"),
+            "ui/image.svg" => include_bytes!("../../../assets/ui/image.svg"),
+            "ui/link.svg" => include_bytes!("../../../assets/ui/link.svg"),
+            "ui/file.svg" => include_bytes!("../../../assets/ui/file.svg"),
+            "ui/code.svg" => include_bytes!("../../../assets/ui/code.svg"),
+            "ui/video.svg" => include_bytes!("../../../assets/ui/video.svg"),
+            "ui/edit.svg" => include_bytes!("../../../assets/ui/edit.svg"),
+            "ui/chevron-right.svg" => include_bytes!("../../../assets/ui/chevron-right.svg"),
+            "ui/chevron-down.svg" => include_bytes!("../../../assets/ui/chevron-down.svg"),
+            "ui/reset.svg" => include_bytes!("../../../assets/ui/reset.svg"),
+            "ui/feedback.svg" => include_bytes!("../../../assets/ui/feedback.svg"),
             "ui/grip.svg" => include_bytes!("../../../assets/ui/grip.svg"),
             "ui/pin.svg" => include_bytes!("../../../assets/ui/pin.svg"),
             "ui/more.svg" => include_bytes!("../../../assets/ui/more.svg"),
