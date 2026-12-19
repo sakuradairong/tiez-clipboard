@@ -204,6 +204,13 @@ pub struct PanelConfig {
     pub item_font_size: i32,
     /// `app.clipboard_tag_font_size` (8..=14).
     pub tag_font_size: i32,
+    /// `app.custom_background` (image file path; used only when the theme
+    /// supports a custom background).
+    pub custom_background: String,
+    /// `app.custom_background_opacity` (0..=100, default 45).
+    pub custom_background_opacity: i32,
+    /// `app.theme_customization` (accent color + corner radius).
+    pub customization: theme::Customization,
 }
 
 pub struct PanelModel {
@@ -251,6 +258,16 @@ pub struct PanelModel {
     pub compact_mode: bool,
     pub item_font_size: i32,
     pub tag_font_size: i32,
+    /// Raw `app.custom_background` path (kept even if unsupported so an
+    /// un-/re-supporting theme switch restores it like the old frontend).
+    pub custom_background: String,
+    pub custom_background_opacity: i32,
+    pub customization: theme::Customization,
+    /// Decoded custom background image (lazy, background decode) and the
+    /// path it was decoded from.
+    bg_image: Option<Arc<gpui::RenderImage>>,
+    bg_path: Option<String>,
+    bg_decoding: bool,
     /// Settings-center window (opened on demand, hidden instead of closed).
     pub settings_window: Option<WindowHandle<settings::SettingsModel>>,
     /// Compact-preview popup window (opened on first qualifying hover).
@@ -283,8 +300,8 @@ impl PanelModel {
         shared.pinned.store(config.pinned, std::sync::atomic::Ordering::SeqCst);
 
         // Global theme: mode (gpui-component light/dark) + TieZ palette
-        // override for the configured `app.theme`.
-        theme::apply(&config.theme_id, &config.color_mode, Some(window), cx);
+        // override + user customization for the configured `app.theme`.
+        theme::apply(&config.theme_id, &config.color_mode, &config.customization, Some(window), cx);
 
         // The search box drives live filtering (IME-safe via gpui platform
         // input handler; see stage-1 PoC report).
@@ -346,6 +363,12 @@ impl PanelModel {
             compact_mode: config.compact_mode,
             item_font_size: config.item_font_size,
             tag_font_size: config.tag_font_size,
+            custom_background: config.custom_background,
+            custom_background_opacity: config.custom_background_opacity,
+            customization: config.customization,
+            bg_image: None,
+            bg_path: None,
+            bg_decoding: false,
             settings_window: None,
             preview_window: None,
             preview_opening: false,
@@ -356,6 +379,8 @@ impl PanelModel {
             _activation_sub: Some(activation_sub),
             _input_sub: Some(input_sub),
         };
+        // Custom background: decode once at startup when usable.
+        this.refresh_background_image(cx);
         this.request_tags_info();
         this.request_list();
 
@@ -757,6 +782,13 @@ impl PanelModel {
                 }
                 cx.notify();
             }
+            OpReply::AppearanceSaved { error } => {
+                // Panel hint only; values arrive via SettingsChanged snapshot.
+                if let Some(e) = error {
+                    self.status_hint = Some(format!("外观保存失败: {e}"));
+                    cx.notify();
+                }
+            }
             OpReply::SettingSaved { key, value, error } => {
                 if let Some(e) = error {
                     self.status_hint = Some(format!("保存设置失败: {e}"));
@@ -765,7 +797,7 @@ impl PanelModel {
                     // via the full snapshot.
                     self.color_mode = value.clone();
                     self.light = theme::prefers_light(&value);
-                    theme::apply(&self.theme_id, &self.color_mode, Some(window), cx);
+                    theme::apply(&self.theme_id, &self.color_mode, &self.customization, Some(window), cx);
                 }
                 cx.notify();
             }
@@ -807,7 +839,9 @@ impl PanelModel {
         cx: &mut Context<Self>,
     ) {
         if let Some(t) = map.get("app.theme") {
-            self.theme_id = theme::normalize(t).to_string();
+            // Keep the raw id: store-* themes stay selected (persistence
+            // parity) and only render with the fallback palette.
+            self.theme_id = t.clone();
         }
         if let Some(mode) = map.get("app.color_mode") {
             if matches!(mode.as_str(), "system" | "light" | "dark") && *mode != self.color_mode {
@@ -831,8 +865,56 @@ impl PanelModel {
         if let Some(v) = map.get("app.clipboard_tag_font_size").and_then(|v| v.parse::<i32>().ok()) {
             self.tag_font_size = v.clamp(8, 14);
         }
-        theme::apply(&self.theme_id, &self.color_mode, Some(window), cx);
+        if let Some(v) = map.get("app.custom_background") {
+            self.custom_background = v.clone();
+        }
+        if let Some(v) = map
+            .get("app.custom_background_opacity")
+            .and_then(|v| v.parse::<i32>().ok())
+        {
+            self.custom_background_opacity = v.clamp(0, 100);
+        }
+        if let Some(raw) = map.get("app.theme_customization") {
+            self.customization = theme::Customization::parse(raw);
+        }
+        self.refresh_background_image(cx);
+        theme::apply(&self.theme_id, &self.color_mode, &self.customization, Some(window), cx);
         cx.notify();
+    }
+
+    /// Decode the custom background image when the current theme supports
+    /// one and the path exists; otherwise drop it (safe fallback, same
+    /// visible result as the old frontend's failed CSS background load).
+    fn refresh_background_image(&mut self, cx: &mut Context<Self>) {
+        let usable = theme::supports_custom_background(&self.theme_id)
+            && !self.custom_background.is_empty()
+            && std::path::Path::new(&self.custom_background).is_file();
+        if !usable {
+            if self.bg_image.take().is_some() {
+                self.bg_path = None;
+                cx.notify();
+            }
+            return;
+        }
+        // Up to date or already decoding: nothing to do.
+        if self.bg_path.as_deref() == Some(self.custom_background.as_str()) || self.bg_decoding {
+            return;
+        }
+        self.bg_decoding = true;
+        let path = self.custom_background.clone();
+        cx.spawn(async move |this, cx| {
+            let decoded = ui::decode_thumbnail(&path);
+            let _ = this.update(cx, |this, cx| {
+                this.bg_decoding = false;
+                // Keep the newest request's result only.
+                if this.custom_background == path {
+                    this.bg_path = Some(path.clone());
+                    this.bg_image = decoded;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
     }
 
     // ------------------------------------------------------------------
@@ -954,7 +1036,7 @@ impl PanelModel {
         });
         self.color_mode = next.into();
         self.light = next == "light";
-        theme::apply(&self.theme_id, &self.color_mode, Some(window), cx);
+        theme::apply(&self.theme_id, &self.color_mode, &self.customization, Some(window), cx);
         cx.notify();
     }
 
@@ -1226,6 +1308,16 @@ impl PanelModel {
         self.thumbnails.get(&id)
     }
 
+    /// Decoded custom background image for the window backdrop, if any.
+    pub(crate) fn background_image(&self) -> Option<Arc<gpui::RenderImage>> {
+        self.bg_image.clone()
+    }
+
+    /// Custom background opacity as a 0..1 paint factor (0..=100 setting).
+    pub(crate) fn background_opacity(&self) -> f32 {
+        (self.custom_background_opacity as f32 / 100.0).clamp(0.0, 1.0)
+    }
+
     // ------------------------------------------------------------------
     // Aux windows (settings center / compact preview) — stage 3B wiring
     // ------------------------------------------------------------------
@@ -1324,7 +1416,11 @@ impl PanelModel {
             let _ = this.update(cx, |this, cx| {
                 if this.hover_epoch == epoch && this.compact_mode && this.visible {
                     if let Some(handle) = this.preview_window.clone() {
-                        let _ = handle.update(cx, |p, _w, cx| p.show_entry(entry.clone(), cx));
+                        let bg = this.background_image();
+                        let opacity = this.background_opacity();
+                        let _ = handle.update(cx, |p, _w, cx| {
+                            p.show_entry(entry.clone(), bg, opacity, cx)
+                        });
                     }
                 }
             });
@@ -1377,8 +1473,11 @@ impl PanelModel {
                         // Flush an entry that arrived while opening.
                         if let Some((epoch, entry)) = m.preview_pending.take() {
                             if m.hover_epoch == epoch && m.compact_mode && m.visible {
-                                let _ =
-                                    handle.update(cx, |p, _w, cx| p.show_entry(entry, cx));
+                                let bg = m.background_image();
+                                let opacity = m.background_opacity();
+                                let _ = handle.update(cx, |p, _w, cx| {
+                                    p.show_entry(entry, bg, opacity, cx)
+                                });
                             }
                         }
                     }

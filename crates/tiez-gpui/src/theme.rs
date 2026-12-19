@@ -7,7 +7,7 @@
 //! IDs and the default match the old frontend's `src/shared/config/themes.ts`
 //! and `tiez_core::services::settings::validate_appearance_theme`.
 
-use gpui::{App, Hsla, Window, rgb};
+use gpui::{App, Hsla, Window, px, rgb};
 use gpui_component::{Theme, ThemeMode};
 
 #[cfg(windows)]
@@ -38,15 +38,88 @@ pub fn find(theme_id: &str) -> Option<&'static ThemeMeta> {
     THEMES.iter().find(|t| t.id == theme_id)
 }
 
-/// Unknown ids fall back to the default (same contract as
-/// `normalizeThemeId` in the old frontend; `store-*` ids are not supported by
-/// the GPUI host yet and also fall back).
+/// Resolve a raw setting value to a built-in palette id. `store-*` ids (and
+/// anything unknown) render with the default palette — the GPUI host cannot
+/// consume the store CSS cache (it lives in the Tauri webview's
+/// localStorage), so missing store resources fall back safely.
 pub fn normalize(theme_id: &str) -> &'static str {
     find(theme_id).map(|t| t.id).unwrap_or(DEFAULT_THEME)
 }
 
+/// `store-` theme id from the theme store (same contract as `isStoreTheme`).
+pub fn is_store_theme(theme_id: &str) -> bool {
+    theme_id.starts_with("store-") && theme_id.len() > 6
+}
+
+/// Custom window background is a mica/acrylic/sakura feature (old
+/// `supportsCustomBackground`; store themes never support it).
+pub fn supports_custom_background(theme_id: &str) -> bool {
+    find(theme_id).is_some_and(|t| t.supports_surface_opacity)
+}
+
 pub fn supports_surface_opacity(theme_id: &str) -> bool {
     find(theme_id).is_some_and(|t| t.supports_surface_opacity)
+}
+
+/// `app.theme_customization`: optional accent color (#rrggbb) and corner
+/// radius (0..=24), JSON-encoded. Mirrors `ThemeCustomization` /
+/// `normalizeCustomization` in `src/shared/lib/appearance.ts`; unknown or
+/// invalid fields become `None` (no override).
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct Customization {
+    pub accent_hex: Option<u32>,
+    pub corner_radius: Option<f32>,
+}
+
+impl Customization {
+    pub fn parse(raw: &str) -> Self {
+        match serde_json::from_str::<serde_json::Value>(raw) {
+            Ok(value) => Self::from_value(&value),
+            Err(_) => Self::default(),
+        }
+    }
+
+    /// From an embedded JSON value (appearance preset profiles carry the
+    /// customization as an object, not a string).
+    pub fn from_value(value: &serde_json::Value) -> Self {
+        let Some(object) = value.as_object() else {
+            return Self::default();
+        };
+        let accent_hex = object.get("accentColor").and_then(|v| v.as_str()).and_then(|hex| {
+            let bytes = hex.as_bytes();
+            if hex.len() == 7
+                && hex.starts_with('#')
+                && bytes[1..].iter().all(u8::is_ascii_hexdigit)
+            {
+                u32::from_str_radix(&hex[1..], 16).ok()
+            } else {
+                None
+            }
+        });
+        let corner_radius = object
+            .get("cornerRadius")
+            .and_then(|v| v.as_f64())
+            .filter(|n| (0.0..=24.0).contains(n))
+            .map(|n| n as f32);
+        Self {
+            accent_hex,
+            corner_radius,
+        }
+    }
+
+    /// JSON for `app.theme_customization`. `None` fields serialize as
+    /// `null` like the old frontend does.
+    pub fn to_json(&self) -> String {
+        let accent = match self.accent_hex {
+            Some(hex) => serde_json::Value::String(format!("#{hex:06x}")),
+            None => serde_json::Value::Null,
+        };
+        let radius = match self.corner_radius {
+            Some(r) => serde_json::json!(r),
+            None => serde_json::Value::Null,
+        };
+        serde_json::json!({ "accentColor": accent, "cornerRadius": radius }).to_string()
+    }
 }
 
 /// A single palette color: hex + alpha (CSS rgba flattened to one value).
@@ -294,10 +367,17 @@ pub fn prefers_light(color_mode: &str) -> bool {
     }
 }
 
-/// Apply theme id + color mode to the global gpui-component theme. Safe to
-/// call repeatedly (mode is only reloaded when it actually changes) and from
-/// any window — the global theme refresh covers every open window.
-pub fn apply(theme_id: &str, color_mode: &str, window: Option<&mut Window>, cx: &mut App) {
+/// Apply theme id + color mode + user customization to the global
+/// gpui-component theme. Safe to call repeatedly (mode is only reloaded when
+/// it actually changes) and from any window — the global theme refresh
+/// covers every open window.
+pub fn apply(
+    theme_id: &str,
+    color_mode: &str,
+    customization: &Customization,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
     let theme_id = normalize(theme_id);
     let light = prefers_light(color_mode);
     let mode = if light { ThemeMode::Light } else { ThemeMode::Dark };
@@ -319,5 +399,13 @@ pub fn apply(theme_id: &str, color_mode: &str, window: Option<&mut Window>, cx: 
         t.colors.accent = p.accent.hsla();
         t.colors.popover = p.panel.hsla();
         t.colors.popover_foreground = p.fg.hsla();
+        // User customization wins over the palette (old inline-token
+        // behavior): accent color and general corner radius.
+        if let Some(hex) = customization.accent_hex {
+            t.colors.accent = rgb(hex).into();
+        }
+        if let Some(radius) = customization.corner_radius {
+            t.radius = px(radius);
+        }
     });
 }

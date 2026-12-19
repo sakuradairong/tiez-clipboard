@@ -36,6 +36,10 @@ pub struct PreviewModel {
     loading: bool,
     image: Option<Arc<gpui::RenderImage>>,
     visible: bool,
+    /// Custom background shared from the panel (old parity: the compact
+    /// preview paints the same background image).
+    bg_image: Option<Arc<gpui::RenderImage>>,
+    bg_opacity: f32,
 }
 
 impl PreviewModel {
@@ -60,12 +64,23 @@ impl PreviewModel {
             loading: false,
             image: None,
             visible: false,
+            bg_image: None,
+            bg_opacity: 1.0,
         }
     }
 
     /// Show the given entry. Same id → just (re)position; new id → reset
-    /// content and fetch text / decode image.
-    pub fn show_entry(&mut self, entry: ClipboardEntry, cx: &mut Context<Self>) {
+    /// content and fetch text / decode image. `bg` is the panel's decoded
+    /// custom background (cloned Arc) when the current theme supports one.
+    pub fn show_entry(
+        &mut self,
+        entry: ClipboardEntry,
+        bg: Option<Arc<gpui::RenderImage>>,
+        bg_opacity: f32,
+        cx: &mut Context<Self>,
+    ) {
+        self.bg_image = bg;
+        self.bg_opacity = bg_opacity;
         let same = self.entry.as_ref().is_some_and(|e| e.id == entry.id);
         if !same {
             let is_image = entry.content_type == "image";
@@ -184,6 +199,19 @@ impl Render for PreviewModel {
             // Hidden state: keep an empty surface so the window paints cheaply.
             return div().size_full().bg(bg);
         };
+        let bg_layer = self.bg_image.clone().map(|image| {
+            div()
+                .absolute()
+                .inset_0()
+                .overflow_hidden()
+                .child(
+                    gpui::img(image)
+                        .size_full()
+                        .object_fit(gpui::ObjectFit::Cover)
+                        .opacity(self.bg_opacity),
+                )
+                .into_any_element()
+        });
 
         let header = h_flex()
             .px_2()
@@ -267,6 +295,7 @@ impl Render for PreviewModel {
             .bg(bg)
             .text_color(fg)
             .overflow_hidden()
+            .when_some(bg_layer, |root, layer| root.child(layer))
             .child(header)
             .child(body)
     }

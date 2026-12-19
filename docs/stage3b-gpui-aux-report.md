@@ -1,6 +1,6 @@
 # 阶段 3B 交付报告：GPUI 辅助窗口与主题（设置中心 / 紧凑预览 / 主题引擎）
 
-日期：2026-12-20 · 分支 `sakuradairong/stage3b-settings`（基于阶段 2 分支，仅本地提交，未 push）
+日期：2026-12-20（首轮）· 2026-12-20（第二轮补齐）· 分支 `sakuradairong/stage3b-settings`（仅本地提交，未 push）
 
 ## 1. 交付内容
 
@@ -10,7 +10,7 @@ settings-repo 观察者发布 `Event::SettingsChanged`）：
 
 | 模块 | 职责 |
 |---|---|
-| `src/theme.rs` | 通用主题注册表：7 个内置主题（极简/3D复古/便利贴/云母/毛玻璃/纸质书感/樱花，id 与旧前端 `themes.ts`、核心 `validate_appearance_theme` 完全一致），亮/暗两套调色板（转录自旧 `src/styles/themes/*.css`），单一入口 `apply(theme_id, color_mode, window, cx)`（`Theme::change` 模式加载 + `Theme::update` 调色板覆盖，全局生效刷新所有窗口）；`prefers_light("system")` 走 Win32 深色检测 |
+| `src/theme.rs` | 通用主题注册表：7 个内置主题（极简/3D复古/便利贴/云母/毛玻璃/纸质书感/樱花，id 与旧前端 `themes.ts`、核心 `validate_appearance_theme` 完全一致），亮/暗两套调色板（转录自旧 `src/styles/themes/*.css`），单一入口 `apply(theme_id, color_mode, customization, window, cx)`（`Theme::change` 模式加载 + `Theme::update` 调色板覆盖 + 用户自定义 accent/圆角覆盖，全局生效刷新所有窗口）；`prefers_light("system")` 走 Win32 深色检测；`Customization`（解析/序列化 `app.theme_customization`）、`is_store_theme`、`supports_custom_background` |
 | `src/settings.rs` | 设置中心窗口（Normal 窗口、原生标题栏、可移动/缩放）：外观组（主题 chips、颜色模式 跟随系统/浅色/深色、紧凑预览开关、条目字号 11–18、标签字号 8–14、表面不透明度 0–100 仅云母/毛玻璃/樱花显示）、通用组（持久化/去重/粘贴后删除/粘贴后置顶/捕获文件/捕获富文本/静默启动）、说明组（数据目录/热键/阶段边界备注） |
 | `src/preview.rs` | 紧凑预览窗（PopUp 无边框 + `WS_EX_TRANSPARENT\|LAYERED\|NOACTIVATE` 点击穿透）：悬停条目约 1 秒后出现在主面板右侧（放不下换左侧），离开立即隐藏；图片异步解码、文本走 `OpRequest::Content`，富文本显示纯文本 + “粘贴时保留 HTML” 提示 |
 
@@ -58,12 +58,10 @@ settings-repo 观察者发布 `Event::SettingsChanged`）：
 
 ## 5. 未完成项（明确交回）
 
-- 自定义背景图、`app.theme_customization`（accentColor/cornerRadius JSON）、外观预设（`app.appearance_presets`）：未实现 UI，
-  设置键仍由核心校验层保留。
-- 主题商店 `store-*` 主题：normalize 回退 mica，不做加载。
 - 设置中心不含托盘/自启/更新（3A）、云同步/文件传输/AI/数据管理（3C）分组；说明组有指引文案。
 - 高 DPI / 多显示器下的设置窗与预览窗定位未实测（预览用了与面板相同的工作区夹取逻辑）。
 - 保存校验失败时设置窗的乐观回滚依赖下一次快照（本地已先行 clamp，正常路径不会触发）。
+- 强调色/圆角在 GPUI 中的实际渲染效果、预设批量保存的目视验证未做运行时确认（见 §7）。
 
 ## 6. 集成注意点
 
@@ -71,3 +69,21 @@ settings-repo 观察者发布 `Event::SettingsChanged`）：
 - 面板 blur 自动隐藏与设置窗的焦点切换天然共存（激活模式下面板会因失焦隐藏，属既有行为）。
 - ops 线程仍是核心数据库唯一访问者；粘贴仍必须 Tokio runtime —— 本阶段未引入第二条核心访问路径。
 - 冒烟套件（`smoke.rs`）未改断言：主题切换断言基于 `m.light` 翻转 + `settings_appearance` 计数，快照路径兼容。
+- `crates/tiez-gpui` 新增直接依赖 `serde_json = "1"`（tiez-core 的既有传递依赖，本地 Cargo.lock 已随提交更新）；
+  预设/自定义解析均走 `serde_json::Value`，未引入 serde derive。
+
+## 7. 第二轮补齐（对照旧版）
+
+对照 `src/shared/lib/appearance.ts`、`useCustomBackground.ts`、`theme-store/`（样式缓存机制）补齐：
+
+| 功能 | 实现 |
+|---|---|
+| 自定义背景 | `app.custom_background`（图片**文件路径**，≤4096 字符）+ `app.custom_background_opacity`（0–100，默认 45）。面板根节点新增背景图层（绝对定位 `object_fit: Cover`，不透明度=设置值/100，对应旧 `--custom-bg-image`/`--custom-bg-opacity`）；仅云母/毛玻璃/樱花主题生效（`theme::supports_custom_background`，与旧 `supportsCustomBackground` 一致，商店主题不支持）；文件缺失 → 不绘制（与旧版加载失败的表现一致），路径配置保留不删；路径变更时异步重解码（`bg_path` 去重）。紧凑预览窗同图层（Arc 共享面板已解码图）。 |
+| 主题自定义 | `app.theme_customization` JSON（`accentColor` #rrggbb / `cornerRadius` 0–24，与旧 `normalizeCustomization` 同规则）解析为 `theme::Customization`；在调色板之后覆盖 gpui tokens（`colors.accent`、`radius`），对应旧内联 CSS 变量覆盖。设置中心提供 hex 输入（应用/清除）、圆角 stepper（±2，0–24）、整体“恢复默认”（写 null，与旧 draft 重置等价）。 |
+| 外观预设 | `app.appearance_presets`（≤20 个 `{id,name,profile}`，id 规则/名字 60 字截断/按 id 去重，镜像 `parseAppearancePresets`）。设置中心列出预设并可 **应用**（9 项 profile 键归一化后批量持久化）、**删除**、**保存当前**（同名替换保留旧 id，新 id `p-<millis>`；保存时同时持久化 profile 键，与旧 `savePreset` 行为一致）。归一化默认值与旧 `normalizeProfile` 对齐（item 13、tag 10、opacity 50、bg opacity 45、colorMode system、theme mica）。 |
+| store-* 主题 | 读取=保留：`app.theme` 的 `store-*` 值原样加载/持久化（面板 `theme_id` 不再归一化回写；核心校验本就放行 `store-`）。应用=安全回退：**商店主题 CSS 缓存在 Tauri WebView 的 localStorage（`tiez_store_css_<id>`），Rust/GPUI 无法读取**，故按默认（云母）调色板渲染并在设置中心明示“按默认配色回退渲染；主题选择与持久化保持不变”。无已安装清单可读（旧版也没有，只有按主题的 CSS 缓存）。 |
+| 批量保存 | ops 新增 `SaveAppearance { settings }` → `tiez_core::services::settings::save_appearance_settings(&core.db, map, \|_\| Ok(()))`（核心校验 + `set_many` 一次观察者通知；GPUI 进程内直读文件，无需 Tauri 资产授权）。预设应用/保存/删除与外观批量写均走此通道；单项设置仍走 `SaveSetting`。 |
+| 旧配置保留 | 所有新逻辑只读取既有 settings 值（启动快照 + `GetSettings` 回流），不迁移不改写；删除背景仅清空路径字符串，不动文件。 |
+
+**第二轮与旧版剩余差异**：① 设置新背景图需文件选择器，GPUI 未实现导入（仅消费旧版已配置路径，UI 有说明）；②
+强调色/圆角覆盖的目视效果与预设批量应用未实测；③ 商店主题样式无法在 GPUI 呈现（回退渲染，见上）；④ 预览窗背景不透明度跟随面板同一设置，但预览窗不做主题 chips/字号联动。

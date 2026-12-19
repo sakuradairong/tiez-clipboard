@@ -54,6 +54,22 @@ pub fn render_panel(
         .border_color(border)
         .rounded(px(10.))
         .overflow_hidden()
+        // Custom background layer (old `has-custom-bg`): painted first so
+        // the panel content stacks on top; opacity = setting/100.
+        .when_some(model.background_image(), |root, image| {
+            root.child(
+                div()
+                    .absolute()
+                    .inset_0()
+                    .overflow_hidden()
+                    .child(
+                        img(image)
+                            .size_full()
+                            .object_fit(gpui::ObjectFit::Cover)
+                            .opacity(model.background_opacity()),
+                    ),
+            )
+        })
         .child(render_search_bar(model, cx))
         .child(render_category_bar(model, cx))
         .child(render_list(model, cx))
