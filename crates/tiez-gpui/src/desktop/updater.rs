@@ -86,10 +86,7 @@ fn install_policy() -> Result<(), String> {
 
 fn public_key() -> Result<PublicKey, String> {
     // One existing pin only. Neither settings nor the server may replace it.
-    let config: serde_json::Value = serde_json::from_str(include_str!("../../../../src-tauri/tauri.conf.json"))
-        .map_err(|e| e.to_string())?;
-    let encoded = config.pointer("/plugins/updater/pubkey").and_then(|v| v.as_str())
-        .ok_or_else(|| "仓库缺少固定的更新公钥".to_string())?;
+    let encoded = include_str!("../../../../assets/update-public-key.txt").trim();
     PublicKey::decode(&decode_text(encoded)?).map_err(|e| e.to_string())
 }
 

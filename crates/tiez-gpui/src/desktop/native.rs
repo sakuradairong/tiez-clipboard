@@ -184,9 +184,9 @@ impl State {
             .and_then(|key| key.get_value::<u32, _>("SystemUsesLightTheme"))
             .unwrap_or(1) != 0;
         let bytes = if light {
-            include_bytes!("../../../../src-tauri/icons/tray-icon@2x.png").as_slice()
+            include_bytes!("../../../../assets/icons/tray-icon@2x.png").as_slice()
         } else {
-            include_bytes!("../../../../src-tauri/icons/tray-icon-light.png").as_slice()
+            include_bytes!("../../../../assets/icons/tray-icon-light.png").as_slice()
         };
         let icon = CreateIconFromResourceEx(bytes, true, 0x30000, 32, 32, LR_DEFAULTCOLOR)
             .map_err(|e| e.to_string())?;

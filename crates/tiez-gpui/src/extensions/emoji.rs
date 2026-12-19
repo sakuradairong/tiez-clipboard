@@ -26,7 +26,7 @@ pub struct EmojiGroup {
 }
 
 pub fn groups() -> Vec<EmojiGroup> {
-    let raw = include_str!("../../../../public/emoji-data.json");
+    let raw = include_str!("../../../../assets/emoji-data.json");
     serde_json::from_str::<EmojiFile>(raw)
         .map(|file| file.groups)
         .unwrap_or_default()
