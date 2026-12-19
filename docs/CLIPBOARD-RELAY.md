@@ -1,3 +1,10 @@
+# Historical relay protocol reference
+
+The legacy Tauri implementation described below has been removed on the GPUI
+branch. GPUI uses `crates/tiez-gpui/src/extensions/relay.rs` and explicit keyring
+migration; see `stage3c-gpui-extensions-handoff.md` for current limitations. Do not
+follow the old frontend commands as current setup instructions.
+
 # Clipboard Relay
 
 Clipboard Relay is an explicit, one-item text transfer path between TieZ desktop devices. It is deliberately separate from cloud history synchronization.

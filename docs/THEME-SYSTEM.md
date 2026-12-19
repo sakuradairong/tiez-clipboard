@@ -1,3 +1,12 @@
+# Historical React theme reference
+
+The CSS/frontend paths below describe the removed Tauri host. On the GPUI branch,
+palettes and customizations live in `crates/tiez-gpui/src/theme.rs`, settings in
+`settings.rs`, and preview in `preview.rs`. Keep the existing `app.theme`,
+`app.color_mode`, customization/preset and background keys. Store-theme IDs are
+retained with a palette fallback; CSS, WebView private storage and native transparent
+materials are not implemented by restoring the old frontend. See the stage 3/4 reports.
+
 # Theme System
 
 ## Goal

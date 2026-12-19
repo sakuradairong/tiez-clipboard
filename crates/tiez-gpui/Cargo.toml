@@ -1,8 +1,9 @@
 [package]
 name = "tiez-gpui"
-version = "0.2.0"
+version = "0.4.0"
 edition = "2021"
-description = "TieZ GPUI main clipboard panel (stage 2 vertical slice), powered by tiez-core"
+license = "GPL-3.0-only"
+description = "TieZ native Windows clipboard manager powered by GPUI and tiez-core"
 publish = false
 
 [[bin]]

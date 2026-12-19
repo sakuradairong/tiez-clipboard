@@ -1,6 +1,6 @@
 //! Fail-closed GPUI updates. Reuses Tauri's pinned public key and Minisign
 //! encoding, never the Tauri artifact/endpoint. Release approval stays off
-//! until stage 4 confirms key ownership and a separate GPUI NSIS contract.
+//! until maintainers confirm key ownership and accept the GPUI NSIS contract.
 
 use std::collections::HashMap;
 use std::fs::{File, OpenOptions};
@@ -79,7 +79,7 @@ fn install_policy() -> Result<(), String> {
         return Err("阶段 4 尚未确认仓库现有签名公钥的归属，禁止下载安装".into());
     }
     if !policy.gpui_nsis_contract_confirmed {
-        return Err("阶段 4 尚未提供独立 GPUI 安装器与重启契约，禁止下载安装".into());
+        return Err("独立 GPUI 安装器与重启契约尚未完成发布验收，禁止下载安装".into());
     }
     Ok(())
 }
@@ -230,17 +230,27 @@ impl StagedUpdate {
     }
 
     /// Called only after a separate explicit install/restart confirmation
-    /// and a successful bounded background-write barrier. Stage 4 must supply
-    /// a GPUI NSIS installer implementing the established /UPDATE /ARGS protocol.
+    /// and a successful bounded background-write barrier. The independent NSIS
+    /// package implements /UPDATE /PARENT_PID /ARGS; release acceptance stays off.
     pub fn launch(mut self, data_dir: String) -> Result<(), String> {
         self.verify()?;
+        let data_dir = std::path::absolute(&data_dir).map_err(|e| format!("更新数据路径无效: {e}"))?;
+        let data_dir = data_dir.to_str().ok_or_else(|| "更新数据路径无法表示为 UTF-8".to_string())?;
         let path = self.directory.path().join("tiez-gpui-setup.exe");
+        let arguments = format!("/UPDATE /PARENT_PID={} /ARGS {} {}", std::process::id(), super::autostart::quote("--data-dir"), super::autostart::quote(data_dir));
+        // Standard Unicode NSIS has NSIS_MAX_STRLEN=1024. GetParameters
+        // reads the full command line before stripping argv[0]; reject long
+        // handoffs instead of allowing a silently truncated data directory.
+        let command_units = super::autostart::quote(&path.to_string_lossy()).encode_utf16().count()
+            + 1 + arguments.encode_utf16().count();
+        if command_units > 1000 { return Err("更新交接路径过长，超过 NSIS 安全长度；请手动安装并保留原数据路径".into()); }
         std::process::Command::new(path)
             .current_dir(self.directory.path())
-            .raw_arg(format!("/UPDATE /ARGS {} {}", super::autostart::quote("--data-dir"), super::autostart::quote(&data_dir)))
+            .raw_arg(arguments)
             .spawn().map_err(|e| format!("启动 GPUI 安装器失败（应用继续运行）: {e}"))?;
-        // A running installer owns this file. Retain its private directory as
-        // Tauri does; stage 4 must define post-install cleanup.
+        // A running installer owns this file. Retain its private directory;
+        // manual cleanup after all installer processes exit is documented in
+        // docs/GPUI-UPGRADE.md. No delayed-delete/system cleanup is registered.
         let _ = self.directory.keep();
         Ok(())
     }
