@@ -130,7 +130,9 @@ fn render_search_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Di
     h_flex().w_full().flex_none().px_3().pb_2().gap_1().items_center()
         .child(div().id("search-box").flex_1().min_w_0().rounded(px(8.))
             .border_1().border_color(theme.border.opacity(0.65)).bg(theme.input).px_2()
-            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|m, _, _, cx| m.activate_for_input(cx)))
+            .capture_any_mouse_down(cx.listener(|m, event: &gpui::MouseDownEvent, _, cx| {
+                if event.button == gpui::MouseButton::Left { m.activate_for_input(cx); }
+            }))
             .child(Input::new(&input).small()))
         .when(!model.query.is_empty(), |row| row.child(icon_button("search-clear", "close", "清空搜索", theme.muted_foreground, cx.listener(|m, _, w, cx| { m.input.update(cx, |input, cx| input.set_value("", w, cx)); }))))
 }
@@ -659,6 +661,9 @@ fn render_tag_editor_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel
                         .border_color(theme.border)
                         .bg(theme.input)
                         .px_1()
+                        .capture_any_mouse_down(cx.listener(|m, event: &gpui::MouseDownEvent, _, cx| {
+                            if event.button == gpui::MouseButton::Left { m.activate_for_input(cx); }
+                        }))
                         .child(Input::new(&input).small()),
                 )
                 .child(chips)

@@ -421,6 +421,9 @@ fn draft_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElement
                 .border_1()
                 .border_color(theme.border)
                 .px_1()
+                .capture_any_mouse_down(cx.listener(|m, event: &gpui::MouseDownEvent, _, cx| {
+                    if event.button == gpui::MouseButton::Left { m.activate_for_input(cx); }
+                }))
                 .child(Input::new(&draft).small()),
         )
         .child(

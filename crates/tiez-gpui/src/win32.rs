@@ -454,10 +454,11 @@ unsafe extern "system" fn passive_caption_proc(
     lparam: windows::Win32::Foundation::LPARAM, id: usize, data: usize,
 ) -> windows::Win32::Foundation::LRESULT {
     use windows::Win32::Foundation::{LRESULT, RECT};
-    use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
+    use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, VK_ESCAPE, VK_LBUTTON};
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::*;
     let state = data as *mut Option<POINT>;
+    const DRAG_TIMER: usize = 0x54495a;
     unsafe {
         match msg {
             WM_MOUSEACTIVATE if ex_style_has_noactivate(hwnd) => return LRESULT(MA_NOACTIVATE as isize),
@@ -467,10 +468,22 @@ unsafe extern "system" fn passive_caption_proc(
                 if GetCursorPos(&mut cursor).is_ok() {
                     *state = Some(cursor);
                     SetCapture(hwnd);
+                    // A background NOACTIVATE window cannot capture outside its
+                    // visible area reliably. Sample on this window's UI thread
+                    // too, without activating it or installing a global hook.
+                    SetTimer(Some(hwnd), DRAG_TIMER, 16, None);
                 }
                 return LRESULT(0);
             }
-            WM_MOUSEMOVE if (*state).is_some() => {
+            WM_MOUSEMOVE | WM_TIMER if (*state).is_some()
+                && (msg != WM_TIMER || wparam.0 == DRAG_TIMER) => {
+                if GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0
+                    || GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 {
+                    *state = None;
+                    let _ = KillTimer(Some(hwnd), DRAG_TIMER);
+                    if GetCapture() == hwnd { let _ = ReleaseCapture(); }
+                    return LRESULT(0);
+                }
                 let previous = (*state).unwrap();
                 let mut cursor = POINT::default();
                 let mut rect = RECT::default();
@@ -486,11 +499,21 @@ unsafe extern "system" fn passive_caption_proc(
             }
             WM_LBUTTONUP | WM_CANCELMODE if (*state).is_some() => {
                 *state = None;
-                let _ = ReleaseCapture();
+                let _ = KillTimer(Some(hwnd), DRAG_TIMER);
+                if GetCapture() == hwnd { let _ = ReleaseCapture(); }
                 return LRESULT(0);
             }
-            WM_CAPTURECHANGED => { *state = None; }
+            WM_CAPTURECHANGED => {
+                *state = None;
+                let _ = KillTimer(Some(hwnd), DRAG_TIMER);
+            }
+            WM_SHOWWINDOW if wparam.0 == 0 => {
+                *state = None;
+                let _ = KillTimer(Some(hwnd), DRAG_TIMER);
+                if GetCapture() == hwnd { let _ = ReleaseCapture(); }
+            }
             WM_NCDESTROY => {
+                let _ = KillTimer(Some(hwnd), DRAG_TIMER);
                 let _ = RemoveWindowSubclass(hwnd, Some(passive_caption_proc), id);
                 drop(Box::from_raw(state));
                 return DefSubclassProc(hwnd, msg, wparam, lparam);
