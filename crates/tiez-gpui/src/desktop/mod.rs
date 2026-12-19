@@ -12,13 +12,14 @@ pub use native::Runtime;
 
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
 use gpui::{div, px, AnyElement, Context, SharedString, Window, prelude::*};
 use gpui_component::{ActiveTheme, h_flex, v_flex};
 
 use crate::{model::PanelModel, ops::OpRequest, UiMsg};
 use native::Command;
-use updater::{AvailableUpdate, UpdateConfig};
+use updater::{AvailableUpdate, StagedUpdate, UpdateConfig};
 
 #[derive(Clone)]
 pub struct Preferences {
@@ -46,6 +47,16 @@ pub enum UiEvent {
     SavePreference { key: &'static str, enabled: bool },
     CheckUpdates,
     UpdateChecked { epoch: u64, result: Result<Option<AvailableUpdate>, String> },
+    DownloadUpdate,
+    CancelDownload,
+    UpdateProgress { epoch: u64, received: u64, total: u64 },
+    UpdateStaged { epoch: u64, result: Result<StagedUpdate, String> },
+    RequestInstall,
+    ConfirmInstall,
+    CancelInstall,
+    WritesDrained { attempt: u64, error: Option<String> },
+    ShutdownTimeout { attempt: u64 },
+    InstallerLaunched(Result<(), String>),
     Status(String),
 }
 
@@ -62,6 +73,14 @@ pub struct State {
     checking: bool,
     update_epoch: u64,
     available: Option<AvailableUpdate>,
+    staged: Option<StagedUpdate>,
+    downloading: bool,
+    download_cancelled: Arc<AtomicBool>,
+    confirm_install: bool,
+    shutdown_attempt: u64,
+    install_after_drain: bool,
+    waiting_writes: bool,
+    previously_paused: bool,
     status: String,
     pub hotkey_available: bool,
 }
@@ -89,6 +108,9 @@ pub fn start(
         autostart: None, autostart_pending: false,
         pending_preferences: HashSet::new(), checking: false, update_epoch: 0,
         available: None, status, hotkey_available: false,
+        staged: None, downloading: false, download_cancelled: Arc::new(AtomicBool::new(false)),
+        confirm_install: false, shutdown_attempt: 0, install_after_drain: false,
+        waiting_writes: false, previously_paused: false,
     };
     (runtime, state)
 }
@@ -128,6 +150,10 @@ impl State {
             self.update_epoch += 1;
             self.checking = false;
             self.available = None;
+            self.download_cancelled.store(true, Ordering::SeqCst);
+            self.downloading = false;
+            self.staged = None;
+            self.confirm_install = false;
         }
         self.send(Command::Preferences(self.prefs.clone()));
     }
@@ -152,7 +178,9 @@ impl State {
 /// The sole desktop-event entry point on the UI thread. Safe for 3B/3C to
 /// reuse via `UiMsg::Desktop`, without depending on the native implementation.
 pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx: &mut Context<PanelModel>) {
-    if model.desktop.quitting { return; }
+    if model.desktop.quitting && !matches!(event,
+        UiEvent::WritesDrained { .. } | UiEvent::ShutdownTimeout { .. } | UiEvent::InstallerLaunched(_)
+    ) { return; }
     match event {
         UiEvent::Show => model.show_panel(window, cx),
         UiEvent::OpenSettings => {
@@ -161,11 +189,7 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
             model.activate_for_input(cx);
         }
         UiEvent::Quit => {
-            model.desktop.quitting = true;
-            model.desktop.open = true;
-            model.desktop.status = "正在完成已排队的操作并退出…".into();
-            // FIFO barrier: finish pending saves/pastes before GPUI exits.
-            if model.ops_tx.send(OpRequest::Shutdown).is_err() { cx.quit(); }
+            begin_shutdown(model, false, window, cx);
         }
         UiEvent::SetAutostart(enabled) => {
             if !model.desktop.autostart_pending && model.desktop.autostart.is_some() {
@@ -200,8 +224,10 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
             }
         }
         UiEvent::CheckUpdates => {
-            if !model.desktop.checking {
+            if !model.desktop.checking && !model.desktop.downloading {
                 model.desktop.available = None;
+                model.desktop.staged = None;
+                model.desktop.confirm_install = false;
                 if !model.desktop.updater.enabled {
                     model.desktop.status = "更新服务未启用；需由维护者配置本 GPUI 发行版的更新源".into();
                     model.show_panel(window, cx);
@@ -227,7 +253,7 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
             model.desktop.checking = false;
             model.desktop.status = match result {
                 Ok(Some(update)) => {
-                    let status = format!("发现新版本 {}，可打开下载页手动更新", update.version);
+                    let status = format!("更新源报告版本 {}；请查看更新详情与安装条件", update.version);
                     model.desktop.notify("TieZ 更新", &status);
                     model.desktop.available = Some(update);
                     status
@@ -238,12 +264,146 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
             model.show_panel(window, cx);
             model.desktop.open = true;
         }
+        UiEvent::DownloadUpdate => {
+            if model.desktop.downloading || model.desktop.checking { return; }
+            let Some(update) = model.desktop.available.clone() else { return; };
+            if let Some(reason) = update.install_blocked {
+                model.desktop.status = reason;
+            } else {
+                model.desktop.staged = None;
+                model.desktop.confirm_install = false;
+                model.desktop.downloading = true;
+                model.desktop.download_cancelled = Arc::new(AtomicBool::new(false));
+                let cancelled = model.desktop.download_cancelled.clone();
+                let epoch = model.desktop.update_epoch;
+                let ui = model.desktop.ui.clone();
+                model.desktop.status = "正在下载并校验 GPUI 安装包…".into();
+                if let Err(e) = std::thread::Builder::new().name("tiez-gpui-download".into()).spawn(move || {
+                    let result = update.download(cancelled, |received, total| {
+                        let _ = ui.try_send(UiMsg::Desktop(UiEvent::UpdateProgress { epoch, received, total }));
+                    });
+                    let _ = ui.try_send(UiMsg::Desktop(UiEvent::UpdateStaged { epoch, result }));
+                }) {
+                    model.desktop.downloading = false;
+                    model.desktop.status = format!("无法启动下载: {e}");
+                }
+            }
+        }
+        UiEvent::CancelDownload => {
+            model.desktop.download_cancelled.store(true, Ordering::SeqCst);
+            model.desktop.status = "正在取消下载…".into();
+        }
+        UiEvent::UpdateProgress { epoch, received, total } => {
+            if epoch == model.desktop.update_epoch && !model.desktop.download_cancelled.load(Ordering::SeqCst) {
+                model.desktop.status = format!("正在下载并校验：{} / {} MiB", received / 1024 / 1024, total / 1024 / 1024);
+            }
+        }
+        UiEvent::UpdateStaged { epoch, result } => {
+            if epoch != model.desktop.update_epoch { return; }
+            model.desktop.downloading = false;
+            match result {
+                Ok(staged) if !model.desktop.download_cancelled.load(Ordering::SeqCst) => {
+                    model.desktop.staged = Some(staged);
+                    model.desktop.status = "GPUI 安装包签名已校验，等待您确认安装并重启".into();
+                }
+                Ok(_) => model.desktop.status = "下载已取消".into(),
+                Err(e) => model.desktop.status = format!("更新未准备好: {e}"),
+            }
+        }
+        UiEvent::RequestInstall => {
+            if model.desktop.staged.is_some() { model.desktop.confirm_install = true; }
+        }
+        UiEvent::CancelInstall => model.desktop.confirm_install = false,
+        UiEvent::ConfirmInstall => {
+            if model.desktop.confirm_install && model.desktop.staged.is_some() {
+                begin_shutdown(model, true, window, cx);
+            }
+        }
+        UiEvent::WritesDrained { attempt, error } => {
+            if !model.desktop.quitting || attempt != model.desktop.shutdown_attempt || !model.desktop.waiting_writes { return; }
+            model.desktop.waiting_writes = false;
+            if let Some(error) = error {
+                cancel_shutdown(model, format!("退出/安装已取消：{error}"), window, cx);
+            } else if !model.desktop.install_after_drain {
+                cx.quit();
+            } else if let Some(staged) = model.desktop.staged.take() {
+                let ui = model.desktop.ui.clone();
+                let data_dir = model.data_dir.clone();
+                model.desktop.status = "正在启动已确认的 GPUI 安装器…".into();
+                if let Err(e) = std::thread::Builder::new().name("tiez-gpui-install".into()).spawn(move || {
+                    let _ = ui.try_send(UiMsg::Desktop(UiEvent::InstallerLaunched(staged.launch(data_dir))));
+                }) {
+                    cancel_shutdown(model, format!("安装未启动: {e}"), window, cx);
+                }
+            } else {
+                cancel_shutdown(model, "没有已校验的 GPUI 安装包，安装已取消".into(), window, cx);
+            }
+        }
+        UiEvent::ShutdownTimeout { attempt } => {
+            if model.desktop.quitting && model.desktop.waiting_writes && attempt == model.desktop.shutdown_attempt {
+                cancel_shutdown(model, "后台操作未在 8 秒内收尾，已取消退出/安装，请稍后重试".into(), window, cx);
+            }
+        }
+        UiEvent::InstallerLaunched(result) => {
+            if !model.desktop.quitting || !model.desktop.install_after_drain { return; }
+            match result {
+                Ok(()) => cx.quit(),
+                Err(error) => cancel_shutdown(model, error, window, cx),
+            }
+        }
         UiEvent::Status(text) => {
             model.status_hint = Some(text.clone());
             model.desktop.status = text;
         }
     }
     cx.notify();
+}
+
+fn begin_shutdown(model: &mut PanelModel, install: bool, window: &mut Window, cx: &mut Context<PanelModel>) {
+    model.desktop.quitting = true;
+    model.desktop.open = true;
+    model.desktop.waiting_writes = true;
+    model.desktop.install_after_drain = install;
+    model.desktop.shutdown_attempt += 1;
+    model.desktop.download_cancelled.store(true, Ordering::SeqCst);
+    model.desktop.previously_paused = tiez_core::global_state::CLIPBOARD_MONITOR_PAUSED.swap(true, Ordering::SeqCst);
+    model.desktop.status = "正在等待后台写入收尾，最多 8 秒…".into();
+    let attempt = model.desktop.shutdown_attempt;
+    if model.ops_tx.send(OpRequest::Shutdown { attempt }).is_err() {
+        cancel_shutdown(model, "工作线程已停止，无法确认写入完成，已取消退出/安装".into(), window, cx);
+        return;
+    }
+    let ui = model.desktop.ui.clone();
+    cx.spawn(async move |_, _| {
+        smol::Timer::after(std::time::Duration::from_secs(8)).await;
+        let _ = ui.try_send(UiMsg::Desktop(UiEvent::ShutdownTimeout { attempt }));
+    }).detach();
+}
+
+fn cancel_shutdown(model: &mut PanelModel, status: String, window: &mut Window, cx: &mut Context<PanelModel>) {
+    model.desktop.quitting = false;
+    model.desktop.waiting_writes = false;
+    model.desktop.install_after_drain = false;
+    model.desktop.confirm_install = false;
+    model.desktop.status = status;
+    model.desktop.pending_preferences.clear();
+    let _ = model.ops_tx.send(OpRequest::CancelShutdown);
+    tiez_core::global_state::CLIPBOARD_MONITOR_PAUSED.store(model.desktop.previously_paused, Ordering::SeqCst);
+    model.request_list();
+    model.request_tags_info();
+    let _ = model.ops_tx.send(OpRequest::GetSettings);
+    model.show_panel(window, cx);
+    cx.notify();
+}
+
+/// OS integration teardown must not indefinitely hold the application's exit.
+pub(crate) fn join_bounded(thread: std::thread::JoinHandle<()>, label: &str) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(1);
+    while !thread.is_finished() && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    if thread.is_finished() { let _ = thread.join(); }
+    else { eprintln!("[shutdown] {label} did not stop within 1 second; detaching until process exit"); }
 }
 
 pub fn button(cx: &mut Context<PanelModel>) -> AnyElement {
@@ -264,7 +424,7 @@ pub fn render(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElemen
     if model.desktop.quitting {
         return v_flex().absolute().inset_0().occlude().p_3()
             .bg(theme.background).text_color(theme.foreground)
-            .child("正在完成已排队的操作并退出…").into_any_element();
+            .child(SharedString::from(model.desktop.status.clone())).into_any_element();
     }
     let desktop = &model.desktop;
     let prefs = desktop.prefs.clone();
@@ -277,7 +437,7 @@ pub fn render(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElemen
     let autostart_available = desktop.native.is_some() && desktop.autostart.is_some() && !desktop.autostart_pending;
     let status = desktop.status.clone();
     let available = desktop.available.clone();
-    let busy = desktop.checking;
+    let busy = desktop.checking || desktop.downloading;
     let pending = !desktop.pending_preferences.is_empty();
     let native_available = desktop.native.is_some();
 
@@ -298,17 +458,36 @@ pub fn render(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElemen
                 model.desktop.status = "已请求 Windows 显示通知；实际显示由系统通知策略决定".into();
                 cx.notify();
             })))
-        .child(control("desktop-update", if busy { "正在检查更新…" } else { "检查更新" }, !busy,
+        .child(control("desktop-update", if busy { "正在处理更新…" } else { "检查更新" }, !busy,
             cx.listener(|model, _, window, cx| dispatch(model, UiEvent::CheckUpdates, window, cx))))
-        .child(div().text_color(theme.muted_foreground).child("更新默认关闭。启用后仅检查版本并打开下载页，安装由用户完成。"))
+        .child(div().text_color(theme.muted_foreground).child("更新默认关闭。签名、GPUI 产物或发布配置不足时禁止安装；安装和重启需再次确认。"))
         .child(div().text_color(theme.muted_foreground).child("关闭面板会继续后台驻留。静默启动和开机启动均不主动弹出面板。"))
         .child(div().text_color(theme.muted_foreground).child("系统通知不包含剪贴板内容；隐藏托盘时暂停通知。"));
     if let Some(update) = available {
-        body = body.child(div().child(SharedString::from(format!("新版本 {}\n{}", update.version, update.notes))))
+        let releases_url = update.releases_url.clone();
+        body = body.child(div().child(SharedString::from(format!("更新源报告版本 {}\n{}", update.version, update.notes))))
             .child(control("desktop-download", "打开更新下载页", native_available, cx.listener(move |model, _, _, cx| {
-                model.desktop.send(Command::OpenUrl(update.releases_url.clone()));
+                model.desktop.send(Command::OpenUrl(releases_url.clone()));
                 cx.notify();
             })));
+        if let Some(reason) = update.install_blocked {
+            body = body.child(div().text_color(theme.muted_foreground).child(SharedString::from(reason)));
+        } else if model.desktop.downloading {
+            body = body.child(control("desktop-cancel-download", "取消下载", true,
+                cx.listener(|model, _, window, cx| dispatch(model, UiEvent::CancelDownload, window, cx))));
+        } else if model.desktop.staged.is_none() {
+            body = body.child(control("desktop-fetch-update", "下载并校验 GPUI 更新", true,
+                cx.listener(|model, _, window, cx| dispatch(model, UiEvent::DownloadUpdate, window, cx))));
+        } else if !model.desktop.confirm_install {
+            body = body.child(control("desktop-install-update", "安装并重启…", true,
+                cx.listener(|model, _, window, cx| dispatch(model, UiEvent::RequestInstall, window, cx))));
+        } else {
+            body = body.child("安装将关闭当前 TieZ GPUI，完成后由 GPUI 安装器重启。是否继续？")
+                .child(control("desktop-confirm-install", "确认安装并重启", true,
+                    cx.listener(|model, _, window, cx| dispatch(model, UiEvent::ConfirmInstall, window, cx))))
+                .child(control("desktop-cancel-install", "暂不安装", true,
+                    cx.listener(|model, _, window, cx| dispatch(model, UiEvent::CancelInstall, window, cx))));
+        }
     }
     body = body.child(div().child(SharedString::from(status)))
         .child(control("desktop-quit", "退出 贴汁", !model.desktop.quitting,

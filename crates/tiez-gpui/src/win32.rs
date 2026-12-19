@@ -209,7 +209,7 @@ impl Drop for IntegrationRuntime {
         unsafe {
             let _ = PostThreadMessageW(self.thread_id, WM_QUIT, Default::default(), Default::default());
         }
-        if let Some(thread) = self.thread.take() { let _ = thread.join(); }
+        if let Some(thread) = self.thread.take() { crate::desktop::join_bounded(thread, "hotkey thread"); }
     }
 }
 

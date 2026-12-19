@@ -62,7 +62,7 @@ impl Drop for Runtime {
     fn drop(&mut self) {
         let _ = self.handle.send(Command::Shutdown);
         if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
+            super::join_bounded(thread, "desktop native thread");
         }
     }
 }

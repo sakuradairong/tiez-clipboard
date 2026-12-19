@@ -346,7 +346,14 @@ impl PanelModel {
 
     pub fn handle_ui_msg(&mut self, msg: UiMsg, window: &mut Window, cx: &mut Context<Self>) {
         if self.desktop.quitting {
-            if matches!(msg, UiMsg::Op(OpReply::ShutdownReady)) { cx.quit(); }
+            match msg {
+                UiMsg::Op(OpReply::ShutdownReady { attempt, error }) => {
+                    crate::desktop::dispatch(self, crate::desktop::UiEvent::WritesDrained { attempt, error }, window, cx);
+                }
+                UiMsg::Desktop(event) => crate::desktop::dispatch(self, event, window, cx),
+                UiMsg::Op(reply @ OpReply::PasteDone { .. }) => self.handle_op_reply(reply, window, cx),
+                _ => {}
+            }
             return;
         }
         match msg {
@@ -749,7 +756,7 @@ impl PanelModel {
                 }
                 cx.notify();
             }
-            OpReply::ShutdownReady => cx.quit(),
+            OpReply::ShutdownReady { .. } | OpReply::ShutdownCancelled => {},
             OpReply::Injected { kind, error } => {
                 self.status_hint = Some(match error {
                     None => format!("已注入 {kind} 条目"),

@@ -18,7 +18,8 @@ use crate::UiMsg;
 #[derive(Debug, Clone)]
 pub enum OpRequest {
     /// FIFO shutdown barrier: complete queued operations before exiting.
-    Shutdown,
+    Shutdown { attempt: u64 },
+    CancelShutdown,
     /// Paged history load. `offset` counts persistent DB rows only.
     /// `epoch` lets the model drop replies that predate a newer request.
     LoadHistory { limit: i32, offset: i32, content_type: Option<String>, epoch: u64 },
@@ -46,7 +47,8 @@ pub enum OpRequest {
 
 #[derive(Debug)]
 pub enum OpReply {
-    ShutdownReady,
+    ShutdownReady { attempt: u64, error: Option<String> },
+    ShutdownCancelled,
     History {
         entries: Vec<ClipboardEntry>,
         limit: i32,
@@ -123,11 +125,9 @@ fn worker_loop(
     runtime: &'static tokio::runtime::Runtime,
 ) {
     while let Ok(req) = rx.recv() {
-        let shutdown = matches!(req, OpRequest::Shutdown);
         let reply = handle(&core, req, runtime);
         // UI loop is long-lived; send never blocks on an unbounded channel.
         let _ = ui_tx.send_blocking(UiMsg::Op(reply));
-        if shutdown { break; }
     }
 }
 
@@ -137,7 +137,14 @@ fn handle(
     runtime: &'static tokio::runtime::Runtime,
 ) -> OpReply {
     match req {
-        OpRequest::Shutdown => OpReply::ShutdownReady,
+        OpRequest::Shutdown { attempt } => OpReply::ShutdownReady {
+            attempt,
+            error: core.flush_pending_writes(std::time::Duration::from_secs(4)).err(),
+        },
+        OpRequest::CancelShutdown => {
+            core.resume_after_shutdown();
+            OpReply::ShutdownCancelled
+        }
         OpRequest::LoadHistory { limit, offset, content_type, epoch } => {
             match core.history(limit, offset, content_type.clone()) {
                 Ok(entries) => {

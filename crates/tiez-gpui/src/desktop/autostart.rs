@@ -55,7 +55,7 @@ impl Autostart {
 }
 
 /// Windows CommandLineToArgvW escaping, including trailing backslashes.
-fn quote(value: &str) -> String {
+pub(super) fn quote(value: &str) -> String {
     let mut result = String::from("\"");
     let mut slashes = 0;
     for ch in value.chars() {
