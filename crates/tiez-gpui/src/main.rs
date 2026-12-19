@@ -1,12 +1,12 @@
-//! TieZ GPUI main clipboard panel — stage 2 vertical slice.
+//! TieZ native Windows clipboard manager.
 //!
 //! Boots `tiez-core` (real clipboard monitoring + SQLite), renders the main
 //! panel with gpui, and bridges core events / background ops / Win32
 //! integration into one UI message loop.
 //!
 //! Debug & safety flags:
-//! - `--data-dir <path>`   isolated storage (dev/tests/smoke; NEVER touches
-//!                          the production TieZ database)
+//! - `--data-dir <path>`   explicit storage (use a new directory for isolation;
+//!                          a production path will open production data)
 //! - `--no-monitor`        skip clipboard listener (offline UI debugging)
 //! - `--hotkey <combo>`    override the toggle hotkey (e.g. "Ctrl+Shift+Space")
 //! - `--minimized`        start hidden (also accepts the legacy --autostart)
@@ -14,9 +14,11 @@
 //!                          Alt+Shift+V fallback hotkey), then exits
 //! - `--paste-target`      internal helper window used by --smoke
 //!
-//! Without `--data-dir`, storage resolves exactly like production TieZ
+//! Without `--data-dir`, storage reuses TieZ's data selection rules
 //! (`%APPDATA%\com.tiez` + portable/redirect rules via
-//! `tiez_core::startup::resolve_data_dir`).
+//! `tiez_core::startup::resolve_data_dir_preserving_installations`).
+
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod extensions;
 mod host;
@@ -105,7 +107,7 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
     let instance = match desktop::InstanceGuard::acquire() {
         Ok(Some(instance)) => instance,
         Ok(None) => return,
-        Err(e) => { eprintln!("[startup] {e}"); return; }
+        Err(e) => { startup_error(&e); return; }
     };
     let explicit_data_dir = data_dir_arg.as_ref().map(PathBuf::from);
 
@@ -136,16 +138,18 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
                 .join("com.tiez");
             // Legacy-directory confirmation without a GUI dialog: never
             // block startup; keep the legacy dir untouched and use the
-            // default one (logged loudly). Stage 3B adds the real dialog.
-            startup::resolve_data_dir(&base, &|legacy, default| {
+            // default one. An explicit --data-dir selects the other database.
+            match startup::resolve_data_dir_preserving_installations(&base, &|legacy, default| {
                 eprintln!(
                     "[startup] legacy data dir conflict: legacy={} default={} -> choosing default (legacy data left untouched)",
                     legacy.display(),
                     default.display()
                 );
                 false
-            })
-            .expect("resolve data dir")
+            }) {
+                Ok(dir) => dir,
+                Err(e) => { startup_error(&format!("解析数据目录失败: {e}")); return; }
+            }
         }
     };
 
@@ -154,6 +158,10 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
     // ------------------------------------------------------------------
     let shared = Arc::new(HostShared::new());
     let host = Arc::new(PanelHost::new(ui_tx.clone(), shared.clone()));
+    let _data_lock = match desktop::instance_data_lock(&data_dir) {
+        Ok(lock) => lock,
+        Err(e) => { startup_error(&e); return; }
+    };
     let core = Core::open(data_dir.clone(), host).expect("open tiez-core");
     println!(
         "[startup] data dir: {} (smoke={smoke}, no_monitor={no_monitor})",
@@ -334,3 +342,12 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
 
 // Re-export for the handoff docs: the startup helper comes from tiez-core.
 use tiez_core::startup;
+
+#[cfg(windows)]
+fn startup_error(message: &str) {
+    use windows::core::{w, PCWSTR};
+    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_OK, MB_ICONERROR};
+    eprintln!("[startup] {message}");
+    let wide: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+    unsafe { MessageBoxW(None, PCWSTR(wide.as_ptr()), w!("TieZ GPUI"), MB_OK | MB_ICONERROR); }
+}

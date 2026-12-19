@@ -36,6 +36,54 @@ pub fn resolve_data_dir(
     Ok(resolution.dir)
 }
 
+/// GPUI upgrade policy: keep legacy installations, registry, shortcuts and
+/// original data-directory locations intact. Only select a path here; the host
+/// must acquire its directory lock before Core::open applies any restore/schema.
+/// Reuse the shared portable/redirect/identifier decisions, without the legacy
+/// install-cleanup or whole-directory rename side effects.
+pub fn resolve_data_dir_preserving_installations(
+    default_app_dir: &Path,
+    confirm: &dyn Fn(&Path, &Path) -> bool,
+) -> std::io::Result<PathBuf> {
+    use crate::migration::{self, LegacyDataResolution};
+    let portable = std::env::current_exe().ok().and_then(|exe| {
+        exe.parent().map(|parent| parent.join("data")).filter(|dir| dir.is_dir())
+    });
+    let redirect = default_app_dir.join("datapath.txt");
+    let redirect_exists = redirect.try_exists()?;
+    let content = if redirect_exists { Some(std::fs::read_to_string(&redirect)?) } else { None };
+    let choice = migration::choose_data_dir(default_app_dir, redirect_exists, content.as_deref(), portable.as_deref());
+    if !choice.legacy_allowed { return Ok(choice.dir); }
+
+    if !default_app_dir.join("clipboard.db").try_exists()? {
+        let mut candidates: Vec<PathBuf> = Vec::new();
+        let mut resolved: Vec<PathBuf> = Vec::new();
+        for old in migration::discover_old_tiezhi_dirs(default_app_dir) {
+            let old_redirect = old.join("datapath.txt");
+            let redirected = if old_redirect.try_exists()? {
+                let raw = std::fs::read_to_string(old_redirect)?;
+                let target = PathBuf::from(raw.trim());
+                if !raw.trim().is_empty() && target.join("clipboard.db").is_file() { Some(target) } else { None }
+            } else { None };
+            let candidate = redirected.unwrap_or(old);
+            if candidate.join("clipboard.db").try_exists()? {
+                let real = std::fs::canonicalize(&candidate)?;
+                if !resolved.contains(&real) { resolved.push(real); candidates.push(candidate); }
+            }
+        }
+        match candidates.len() {
+            0 => {},
+            1 => return Ok(candidates.remove(0)),
+            _ => return Err(std::io::Error::other("检测到多份旧贴汁数据；保留全部目录，请通过 --data-dir 明确选择")),
+        }
+    }
+    Ok(match migration::evaluate_legacy_identifier_data(default_app_dir) {
+        LegacyDataResolution::Adopt { legacy_dir } => legacy_dir,
+        LegacyDataResolution::Ambiguous { legacy_dir } if confirm(&legacy_dir, default_app_dir) => legacy_dir,
+        _ => choice.dir,
+    })
+}
+
 pub struct StartupSettings {
     pub theme: String,
     pub persistent: bool,

@@ -8,6 +8,7 @@ mod native;
 mod updater;
 
 pub use instance::InstanceGuard;
+pub use instance::lock_data_dir as instance_data_lock;
 pub use native::Runtime;
 
 use std::collections::{HashMap, HashSet};
