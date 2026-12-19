@@ -346,8 +346,7 @@ impl SettingsModel {
         cx.notify();
     }
 
-    /// Clear the custom background path (safe: keeps the setting empty, the
-    /// file itself is never touched).
+    /// Clear the custom background path (the image file is never deleted).
     pub fn clear_background(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
         self.set_key("app.custom_background", String::new(), cx);
         self.hint = Some("自定义背景已停用".into());
@@ -469,7 +468,9 @@ impl SettingsModel {
             OpReply::SettingSaved { key, value, error } => {
                 if let Some(e) = error {
                     log::warn!("save setting {key} failed: {e}");
-                    // Roll the optimistic write back into view on next sync.
+                    // Optimistic write stays visible but flagged; the next
+                    // Settings snapshot restores the persisted truth.
+                    self.hint = Some(format!("保存设置失败（保留原值待刷新）: {e}"));
                 } else {
                     self.vals.insert(key.clone(), value.clone());
                 }
@@ -833,10 +834,11 @@ impl SettingsModel {
             .into_any_element()
     }
 
-    /// Custom background status + clear (importing a new image needs the
-    /// old frontend's file picker; GPUI only consumes the saved path).
+    /// Custom background status + pick/replace + clear. Clearing empties
+    /// the setting only — the image file itself is never touched.
     fn render_background_row(&self, cx: &mut Context<Self>) -> AnyElement {
         let border = cx.theme().border;
+        let accent = cx.theme().accent;
         let path = self.val("app.custom_background");
         let file_name = std::path::Path::new(&path)
             .file_name()
@@ -863,25 +865,93 @@ impl SettingsModel {
                     .text_color(if has { cx.theme().foreground } else { cx.theme().muted_foreground })
                     .child(SharedString::from(status)),
             )
-            .when(has, |row| {
-                row.child(
-                    div()
-                        .id("bg-clear")
-                        .cursor_pointer()
-                        .px_2()
-                        .py_0p5()
-                        .rounded(px(6.))
-                        .text_size(px(11.))
-                        .border_1()
-                        .border_color(border)
-                        .hover(|s| s.bg(border.opacity(0.15)))
-                        .on_mouse_down(gpui::MouseButton::Left, cx.listener(
-                            |this, _ev, window, cx| this.clear_background(window, cx),
-                        ))
-                        .child("清除"),
-                )
-            })
+            .child(
+                h_flex()
+                    .gap_1()
+                    // Native file picker (gpui → IFileOpenDialog): selecting a
+                    // file replaces the setting; cancel/failure keeps it.
+                    .child(
+                        div()
+                            .id("bg-pick")
+                            .cursor_pointer()
+                            .px_2()
+                            .py_0p5()
+                            .rounded(px(6.))
+                            .text_size(px(11.))
+                            .text_color(accent)
+                            .border_1()
+                            .border_color(accent.opacity(0.5))
+                            .hover(|s| s.bg(accent.opacity(0.12)))
+                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(
+                                |this, _ev, _window, cx| this.pick_background(cx),
+                            ))
+                            .child(if has { "更换图片…" } else { "选择图片…" }),
+                    )
+                    .when(has, |row| {
+                        row.child(
+                            div()
+                                .id("bg-clear")
+                                .cursor_pointer()
+                                .px_2()
+                                .py_0p5()
+                                .rounded(px(6.))
+                                .text_size(px(11.))
+                                .border_1()
+                                .border_color(border)
+                                .hover(|s| s.bg(border.opacity(0.15)))
+                                .on_mouse_down(gpui::MouseButton::Left, cx.listener(
+                                    |this, _ev, window, cx| this.clear_background(window, cx),
+                                ))
+                                .child("清除"),
+                        )
+                    }),
+            )
             .into_any_element()
+    }
+
+    /// Open the platform file picker (gpui's `prompt_for_paths`, native
+    /// `IFileOpenDialog` owned by the active window) and persist the chosen
+    /// path as `app.custom_background`. Cancel (`None`), dialog errors and
+    /// invalid paths all leave the previous config untouched; clearing
+    /// never deletes the image file.
+    pub fn pick_background(&mut self, cx: &mut Context<Self>) {
+        let options = gpui::PathPromptOptions {
+            files: true,
+            directories: false,
+            multiple: false,
+            prompt: Some("选择背景图".into()),
+        };
+        let rx = cx.prompt_for_paths(options);
+        cx.spawn(async move |this, cx| {
+            // Outer Err = channel cancelled (app shutting down); inner Err =
+            // dialog failure; None = user cancelled. All keep the old value.
+            let Ok(Ok(Some(paths))) = rx.await else {
+                return;
+            };
+            let Some(path) = paths.into_iter().next() else {
+                return;
+            };
+            let _ = this.update(cx, |this, cx| {
+                let path = path.display().to_string();
+                // Mirror the core's `app.custom_background` validation
+                // (≤4096 chars, no control characters) plus existence, so
+                // an invalid pick never overwrites a working config.
+                if path.chars().count() > 4096 || path.chars().any(|c| c <= '\u{1f}') {
+                    this.hint = Some("路径无效（过长或含非法字符），已保留原配置".into());
+                } else if !std::path::Path::new(&path).is_file() {
+                    this.hint = Some("所选路径不是文件，已保留原配置".into());
+                } else {
+                    this.set_key("app.custom_background", path.clone(), cx);
+                    let name = std::path::Path::new(&path)
+                        .file_name()
+                        .map(|n| n.to_string_lossy().to_string())
+                        .unwrap_or_else(|| path.clone());
+                    this.hint = Some(format!("背景图已更换: {name}（保存失败会自动回滚）"));
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
     /// Accent hex input + apply/clear, and the radius row sits next to it.
