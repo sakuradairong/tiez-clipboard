@@ -1261,11 +1261,10 @@ fn section_title(title: &'static str) -> AnyElement {
 fn nav_card(id: &'static str, title: &'static str, detail: &'static str,
     listener: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
     cx: &Context<SettingsModel>) -> AnyElement {
-    h_flex().id(id).w_full().flex_none().min_h(px(52.)).px_3().py_2().gap_2()
+    ui::keyboard_button(h_flex().id(id).w_full().flex_none().min_h(px(52.)).px_3().py_2().gap_2()
         .items_center().rounded(px(11.)).bg(cx.theme().secondary)
         .border_1().border_color(cx.theme().border.opacity(0.5)).occlude().cursor_pointer()
-        .hover(|s| s.bg(cx.theme().secondary_hover))
-        .on_mouse_down(gpui::MouseButton::Left, listener)
+        .hover(|s| s.bg(cx.theme().secondary_hover)), cx.theme().accent, listener)
         .child(v_flex().flex_1().min_w_0().gap_1()
             .child(div().text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
             .child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).child(detail)))

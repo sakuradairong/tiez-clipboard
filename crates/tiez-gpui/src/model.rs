@@ -278,6 +278,7 @@ pub struct PanelModel {
     pub tools_open: bool,
     pub action_menu: Option<i64>,
     pub pinned_collapsed: bool,
+    pub extensions_from_settings: bool,
     settings_writes_enabled: Arc<std::sync::atomic::AtomicBool>,
     /// Compact-preview popup window (opened on first qualifying hover).
     pub preview_window: Option<WindowHandle<preview::PreviewModel>>,
@@ -401,6 +402,7 @@ impl PanelModel {
             tools_open: false,
             action_menu: None,
             pinned_collapsed: false,
+            extensions_from_settings: false,
             settings_writes_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             preview_window: None,
             preview_opening: false,
@@ -1124,6 +1126,8 @@ impl PanelModel {
         if self.settings_open { self.settings_back(window, cx); return; }
         if self.extensions.lane.is_some() {
             self.extensions.close();
+            self.settings_open = self.extensions_from_settings;
+            self.extensions_from_settings = false;
             cx.notify();
             return;
         }

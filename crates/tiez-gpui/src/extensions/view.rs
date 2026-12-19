@@ -376,14 +376,13 @@ fn render_ocr(model: &mut PanelModel, window: &mut Window, cx: &mut Context<Pane
 }
 
 fn lane_shell(
-    title: &'static str,
+    _title: &'static str,
     intro: &'static str,
     model: &mut PanelModel,
     window: &mut Window,
     cx: &mut Context<PanelModel>,
     body: impl IntoElement,
 ) -> gpui::Div {
-    let theme = cx.theme().clone();
     let _ = window;
     v_flex()
         .flex_1()
@@ -391,30 +390,6 @@ fn lane_shell(
         .px_2()
         .py_1()
         .gap_1()
-        .child(
-            h_flex()
-                .justify_between()
-                .items_center()
-                .child(div().id("extension-drag-title").flex_1().min_w_0()
-                    .window_control_area(gpui::WindowControlArea::Drag)
-                    .text_size(px(13.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
-                .child(
-                    div()
-                        .id("ext-back")
-                        .cursor_pointer()
-                        .px_2()
-                        .py_1()
-                        .rounded(px(6.))
-                        .text_size(px(11.))
-                        .text_color(theme.muted_foreground)
-                        .hover(|s| s.bg(theme.accent.opacity(0.12)))
-                        .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _e, _w, cx| {
-                            this.extensions.close();
-                            cx.notify();
-                        }))
-                        .child("返回 (Esc)"),
-                ),
-        )
         .child(note(intro))
         .child(
             div()
