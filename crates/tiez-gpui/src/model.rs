@@ -7,15 +7,15 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use gpui::{
-    actions, App, AppContext, Context, Entity, Focusable, ScrollStrategy,
-    UniformListScrollHandle, Window, prelude::*,
+    actions, px, size, App, AppContext, Bounds, Context, Entity, Focusable, ScrollStrategy,
+    TitlebarOptions, UniformListScrollHandle, Window, WindowBounds, WindowHandle, WindowKind,
+    WindowOptions, prelude::*,
 };
-use gpui_component::{Theme, ThemeMode, input::InputState};
+use gpui_component::input::InputState;
 
 use crate::host::HostShared;
 use crate::ops::{OpReply, OpRequest};
-use crate::ui;
-use crate::win32;
+use crate::{preview, settings, theme, ui, win32};
 use crate::{UiMsg, WinEvent};
 
 use tiez_core::domain::models::ClipboardEntry;
@@ -40,6 +40,7 @@ actions!(
         MovePinnedDownAct,
         OpenDetailAct,
         RequestClearHistoryAct,
+        OpenSettingsAct,
     ]
 );
 
@@ -60,6 +61,8 @@ pub fn install_keybindings(cx: &mut App) {
         KeyBinding::new("escape", DismissPanel, None),
         KeyBinding::new("alt-shift-t", ToggleThemeAct, None),
         KeyBinding::new("alt-shift-T", ToggleThemeAct, None),
+        KeyBinding::new("alt-s", OpenSettingsAct, None),
+        KeyBinding::new("alt-S", OpenSettingsAct, None),
         KeyBinding::new("alt-shift-n", TogglePinModeAct, None),
         KeyBinding::new("alt-shift-N", TogglePinModeAct, None),
         KeyBinding::new("alt-shift-l", ToggleTagOnlyAct, None),
@@ -191,6 +194,16 @@ pub struct PanelConfig {
     pub width: f32,
     pub height: f32,
     pub smoke: bool,
+    /// `app.theme` (normalized to a built-in id at startup).
+    pub theme_id: String,
+    /// `app.color_mode` raw value ("system" | "light" | "dark").
+    pub color_mode: String,
+    /// `app.compact_mode` — gates the hover compact-preview popup.
+    pub compact_mode: bool,
+    /// `app.clipboard_item_font_size` (11..=18).
+    pub item_font_size: i32,
+    /// `app.clipboard_tag_font_size` (8..=14).
+    pub tag_font_size: i32,
 }
 
 pub struct PanelModel {
@@ -230,6 +243,26 @@ pub struct PanelModel {
     pub counters: EventCounters,
     pub ops_tx: std::sync::mpsc::Sender<OpRequest>,
     pub smoke_mode: bool,
+    /// `app.theme` normalized id; applied through `theme::apply`.
+    pub theme_id: String,
+    /// Raw `app.color_mode` value ("system" | "light" | "dark").
+    pub color_mode: String,
+    /// Whether hover shows the compact preview popup.
+    pub compact_mode: bool,
+    pub item_font_size: i32,
+    pub tag_font_size: i32,
+    /// Settings-center window (opened on demand, hidden instead of closed).
+    pub settings_window: Option<WindowHandle<settings::SettingsModel>>,
+    /// Compact-preview popup window (opened on first qualifying hover).
+    pub preview_window: Option<WindowHandle<preview::PreviewModel>>,
+    /// True while the preview window's async open is in flight.
+    preview_opening: bool,
+    /// Entry waiting for the preview window to finish opening, with the
+    /// hover epoch it belongs to.
+    preview_pending: Option<(u64, ClipboardEntry)>,
+    /// Monotonic hover generation; bumping it cancels the pending 1s
+    /// hover timer and any pending preview open.
+    pub hover_epoch: u64,
     thumbnails: HashMap<i64, Arc<gpui::RenderImage>>,
     pending_thumbnails: HashSet<i64>,
     _activation_sub: Option<gpui::Subscription>,
@@ -249,8 +282,9 @@ impl PanelModel {
         shared.set_hwnd(panel_hwnd as usize);
         shared.pinned.store(config.pinned, std::sync::atomic::Ordering::SeqCst);
 
-        let mode = if config.light { ThemeMode::Light } else { ThemeMode::Dark };
-        Theme::change(mode, Some(window), cx);
+        // Global theme: mode (gpui-component light/dark) + TieZ palette
+        // override for the configured `app.theme`.
+        theme::apply(&config.theme_id, &config.color_mode, Some(window), cx);
 
         // The search box drives live filtering (IME-safe via gpui platform
         // input handler; see stage-1 PoC report).
@@ -307,6 +341,16 @@ impl PanelModel {
             counters: EventCounters::default(),
             ops_tx,
             smoke_mode: config.smoke,
+            theme_id: config.theme_id,
+            color_mode: config.color_mode,
+            compact_mode: config.compact_mode,
+            item_font_size: config.item_font_size,
+            tag_font_size: config.tag_font_size,
+            settings_window: None,
+            preview_window: None,
+            preview_opening: false,
+            preview_pending: None,
+            hover_epoch: 0,
             thumbnails: HashMap::new(),
             pending_thumbnails: HashSet::new(),
             _activation_sub: Some(activation_sub),
@@ -397,6 +441,7 @@ impl PanelModel {
                 // next hotkey toggle shows instead of hides.
                 self.visible = false;
                 self.pasting = false;
+                self.hover_preview_ended(cx);
                 cx.notify();
             }
             WinEvent::ResetNav => {
@@ -567,6 +612,9 @@ impl PanelModel {
     // ------------------------------------------------------------------
 
     pub fn handle_op_reply(&mut self, reply: OpReply, window: &mut Window, cx: &mut Context<Self>) {
+        // Aux windows filter the replies they care about (settings
+        // snapshots, saves, content fetches) from the same single bridge.
+        self.forward_op_reply(&reply, cx);
         match reply {
             OpReply::History { entries, limit, offset: _, content_type: _, db_rows, epoch, error } => {
                 // Drop replies that predate a newer request: they would wipe
@@ -713,15 +761,16 @@ impl PanelModel {
                 if let Some(e) = error {
                     self.status_hint = Some(format!("保存设置失败: {e}"));
                 } else if key == "app.color_mode" {
-                    // Event loop will confirm via SettingsChanged; apply now.
-                    self.apply_color_mode(&value, window, cx);
+                    // Optimistic apply; the SettingsChanged event re-syncs
+                    // via the full snapshot.
+                    self.color_mode = value.clone();
+                    self.light = theme::prefers_light(&value);
+                    theme::apply(&self.theme_id, &self.color_mode, Some(window), cx);
                 }
                 cx.notify();
             }
             OpReply::Settings(map) => {
-                if let Some(mode) = map.get("app.color_mode") {
-                    self.apply_color_mode(mode, window, cx);
-                }
+                self.apply_settings_snapshot(&map, window, cx);
             }
             OpReply::Injected { kind, error } => {
                 self.status_hint = Some(match error {
@@ -747,18 +796,43 @@ impl PanelModel {
         }
     }
 
-    fn apply_color_mode(&mut self, mode: &str, window: &mut Window, cx: &mut Context<Self>) {
-        let want_light = match mode {
-            "light" => true,
-            "dark" => false,
-            _ => return, // "system" handled at startup only
-        };
-        if want_light != self.light {
-            self.light = want_light;
-            let m = if want_light { ThemeMode::Light } else { ThemeMode::Dark };
-            Theme::change(m, Some(window), cx);
-            cx.notify();
+    /// Apply an appearance snapshot (from `OpReply::Settings`, which follows
+    /// `Event::SettingsChanged`): theme id, color mode, compact preview gate
+    /// and list font sizes. The gpui-component theme is global, so this also
+    /// refreshes any open aux windows.
+    fn apply_settings_snapshot(
+        &mut self,
+        map: &HashMap<String, String>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(t) = map.get("app.theme") {
+            self.theme_id = theme::normalize(t).to_string();
         }
+        if let Some(mode) = map.get("app.color_mode") {
+            if matches!(mode.as_str(), "system" | "light" | "dark") && *mode != self.color_mode {
+                self.color_mode = mode.clone();
+            }
+        }
+        let want_light = theme::prefers_light(&self.color_mode);
+        self.light = want_light;
+        if let Some(v) = map.get("app.compact_mode") {
+            let compact = v == "true";
+            if compact != self.compact_mode {
+                self.compact_mode = compact;
+                if !compact {
+                    self.hover_preview_ended(cx);
+                }
+            }
+        }
+        if let Some(v) = map.get("app.clipboard_item_font_size").and_then(|v| v.parse::<i32>().ok()) {
+            self.item_font_size = v.clamp(11, 18);
+        }
+        if let Some(v) = map.get("app.clipboard_tag_font_size").and_then(|v| v.parse::<i32>().ok()) {
+            self.tag_font_size = v.clamp(8, 14);
+        }
+        theme::apply(&self.theme_id, &self.color_mode, Some(window), cx);
+        cx.notify();
     }
 
     // ------------------------------------------------------------------
@@ -878,7 +952,22 @@ impl PanelModel {
             key: "app.color_mode".into(),
             value: next.into(),
         });
-        self.apply_color_mode(next, window, cx);
+        self.color_mode = next.into();
+        self.light = next == "light";
+        theme::apply(&self.theme_id, &self.color_mode, Some(window), cx);
+        cx.notify();
+    }
+
+    /// Search-bar "设置" button / Alt+S: open the settings center or bring
+    /// the existing one back.
+    pub fn on_open_settings(&mut self, _: &OpenSettingsAct, _w: &mut Window, cx: &mut Context<Self>) {
+        if let Some(handle) = self.settings_window.clone() {
+            if handle.update(cx, |m, window, cx| m.show(window, cx)).is_ok() {
+                return;
+            }
+            self.settings_window = None;
+        }
+        self.open_settings_window(cx);
     }
 
     pub fn on_toggle_pin_mode(&mut self, _: &TogglePinModeAct, _w: &mut Window, cx: &mut Context<Self>) {
@@ -1057,6 +1146,8 @@ impl PanelModel {
             win32::ensure_panel_foreground(win32::HWND(hwnd as *mut _), 10);
             self.input.focus_handle(cx).focus(window, cx);
         }
+        // Fresh summon: any stale compact preview goes away.
+        self.hover_preview_ended(cx);
         self.request_list();
         cx.notify();
     }
@@ -1070,6 +1161,7 @@ impl PanelModel {
         win32::hide_panel_window(win32::HWND(hwnd as *mut _));
         self.shared.focused.store(false, std::sync::atomic::Ordering::SeqCst);
         self.visible = false;
+        self.hover_preview_ended(cx);
         cx.notify();
     }
 
@@ -1133,9 +1225,172 @@ impl PanelModel {
     pub(crate) fn thumbnail(&self, id: i64) -> Option<&Arc<gpui::RenderImage>> {
         self.thumbnails.get(&id)
     }
+
+    // ------------------------------------------------------------------
+    // Aux windows (settings center / compact preview) — stage 3B wiring
+    // ------------------------------------------------------------------
+
+    /// One shared bridge loop fans op replies out to the aux windows; each
+    /// model filters for the variants it owns.
+    fn forward_op_reply(&mut self, reply: &OpReply, cx: &mut Context<Self>) {
+        if let Some(handle) = self.settings_window.clone() {
+            if handle.update(cx, |m, _w, cx| m.on_op_reply(reply, cx)).is_err() {
+                self.settings_window = None;
+            }
+        }
+        if let Some(handle) = self.preview_window.clone() {
+            if handle.update(cx, |m, _w, cx| m.on_op_reply(reply, cx)).is_err() {
+                self.preview_window = None;
+            }
+        }
+    }
+
+    /// Open the settings-center window (normal, movable, native titlebar;
+    /// X and Esc hide it, never close — the panel keeps the handle).
+    fn open_settings_window(&mut self, cx: &mut Context<Self>) {
+        let config = settings::SettingsConfig {
+            ops_tx: self.ops_tx.clone(),
+            data_dir: self.data_dir.clone(),
+            hotkey_label: self.hotkey_label.clone(),
+        };
+        cx.spawn(async move |this, cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: gpui::Point::default(),
+                    size: size(px(680.), px(560.)),
+                })),
+                titlebar: Some(TitlebarOptions {
+                    title: Some("TieZ 设置".into()),
+                    appears_transparent: false,
+                    traffic_light_position: None,
+                }),
+                focus: true,
+                show: false,
+                kind: WindowKind::Normal,
+                is_movable: true,
+                is_resizable: true,
+                window_min_size: Some(size(px(520.), px(420.))),
+                ..WindowOptions::default()
+            };
+            let opened = cx
+                .open_window(options, move |window, cx| {
+                    // Intercept the titlebar X: hide, keep the entity alive.
+                    let hwnd = hwnd_of(window).unwrap_or(0);
+                    window.on_window_should_close(cx, move |_window, _cx| {
+                        if hwnd != 0 {
+                            win32::hide_panel_window(win32::HWND(hwnd as *mut _));
+                        }
+                        false
+                    });
+                    cx.new(|cx| settings::SettingsModel::new(window, cx, config))
+                })
+                .await;
+            match opened {
+                Ok(handle) => {
+                    // Center on the panel's monitor, then focus.
+                    let _ = handle.update(cx, |m, window, cx| m.show(window, cx));
+                    let _ = this.update(cx, |m, _cx| m.settings_window = Some(handle));
+                }
+                Err(e) => log::error!("open settings window failed: {e}"),
+            }
+        })
+        .detach();
+    }
+
+    /// Hover entered a card: start the 1s compact-preview timer (old
+    /// frontend parity). No-op unless compact mode is on and the panel is
+    /// visible.
+    pub fn hover_preview_started(&mut self, row: usize, cx: &mut Context<Self>) {
+        if !self.compact_mode || !self.visible {
+            return;
+        }
+        let Some(entry) = self
+            .filtered
+            .get(row)
+            .and_then(|&i| self.entries.get(i))
+            .cloned()
+        else {
+            return;
+        };
+        self.hover_epoch += 1;
+        let epoch = self.hover_epoch;
+        if self.preview_window.is_none() && !self.preview_opening {
+            self.preview_pending = Some((epoch, entry.clone()));
+            self.ensure_preview_window(cx);
+        }
+        let delay = std::time::Duration::from_millis(1000);
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(delay).await;
+            let _ = this.update(cx, |this, cx| {
+                if this.hover_epoch == epoch && this.compact_mode && this.visible {
+                    if let Some(handle) = this.preview_window.clone() {
+                        let _ = handle.update(cx, |p, _w, cx| p.show_entry(entry.clone(), cx));
+                    }
+                }
+            });
+        })
+        .detach();
+    }
+
+    /// Hover left / panel hidden / compact mode off: cancel pending timers
+    /// and hide the popup.
+    pub fn hover_preview_ended(&mut self, cx: &mut Context<Self>) {
+        self.hover_epoch += 1;
+        self.preview_pending = None;
+        if let Some(handle) = self.preview_window.clone() {
+            let _ = handle.update(cx, |p, _w, cx| p.hide(cx));
+        }
+    }
+
+    /// Lazily open the click-through preview popup once; reused afterwards.
+    fn ensure_preview_window(&mut self, cx: &mut Context<Self>) {
+        if self.preview_window.is_some() || self.preview_opening {
+            return;
+        }
+        self.preview_opening = true;
+        let ops_tx = self.ops_tx.clone();
+        let panel_hwnd = self.shared.hwnd();
+        cx.spawn(async move |this, cx| {
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds {
+                    origin: gpui::Point::default(),
+                    size: size(px(360.), px(280.)),
+                })),
+                titlebar: None,
+                focus: false,
+                show: false,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                ..WindowOptions::default()
+            };
+            let opened = cx
+                .open_window(options, move |window, cx| {
+                    cx.new(|cx| preview::PreviewModel::new(window, cx, ops_tx, panel_hwnd))
+                })
+                .await;
+            let _ = this.update(cx, |m, cx| {
+                m.preview_opening = false;
+                match opened {
+                    Ok(handle) => {
+                        m.preview_window = Some(handle.clone());
+                        // Flush an entry that arrived while opening.
+                        if let Some((epoch, entry)) = m.preview_pending.take() {
+                            if m.hover_epoch == epoch && m.compact_mode && m.visible {
+                                let _ =
+                                    handle.update(cx, |p, _w, cx| p.show_entry(entry, cx));
+                            }
+                        }
+                    }
+                    Err(e) => log::error!("open preview window failed: {e}"),
+                }
+            });
+        })
+        .detach();
+    }
 }
 
-fn hwnd_of(window: &Window) -> Option<isize> {
+pub(crate) fn hwnd_of(window: &Window) -> Option<isize> {
     let handle = raw_window_handle::HasWindowHandle::window_handle(window).ok()?;
     match handle.as_raw() {
         raw_window_handle::RawWindowHandle::Win32(h) => Some(h.hwnd.get()),

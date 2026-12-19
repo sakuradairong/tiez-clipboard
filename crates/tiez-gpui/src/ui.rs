@@ -43,6 +43,7 @@ pub fn render_panel(
         .on_action(cx.listener(PanelModel::on_move_pinned_down))
         .on_action(cx.listener(PanelModel::on_open_detail))
         .on_action(cx.listener(PanelModel::on_request_clear_history))
+        .on_action(cx.listener(PanelModel::on_open_settings))
         .relative()
         .size_full()
         .flex()
@@ -122,6 +123,13 @@ fn render_search_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Di
             chip_button_toggle("theme", if light { "亮" } else { "暗" }, light, accent, cx.listener(
                 |this, _ev, window, cx| {
                     this.on_toggle_theme(&crate::model::ToggleThemeAct, window, cx);
+                },
+            )),
+        )
+        .child(
+            chip_button("settings", "设置", muted, cx.listener(
+                |this, _ev, window, cx| {
+                    this.on_open_settings(&crate::model::OpenSettingsAct, window, cx);
                 },
             )),
         )
@@ -331,15 +339,24 @@ fn render_card(model: &mut PanelModel, row: usize, cx: &mut Context<PanelModel>)
     let badge = type_badge(&entry.content_type, theme.background);
     let time = concise_time(entry.timestamp);
 
-    // Card container: selection visuals only (no click handler; the inner
-    // body handles paste, the action column handles quick actions).
+    // Card container: selection visuals + hover tracking for the compact
+    // preview popup (old frontend: 1s hover → show, leave → hide).
+    let item_font = model.item_font_size as f32;
     let mut card = h_flex()
+        .id(SharedString::from(format!("card-row-{row}")))
         .group("card")
         .h(px(CARD_H))
         .mb_1()
         .rounded(px(8.))
         .border_1()
         .overflow_hidden()
+        .on_hover(cx.listener(move |this, hovered: &bool, _window, cx| {
+            if *hovered {
+                this.hover_preview_started(row, cx);
+            } else {
+                this.hover_preview_ended(cx);
+            }
+        }))
         .when(selected, |d| {
             d.bg(theme.accent.opacity(0.16))
                 .border_color(theme.accent)
@@ -400,7 +417,7 @@ fn render_card(model: &mut PanelModel, row: usize, cx: &mut Context<PanelModel>)
         )
         .child(
             div()
-                .text_size(px(12.5))
+                .text_size(px(item_font))
                 .line_height(relative(1.25))
                 .truncate()
                 .child(SharedString::from(l1.to_string())),
@@ -408,7 +425,7 @@ fn render_card(model: &mut PanelModel, row: usize, cx: &mut Context<PanelModel>)
         .when_some(l2, |d, l2| {
             d.child(
                 div()
-                    .text_size(px(11.))
+                    .text_size(px((item_font - 2.).max(10.)))
                     .line_height(relative(1.2))
                     .truncate()
                     .text_color(theme.muted_foreground)
@@ -417,6 +434,7 @@ fn render_card(model: &mut PanelModel, row: usize, cx: &mut Context<PanelModel>)
         });
 
     // Meta line: source · time · pin flag · use count · tag chips.
+    let tag_font = model.tag_font_size as f32 - 1.5;
     let mut meta = h_flex().gap_1().text_size(px(10.)).text_color(theme.muted_foreground);
     meta = meta
         .child(SharedString::from(short_source(&entry.source_app)))
@@ -438,7 +456,7 @@ fn render_card(model: &mut PanelModel, row: usize, cx: &mut Context<PanelModel>)
             div()
                 .px_1()
                 .rounded(px(4.))
-                .text_size(px(9.5))
+                .text_size(px(tag_font))
                 .text_color(color)
                 .border_1()
                 .border_color(color.opacity(0.5))
@@ -544,7 +562,7 @@ fn render_footer(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
     let (border, secondary, muted) = (theme.border, theme.secondary, theme.muted_foreground);
     let status = model.status_line();
     let hint = model.status_hint.clone().unwrap_or_else(|| {
-        "↑↓ 选择 · Enter 粘贴 · Shift+Enter 纯文本 · Alt+P 置顶 · Alt+X 删除 · Alt+G 标签 · Alt+D 详情 · Alt+↑↓ 排序 · Esc 清词/隐藏 · Ctrl+Shift+Del 清空"
+        "↑↓ 选择 · Enter 粘贴 · Shift+Enter 纯文本 · Alt+P 置顶 · Alt+X 删除 · Alt+G 标签 · Alt+D 详情 · Alt+↑↓ 排序 · Esc 清词/隐藏 · Ctrl+Shift+Del 清空 · Alt+S 设置"
             .to_string()
     });
     let data_dir = model.data_dir.clone();
@@ -885,7 +903,7 @@ fn type_name(content_type: &str) -> &'static str {
     }
 }
 
-fn type_badge(content_type: &str, panel_bg: Hsla) -> Div {
+pub(crate) fn type_badge(content_type: &str, panel_bg: Hsla) -> Div {
     let (label, color): (_, Hsla) = match content_type {
         "text" | "code" => ("TXT", rgb(0x60a5fa).into()),
         "rich_text" => ("HTML", rgb(0xf472b6).into()),
@@ -910,7 +928,7 @@ fn type_badge(content_type: &str, panel_bg: Hsla) -> Div {
         .child(SharedString::from(label))
 }
 
-fn short_source(app: &str) -> String {
+pub(crate) fn short_source(app: &str) -> String {
     let stem = app.strip_suffix(".exe").unwrap_or(app);
     let mut s: String = stem.chars().take(18).collect();
     if stem.chars().count() > 18 {

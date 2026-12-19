@@ -20,7 +20,10 @@
 mod host;
 mod model;
 mod ops;
+mod preview;
+mod settings;
 mod smoke;
+mod theme;
 mod ui;
 
 #[cfg(windows)]
@@ -149,6 +152,20 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
         "dark" => false,
         _ => win32::system_prefers_light(),
     };
+    let theme_id = theme::normalize(
+        settings.get("app.theme").map(|s| s.as_str()).unwrap_or_default(),
+    ).to_string();
+    let compact_mode = settings.get("app.compact_mode").map(|v| v == "true").unwrap_or(false);
+    let item_font_size = settings
+        .get("app.clipboard_item_font_size")
+        .and_then(|v| v.parse::<i32>().ok())
+        .map(|v| v.clamp(11, 18))
+        .unwrap_or(13);
+    let tag_font_size = settings
+        .get("app.clipboard_tag_font_size")
+        .and_then(|v| v.parse::<i32>().ok())
+        .map(|v| v.clamp(8, 14))
+        .unwrap_or(11);
     let start_pinned = settings.get("app.window_pinned").map(|v| v == "true").unwrap_or(false);
     let hotkey_setting = settings.get("app.hotkey").cloned();
     let width = settings
@@ -209,6 +226,11 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
             width,
             height,
             smoke,
+            theme_id,
+            color_mode: color_mode.clone(),
+            compact_mode,
+            item_font_size,
+            tag_font_size,
         };
 
         cx.spawn(async move |cx| {

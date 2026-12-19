@@ -41,7 +41,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     GWL_EXSTYLE, HWND_TOPMOST, MSG,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
-    SW_RESTORE, SWP_NOACTIVATE, SWP_SHOWWINDOW, WM_HOTKEY, WS_EX_NOACTIVATE,
+    SW_RESTORE, SWP_NOACTIVATE, SWP_SHOWWINDOW, WM_HOTKEY, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
 };
 
 // ---------------------------------------------------------------------------
@@ -408,6 +409,19 @@ pub fn ex_style_has_noactivate(hwnd: HWND) -> bool {
     unsafe {
         let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
         (ex & WS_EX_NOACTIVATE.0 as isize) != 0
+    }
+}
+
+/// Click-through display window (compact preview): WS_EX_TRANSPARENT passes
+/// mouse events to whatever is underneath, WS_EX_LAYERED keeps the
+/// hit-test exemption reliable, WS_EX_NOACTIVATE stops focus stealing.
+/// Mirrors the old frontend's `setIgnoreCursorEvents(true)`.
+pub fn set_click_through(hwnd: HWND, on: bool) {
+    unsafe {
+        let ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let mask = (WS_EX_TRANSPARENT.0 | WS_EX_LAYERED.0 | WS_EX_NOACTIVATE.0) as isize;
+        let next = if on { ex | mask } else { ex & !mask };
+        SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
     }
 }
 
