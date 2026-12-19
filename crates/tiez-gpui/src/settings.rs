@@ -3,7 +3,7 @@
 //! persisting every change through the ops worker (`OpRequest::SaveSetting`),
 //! i.e. through `tiez-core` validation and the settings repository.
 //!
-//! Home contains only groups backed by current host features. Navigation never
+//! Home mirrors the original order and explicitly explains missing features. Navigation never
 //! moves or activates another HWND; writes retain the existing ops bridge.
 
 use std::collections::HashMap;
