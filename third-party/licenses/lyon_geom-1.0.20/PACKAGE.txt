@@ -1,0 +1,23 @@
+[package]
+edition = "2018"
+name = "lyon_geom"
+version = "1.0.20"
+authors = ["Nicolas Silva <nical@fastmail.com>"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "2D quadratic and cubic bézier arcs and line segment math on top of euclid."
+documentation = "https://docs.rs/lyon_geom/"
+readme = "README.md"
+keywords = [
+    "2d",
+    "graphics",
+    "bezier",
+    "geometry",
+]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/nical/lyon"
+resolver = "2"

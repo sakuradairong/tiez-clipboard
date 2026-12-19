@@ -1,0 +1,6 @@
+Exact local crate: rust-i18n-macro 4.2.4. Original source comment blocks are retained below; author metadata is in PACKAGE.txt. No copyright year or owner is inferred.
+
+--- README.md original license section ---
+## License
+
+MIT

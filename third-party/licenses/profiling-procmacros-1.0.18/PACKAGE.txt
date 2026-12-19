@@ -1,0 +1,22 @@
+[package]
+edition = "2018"
+rust-version = "1.65"
+name = "profiling-procmacros"
+version = "1.0.18"
+authors = ["Philip Degarmo <aclysma@gmail.com>"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "This crate provides a very thin abstraction over other profiler crates."
+homepage = "https://github.com/aclysma/profiling"
+readme = "README.md"
+keywords = [
+    "performance",
+    "profiling",
+]
+categories = ["development-tools::profiling"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/aclysma/profiling"

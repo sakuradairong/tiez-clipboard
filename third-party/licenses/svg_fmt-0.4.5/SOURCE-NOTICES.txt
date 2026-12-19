@@ -1,0 +1,1 @@
+Exact local crate: svg_fmt 0.4.5. Original source comment blocks are retained below; author metadata is in PACKAGE.txt. No copyright year or owner is inferred.

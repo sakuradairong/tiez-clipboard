@@ -1,0 +1,1 @@
+Exact local crate: lyon_path 1.0.19. Original source comment blocks are retained below; author metadata is in PACKAGE.txt. No copyright year or owner is inferred.

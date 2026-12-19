@@ -1,0 +1,23 @@
+[package]
+edition = "2024"
+rust-version = "1.85"
+name = "accesskit_windows"
+version = "0.34.0"
+authors = ["The AccessKit contributors"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "AccessKit UI accessibility infrastructure: Windows adapter"
+readme = "README.md"
+keywords = [
+    "gui",
+    "ui",
+    "accessibility",
+]
+categories = ["gui"]
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/AccessKit/accesskit"
+resolver = "2"

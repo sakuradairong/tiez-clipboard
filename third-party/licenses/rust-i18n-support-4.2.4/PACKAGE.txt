@@ -1,0 +1,14 @@
+[package]
+edition = "2021"
+name = "rust-i18n-support"
+version = "4.2.4"
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Support for rust-i18n crate."
+readme = "README.md"
+license = "MIT"
+repository = "https://github.com/longbridge/rust-i18n"

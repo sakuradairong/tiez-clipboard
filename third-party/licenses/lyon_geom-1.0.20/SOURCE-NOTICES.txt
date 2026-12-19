@@ -1,0 +1,1 @@
+Exact local crate: lyon_geom 1.0.20. Original source comment blocks are retained below; author metadata is in PACKAGE.txt. No copyright year or owner is inferred.

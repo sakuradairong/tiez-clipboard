@@ -1,0 +1,17 @@
+[package]
+edition = "2018"
+name = "lyon_path"
+version = "1.0.19"
+authors = ["Nicolas Silva <nical@fastmail.com>"]
+build = false
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Types and utilities to store, build and iterate over 2D paths."
+documentation = "https://docs.rs/lyon_path/"
+readme = "README.md"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/nical/lyon"
+resolver = "2"

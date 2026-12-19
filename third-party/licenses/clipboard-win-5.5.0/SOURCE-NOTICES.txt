@@ -1,0 +1,1 @@
+Exact local crate: clipboard-win 5.5.0. Original source comment blocks are retained below; author metadata is in PACKAGE.txt. No copyright year or owner is inferred.
