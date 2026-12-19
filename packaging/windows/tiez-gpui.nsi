@@ -1,4 +1,4 @@
-; Independent, per-user GPUI package. Never invoke the legacy uninstaller:
+﻿; Independent, per-user GPUI package. Never invoke the legacy uninstaller:
 ; its old hooks can kill processes or change Windows Clipboard settings.
 Unicode true
 ManifestDPIAware true
