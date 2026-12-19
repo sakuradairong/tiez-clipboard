@@ -23,6 +23,7 @@ use gpui_component::{ActiveTheme, Sizable as _, h_flex, input::Input, input::Inp
 use crate::model::DismissPanel;
 use crate::ops::{OpReply, OpRequest};
 use crate::theme;
+use crate::ui;
 use crate::win32;
 
 /// One saved appearance preset (`app.appearance_presets`): raw JSON kept for
@@ -911,8 +912,10 @@ impl SettingsModel {
 
     /// Open the platform file picker (gpui's `prompt_for_paths`, native
     /// `IFileOpenDialog` owned by the active window) and persist the chosen
-    /// path as `app.custom_background`. Cancel (`None`), dialog errors and
-    /// invalid paths all leave the previous config untouched; clearing
+    /// path as `app.custom_background`. The file is verified to be a
+    /// decodable image (renderer-supported formats) on the background
+    /// executor before saving; cancel, dialog errors and invalid or
+    /// non-image files all leave the previous config untouched; clearing
     /// never deletes the image file.
     pub fn pick_background(&mut self, cx: &mut Context<Self>) {
         let options = gpui::PathPromptOptions {
@@ -931,22 +934,56 @@ impl SettingsModel {
             let Some(path) = paths.into_iter().next() else {
                 return;
             };
-            let _ = this.update(cx, |this, cx| {
-                let path = path.display().to_string();
-                // Mirror the core's `app.custom_background` validation
-                // (≤4096 chars, no control characters) plus existence, so
-                // an invalid pick never overwrites a working config.
-                if path.chars().count() > 4096 || path.chars().any(|c| c <= '\u{1f}') {
+            let path = path.display().to_string();
+            // Mirror the core's `app.custom_background` validation
+            // (≤4096 chars, no control characters) plus existence.
+            let structural_ok =
+                path.chars().count() <= 4096 && !path.chars().any(|c| c <= '\u{1f}');
+            if !structural_ok {
+                let _ = this.update(cx, |this, cx| {
                     this.hint = Some("路径无效（过长或含非法字符），已保留原配置".into());
-                } else if !std::path::Path::new(&path).is_file() {
+                    cx.notify();
+                });
+                return;
+            }
+            if !std::path::Path::new(&path).is_file() {
+                let _ = this.update(cx, |this, cx| {
                     this.hint = Some("所选路径不是文件，已保留原配置".into());
-                } else {
-                    this.set_key("app.custom_background", path.clone(), cx);
-                    let name = std::path::Path::new(&path)
-                        .file_name()
-                        .map(|n| n.to_string_lossy().to_string())
-                        .unwrap_or_else(|| path.clone());
-                    this.hint = Some(format!("背景图已更换: {name}（保存失败会自动回滚）"));
+                    cx.notify();
+                });
+                return;
+            }
+            let _ = this.update(cx, |this, cx| {
+                this.hint = Some("正在校验所选图片…".into());
+                cx.notify();
+            });
+            // Usable-image check before saving: reuse the renderer's own
+            // decoder (`ui::decode_thumbnail` → `image` crate with the
+            // png/jpeg/bmp/gif/webp features). Runs on the background
+            // executor so a big file never blocks the UI thread; the
+            // non-Send decode future would not fit the local executor.
+            let decode_path = path.clone();
+            let decoded = cx
+                .background_executor()
+                .spawn(async move { ui::decode_thumbnail(&decode_path) })
+                .await;
+            let _ = this.update(cx, |this, cx| {
+                match decoded {
+                    None => {
+                        // Non-image / unreadable file: hint only, the
+                        // existing background config stays untouched.
+                        this.hint = Some(
+                            "所选文件不是可用图片（支持 PNG/JPEG/BMP/GIF/WebP），已保留原背景".into(),
+                        );
+                    }
+                    Some(_) => {
+                        this.set_key("app.custom_background", path.clone(), cx);
+                        let name = std::path::Path::new(&path)
+                            .file_name()
+                            .map(|n| n.to_string_lossy().to_string())
+                            .unwrap_or_else(|| path.clone());
+                        this.hint = Some(format!("背景图已更换: {name}（保存失败会自动回滚）"));
+                    }
                 }
                 cx.notify();
             });

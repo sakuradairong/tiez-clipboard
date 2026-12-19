@@ -85,8 +85,8 @@ settings-repo 观察者发布 `Event::SettingsChanged`）：
 | 批量保存 | ops 新增 `SaveAppearance { settings }` → `tiez_core::services::settings::save_appearance_settings(&core.db, map, \|_\| Ok(()))`（核心校验 + `set_many` 一次观察者通知；GPUI 进程内直读文件，无需 Tauri 资产授权）。预设应用/保存/删除与外观批量写均走此通道；单项设置仍走 `SaveSetting`。 |
 | 旧配置保留 | 所有新逻辑只读取既有 settings 值（启动快照 + `GetSettings` 回流），不迁移不改写；删除背景仅清空路径字符串，不动文件。 |
 
-**第二轮与旧版剩余差异**：① 设置中心背景图行新增“选择/更换图片…”按钮（见 §8）后的剩余差异是：gpui
-`PathPromptOptions` 无扩展名过滤器（可选中任意文件，非图片/缺失路径会被本地校验拦下并保留原配置），旧版 Tauri 选择器带图片类型过滤；②
+**第二轮与旧版剩余差异**：① gpui `PathPromptOptions` 无扩展名过滤器（可选中任意文件；§8 的保存前解码校验会拦下
+非图片并保留原背景，交互上多一次“校验失败”提示，旧版则由选择器直接过滤图片类型）；②
 强调色/圆角覆盖的目视效果与预设批量应用未实测；③ 商店主题样式无法在 GPUI 呈现（回退渲染，见上）；④ 预览窗背景不透明度跟随面板同一设置，但预览窗不做主题 chips/字号联动。
 
 ## 8. 第三轮补齐（背景图选择 / 更换 / 清除入口）
@@ -94,8 +94,13 @@ settings-repo 观察者发布 `Event::SettingsChanged`）：
 - **入口**：设置中心“自定义背景”行新增 `选择图片…` / `更换图片…` 按钮（有配置时显示“更换”），与既有“清除”并列。
 - **选择器**：走 GPUI 自带接口 `App::prompt_for_paths`（Windows 平台实现为原生 `IFileOpenDialog`，由当前活动窗口持有，
   gpui 负责线程/COM 编排；未新增依赖、未触碰 WebView 存储）。单选、仅文件。
+- **图片可用性校验（保存前）**：结构校验通过后，在 **background executor**（线程池）上复用渲染器自身的解码器
+  `ui::decode_thumbnail`（`image` crate，按 tiez-gpui Cargo features 仅支持 PNG/JPEG/BMP/GIF/WebP）试解码所选文件；
+  解码成功才写入 `app.custom_background`，非图片/不可读文件只提示“已保留原背景”，不改任何配置；解码期间 UI 线程不阻塞
+  （`Context::spawn` 在前台执行器运行，故解码显式投递到 `background_executor().spawn`，与缩略图解码同源能力）。
 - **持久化**：复用既有通道 `OpRequest::SaveSetting("app.custom_background", path)` → 核心校验（≤4096、无控制字符）→
   settings 表 → `SettingsChanged` 事件 → 面板快照刷新并异步重解码背景层（`bg_path` 去重，重复选择同一路径不会重复解码）。
+  面板启动/快照路径的兼容逻辑未改动（仍按设置值解码，不依赖选择器的校验）。
 - **取消/失败保留原配置**：用户取消（`None`）、对话框错误、通道取消三种情况直接返回不写设置；选中路径先做与核心相同的本地校验
   （长度/控制字符/必须是已存在文件），不合格只提示不写入；核心保存失败时设置中心提示“保存设置失败（保留原值待刷新）”，
   下一次 `Settings` 快照恢复持久化真值。
