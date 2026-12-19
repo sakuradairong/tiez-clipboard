@@ -36,6 +36,8 @@ installer, tests, hashes or signing tools. Outputs are in `artifacts/windows/`.
 Version comes from `crates/tiez-gpui/Cargo.toml` and its lockfile. The installed
 application is `tiez-gpui.exe`; the NSIS product and uninstall entry are **TieZ GPUI**.
 The generated dependency license bundle accompanies the installer.
+Exact-version local license supplements and remaining evidence gaps are recorded
+in [the follow-up report](docs/stage4-license-session-followup.md).
 
 ## Upgrade and rollback
 
@@ -45,6 +47,10 @@ keeps the legacy installation, uses a separate per-user directory, never starts
 GPUI on a normal install, and never removes user data during uninstall.
 Default storage and redirect/portable resolution remain in the shared core.
 Installed files do not include a database or a default `data/` directory.
+Admission now checks the current user SID across sessions, refusing an observed
+other session or an unreliable check before opening data. The global GPUI guard
+is per user. Future legacy launches and cross-user shared directories cannot be
+fully fenced; multi-session shared storage remains unsupported.
 
 Automatic download and installation remain blocked. The inherited public key's
 ownership and the full installation/restart behavior have not been confirmed;

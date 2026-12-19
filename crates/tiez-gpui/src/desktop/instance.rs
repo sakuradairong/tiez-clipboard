@@ -12,6 +12,7 @@ pub struct InstanceGuard {
     event: HANDLE,
     legacy_mutexes: Vec<HANDLE>,
     legacy_windows: Vec<HWND>,
+    user: Option<super::session::UserGuard>,
 }
 
 impl InstanceGuard {
@@ -29,7 +30,7 @@ impl InstanceGuard {
                 }
             };
             let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
-            let mut guard = Self { mutex, event, legacy_mutexes: Vec::new(), legacy_windows: Vec::new() };
+            let mut guard = Self { mutex, event, legacy_mutexes: Vec::new(), legacy_windows: Vec::new(), user: None };
             if already_running {
                 // A user-launched second process can grant the first process
                 // permission to take foreground focus, not only unhide it.
@@ -41,6 +42,7 @@ impl InstanceGuard {
                 SetEvent(event).map_err(|e| format!("唤起已有实例失败: {e}"))?;
                 return Ok(None);
             }
+            guard.user = Some(super::session::UserGuard::acquire()?);
             // Tauri plugin 2.4.0 checks *both* the mutex and an IPC window.
             // Reserving its mutex alone does not stop a legacy launch: when
             // FindWindow fails, that plugin continues into database startup.

@@ -30,6 +30,7 @@ Var ParentPid
 Var RestartArgs
 Var InstanceMutex
 Var SetupMutex
+Var UserMutex
 
 !insertmacro MUI_PAGE_WELCOME
 !insertmacro MUI_PAGE_LICENSE "${REPO}\LICENSE"
@@ -54,6 +55,52 @@ Var SetupMutex
     Abort
   ${EndIf}
 !macroend
+
+; Match the Rust UserGuard name using this installer's own token SID. This
+; neither enumerates nor terminates other processes, and does not write ACLs.
+!macro UserMutexFunction PREFIX
+Function ${PREFIX}AcquireUserMutex
+  System::Call 'advapi32::OpenProcessToken(p -1, i 0x8, *p.r0) i.r1'
+  ${If} $1 == 0
+    Abort "Cannot read this installer's user identity. No installation change was made."
+  ${EndIf}
+  ; TOKEN_USER plus the maximum Windows SID fits well within 256 bytes.
+  System::Alloc 256
+  Pop $2
+  ${If} $2 P= 0
+    System::Call 'kernel32::CloseHandle(p r0)'
+    Abort "Cannot allocate the user identity buffer."
+  ${EndIf}
+  System::Call 'advapi32::GetTokenInformation(p r0, i 1, p r2, i 256, *i.r3) i.r1'
+  System::Call 'kernel32::CloseHandle(p r0)'
+  ${If} $1 == 0
+    System::Free $2
+    Abort "Cannot establish this installer's user identity."
+  ${EndIf}
+  System::Call '*$2(p.r3)'
+  System::Call 'advapi32::ConvertSidToStringSidW(p r3, *p.r4) i.r1'
+  System::Free $2
+  ${If} $1 == 0
+    Abort "Cannot encode this installer's user identity."
+  ${EndIf}
+  System::Call '*$4(&w${NSIS_MAX_STRLEN}.r3)'
+  System::Call 'kernel32::LocalFree(p r4)'
+  ${If} $3 == ""
+    Abort "The installer user identity is empty."
+  ${EndIf}
+  System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Global\TieZ.GPUI.User.$3.Instance") p.r0 ?e'
+  Pop $1
+  StrCpy $UserMutex $0
+  ${If} $0 P= 0
+  ${OrIf} $1 == 183
+    MessageBox MB_ICONSTOP "Your account has a GPUI host or installer (possibly in another session). Close your host or finish that installation first. No process will be terminated."
+    Abort
+  ${EndIf}
+FunctionEnd
+!macroend
+
+!insertmacro UserMutexFunction ""
+!insertmacro UserMutexFunction "un."
 
 Function .onInit
   SetShellVarContext current
@@ -133,6 +180,7 @@ Function .onInit
     MessageBox MB_ICONSTOP "Exit TieZ GPUI from its tray menu before installing. No process will be killed."
     Abort
   ${EndIf}
+  Call AcquireUserMutex
   ; Refuse a live legacy host. We do not uninstall it or touch its settings.
   !insertmacro CheckLegacy "com.tiez-sim"
   !insertmacro CheckLegacy "com.tiez.app-sim"
@@ -172,6 +220,8 @@ Section "TieZ GPUI" SEC_MAIN
   File "${REPO}\THIRD-PARTY-NOTICES.md"
   File /oname=UPGRADE.md "${REPO}\docs\GPUI-UPGRADE.md"
   File /oname=DEPENDENCY-LICENSES.txt "${DEPENDENCY_LICENSES}"
+  File /oname=LICENSE-PROVENANCE.json "${REPO}\third-party\licenses\catalog.json"
+  File /oname=LICENSE-NOTES.md "${REPO}\third-party\licenses\README.md"
   WriteUninstaller "$INSTDIR\uninstall.exe"
   WriteRegStr HKCU "${KEY}" "InstallDir" "$INSTDIR"
   WriteRegStr HKCU "${UNINSTALL_KEY}" "DisplayName" "${PRODUCT}"
@@ -191,6 +241,8 @@ Function .onInstSuccess
   ${If} $UpdateMode == 1
     System::Call 'kernel32::CloseHandle(p $InstanceMutex)'
     StrCpy $InstanceMutex 0
+    System::Call 'kernel32::CloseHandle(p $UserMutex)'
+    StrCpy $UserMutex 0
     ClearErrors
     Exec '$\"$INSTDIR\tiez-gpui.exe$\" $RestartArgs'
     ${If} ${Errors}
@@ -201,6 +253,7 @@ FunctionEnd
 
 Function un.onInit
   SetShellVarContext current
+  Call un.AcquireUserMutex
   System::Call 'kernel32::CreateMutexW(p 0, i 0, w "Local\TieZ.GPUI.Instance") p.r0 ?e'
   Pop $1
   ${If} $0 P= 0
@@ -217,6 +270,8 @@ Section "Uninstall"
   Delete "$INSTDIR\LICENSE"
   Delete "$INSTDIR\THIRD-PARTY-NOTICES.md"
   Delete "$INSTDIR\DEPENDENCY-LICENSES.txt"
+  Delete "$INSTDIR\LICENSE-PROVENANCE.json"
+  Delete "$INSTDIR\LICENSE-NOTES.md"
   Delete "$INSTDIR\UPGRADE.md"
   Delete "$INSTDIR\uninstall.exe"
   Delete "$SMPROGRAMS\TieZ GPUI\TieZ GPUI.lnk"
