@@ -360,6 +360,15 @@ pub fn show_panel_near_cursor(hwnd: HWND, width: i32, height: i32, activate: boo
     unsafe {
         let mut pt = POINT::default();
         let _ = GetCursorPos(&mut pt);
+        // Model dimensions are logical pixels. SetWindowPos and cursor/work
+        // rectangles are physical pixels in our per-monitor-aware process.
+        use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+        let mut dpi_x = 0; let mut dpi_y = 0;
+        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_err() || dpi_x == 0 { dpi_x = GetDpiForWindow(hwnd).max(96); }
+        let (wl, wt, wr, wb) = monitor_work_area(pt);
+        let width = ((width.max(1) as f64 * dpi_x as f64 / 96.).round() as i32).min((wr - wl - 8).max(1));
+        let height = ((height.max(1) as f64 * dpi_x as f64 / 96.).round() as i32).min((wb - wt - 8).max(1));
         let (x, y, _) = place_near_point(pt, width, height);
         show_panel_at(hwnd, x, y, width, height, activate);
     }
