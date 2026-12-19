@@ -1114,7 +1114,10 @@ impl PanelModel {
 
     pub fn begin_field(&mut self, field: crate::extensions::Field, window: &mut Window, cx: &mut Context<Self>) {
         let value = self.extensions.field_value(field);
-        let masked = field == crate::extensions::Field::WebdavPassword;
+        let masked = matches!(
+            field,
+            crate::extensions::Field::WebdavPassword | crate::extensions::Field::RelayKey
+        );
         self.extensions.editing = Some(field);
         self.extensions.draft.update(cx, |input, cx| {
             input.set_masked(masked, window, cx);
@@ -1139,6 +1142,7 @@ impl PanelModel {
             crate::extensions::Field::TransferChat
                 | crate::extensions::Field::TransferFile
                 | crate::extensions::Field::EmojiPath
+                | crate::extensions::Field::RelayKey
         ) && value.trim().is_empty()
         {
             self.status_hint = Some("内容为空，未提交".into());
@@ -1155,12 +1159,36 @@ impl PanelModel {
             crate::extensions::Field::EmojiPath => {
                 self.post_ext(crate::extensions::Request::EmojiAdd { path: value });
             }
+            crate::extensions::Field::RelayKey => {
+                self.post_ext(crate::extensions::Request::RelayStore { value: value.into() });
+            }
             other => {
                 if let Some(key) = other.setting_key() {
                     self.post_ext(crate::extensions::Request::Save { key: key.to_string(), value });
                 }
             }
         }
+        cx.notify();
+    }
+
+    pub fn prefill_dropped_path(
+        &mut self,
+        field: crate::extensions::Field,
+        paths: &gpui::ExternalPaths,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let Some(path) = paths.0.first() else {
+            return;
+        };
+        let text = path.display().to_string();
+        self.extensions.editing = Some(field);
+        self.extensions.draft.update(cx, |input, cx| {
+            input.set_masked(false, window, cx);
+            input.set_value(text, window, cx);
+        });
+        self.extensions.draft.focus_handle(cx).focus(window, cx);
+        self.status_hint = Some("已填入路径，按 Enter 才会读取或发送".into());
         cx.notify();
     }
 

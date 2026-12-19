@@ -137,7 +137,7 @@ fn render_transfer(model: &mut PanelModel, window: &mut Window, cx: &mut Context
     body = body.child(note(&format!("保存目录：{path}")));
     body = body.child(note(&page));
     if auto_close {
-        body = body.child(note("此开关已写入设置。当前 GPUI 与现有 Tauri 都没有空闲退出逻辑，服务不会因此自动关闭。"));
+        body = body.child(note("勾选后，5 分钟没有轮询、上传、文字、下载、WebSocket 或分片就会关闭本机接收服务，并写回 file_server_enabled=false。原版只记录时间。"));
     }
     if !error.is_empty() {
         body = body.child(note(&format!("异常：{error}")));
@@ -172,6 +172,30 @@ fn render_transfer(model: &mut PanelModel, window: &mut Window, cx: &mut Context
     body = body.child(ip_row);
     body = body.child(field_row(model, Field::TransferChat, cx));
     body = body.child(field_row(model, Field::TransferFile, cx));
+    body = body.child(note("把文件拖到路径行只填入路径，按 Enter 才会读取或发送。不打开系统文件框。"));
+    body = body.child(note(&model.extensions.relay_status));
+    let theme_accent = cx.theme().accent;
+    body = body.child(
+        h_flex().gap_1().flex_wrap()
+            .child(relay_button("relay-status", "查询密钥", theme_accent, cx.listener(|this, _e, _w, cx| {
+                this.post_ext(crate::extensions::Request::RelayStatus);
+                cx.notify();
+            })))
+            .child(relay_button("relay-generate", "生成密钥", theme_accent, cx.listener(|this, _e, _w, cx| {
+                this.post_ext(crate::extensions::Request::RelayGenerate);
+                cx.notify();
+            })))
+            .child(relay_button("relay-clear", "清除密钥", theme_accent, cx.listener(|this, _e, _w, cx| {
+                this.post_ext(crate::extensions::Request::RelayClear);
+                cx.notify();
+            })))
+            .child(relay_button("relay-migrate", "迁入旧密钥", theme_accent, cx.listener(|this, _e, _w, cx| {
+                this.post_ext(crate::extensions::Request::RelayMigrate);
+                cx.notify();
+            }))),
+    );
+    body = body.child(field_row(model, Field::RelayKey, cx));
+    body = body.child(note("密钥须为 64 位小写十六进制。按 Enter 写入系统密钥库，不写入数据库，界面不回显。便携数据目录会拒绝。"));
     for (index, line) in messages.iter().enumerate() {
         body = body.child(
             div()
@@ -182,7 +206,14 @@ fn render_transfer(model: &mut PanelModel, window: &mut Window, cx: &mut Context
                 .child(SharedString::from(line.clone())),
         );
     }
-    lane_shell("局域网文件传输", "手机打开上面的地址即可发送文字或文件。分片上传和 WebSocket 仍留在原版。", model, window, cx, body)
+    lane_shell(
+        "局域网文件传输",
+        "手机页走 HTTP。/ws 接收身份并广播在线设备。/upload_chunk 按到达顺序追加，单请求仍不超过 32MB，拼好不超过 256MB 和 1024 片。",
+        model,
+        window,
+        cx,
+        body,
+    )
 }
 
 fn render_emoji(model: &mut PanelModel, window: &mut Window, cx: &mut Context<PanelModel>) -> gpui::Div {
@@ -201,7 +232,7 @@ fn render_emoji(model: &mut PanelModel, window: &mut Window, cx: &mut Context<Pa
     );
     if tab == "favorites" {
         body = body.child(field_row(model, Field::EmojiPath, cx));
-        body = body.child(note("填写本机图片路径后按 Enter 收藏。拖放和系统文件框未接入。"));
+        body = body.child(note("填写路径，或把图片拖到这一行。按 Enter 才会读取。不打开系统文件框。"));
         if favorites.is_empty() {
             body = body.child(note("还没有收藏表情"));
         }
@@ -448,14 +479,17 @@ fn field_row(model: &mut PanelModel, field: Field, cx: &mut Context<PanelModel>)
     let theme = cx.theme().clone();
     let label = crate::extensions::field_label(field);
     let value = model.extensions.field_value(field);
-    let shown = if field == Field::WebdavPassword && !value.is_empty() {
+    let shown = if field == Field::RelayKey {
+        "不回显".to_string()
+    } else if field == Field::WebdavPassword && !value.is_empty() {
         "••••••".to_string()
     } else if value.is_empty() {
         "未设置".to_string()
     } else {
         value
     };
-    h_flex()
+    let droppable = matches!(field, Field::TransferFile | Field::EmojiPath);
+    let row = h_flex()
         .id(field_dom_id(field))
         .cursor_pointer()
         .gap_2()
@@ -469,8 +503,15 @@ fn field_row(model: &mut PanelModel, field: Field, cx: &mut Context<PanelModel>)
             this.begin_field(field, window, cx);
         }))
         .child(div().w(px(120.)).text_size(px(11.)).child(label))
-        .child(div().flex_1().truncate().text_size(px(12.)).child(SharedString::from(shown)))
-        .into_any_element()
+        .child(div().flex_1().truncate().text_size(px(12.)).child(SharedString::from(shown)));
+    let row = if droppable {
+        row.on_drop(cx.listener(move |this, paths: &gpui::ExternalPaths, window, cx| {
+            this.prefill_dropped_path(field, paths, window, cx);
+        }))
+    } else {
+        row
+    };
+    row.into_any_element()
 }
 
 fn field_dom_id(field: Field) -> &'static str {
@@ -486,7 +527,31 @@ fn field_dom_id(field: Field) -> &'static str {
         Field::TransferChat => "field-chat",
         Field::TransferFile => "field-file",
         Field::EmojiPath => "field-emoji",
+        Field::RelayKey => "field-relay",
     }
+}
+
+fn relay_button(
+    id: &'static str,
+    label: &'static str,
+    accent: impl Into<gpui::Hsla> + Copy,
+    on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
+) -> AnyElement {
+    let accent = accent.into();
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px_2()
+        .py_1()
+        .rounded(px(6.))
+        .border_1()
+        .border_color(accent.opacity(0.5))
+        .text_size(px(12.))
+        .text_color(accent)
+        .hover(|style| style.bg(accent.opacity(0.12)))
+        .on_mouse_down(gpui::MouseButton::Left, on_click)
+        .child(label)
+        .into_any_element()
 }
 
 fn toggle(

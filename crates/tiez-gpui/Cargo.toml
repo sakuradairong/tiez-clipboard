@@ -11,7 +11,7 @@ path = "src/main.rs"
 
 [dependencies]
 tiez-core = { path = "../tiez-core" }
-tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "io-util", "sync"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "io-util", "sync", "macros"] }
 base64 = "0.22"
 gpui = "0.3"
 gpui_platform = "0.3"
@@ -28,6 +28,9 @@ rusqlite = { version = "0.31", features = ["bundled"] }
 qrcode = { version = "0.14", default-features = false, features = ["image"] }
 urlencoding = "2"
 sha2 = "0.10"
+sha1 = "0.10"
+getrandom = "0.2"
+keyring = { version = "=4.1.5", default-features = false, features = ["v1"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
 windows = { version = "0.62", features = [

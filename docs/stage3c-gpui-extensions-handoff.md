@@ -1,6 +1,6 @@
 # 阶段 3C 交接：GPUI 扩展（云同步、文件传输、表情、OCR）
 
-日期：2026-12-20。工作区分支只做了本地提交。本文件记录接线，不记录运行结果。`cargo +1.100.1 check` 的结论以提交说明和 worker 报告为准。程序没有启动，没有连真实 WebDAV，没有绑定端口，没有读写用户的生产数据库。
+日期：2026-12-20。工作区分支只做了本地提交。本文件记录接线，不记录运行结果。`cargo +1.100.1 check` 的结论以提交说明和 worker 报告为准。程序没有启动，没有连真实 WebDAV，没有绑定端口，没有打开系统密钥库，没有读写用户的生产数据库。
 
 ## 1. 公共入口
 
@@ -9,7 +9,7 @@
 | 类型 | 作用 |
 |---|---|
 | `Lane` | `Cloud` / `Transfer` / `Emoji` / `Ocr`。打开时盖住历史列表，搜索栏保留。 |
-| `Field` | 各表单共用的一个草稿输入框。`setting_key()` 为 `None` 的三项不是设置：发给手机的文字、文件路径、收藏图片路径。 |
+| `Field` | 各表单共用的一个草稿输入框。`setting_key()` 为 `None` 的四项不是设置：发给手机的文字、文件路径、收藏图片路径、接力密钥。 |
 | `Request` | UI 投递给 ops 线程的全部扩展动作。 |
 | `Reply` | `hint`、`reload_history`，以及可选的云状态、传输状态、收藏路径、OCR 快照。 |
 | `Hub` | 面板持有的扩展状态。`ingest` 读设置，`apply` 收回复。 |
@@ -18,7 +18,7 @@
 | `arm_background` | 由 `Request::Boot` 调用一次，之后每 5 秒把 `Request::Pulse` 送回 ops 通道。 |
 | `cloud_apply_active` / `request_cloud_soon` | 同步回声防护，以及“下次 pulse 不必等满间隔”。 |
 
-`cloud`、`transfer`、`emoji`、`ocr`、`view` 互不调用业务。表情收藏保存成功后，入口会 `request_soon` 再 `pulse` 一次，这样在自动同步开启时不必再等满间隔。除此之外，模块之间没有直接调用。
+`cloud`、`transfer`、`emoji`、`ocr`、`relay`、`view` 互不调用业务。`cloud_protocol` 只由 `cloud` 调用。表情收藏保存成功后，入口会 `request_soon` 再 `pulse` 一次，这样在自动同步开启时不必再等满间隔。除此之外，模块之间没有直接调用。`relay` 只在用户明确查询、生成、写入、清除或迁入时由入口调用。Boot 和 Pulse 不打开密钥库。
 
 主面板只做这些事：
 
@@ -34,7 +34,7 @@
 
 `Request::Boot` 在第一次 `GetSettings` 回复之后发出，且 `--smoke` 不发。因此 `cargo check` 和冒烟都不会按设置去连云或监听端口。默认 `cloud_sync_enabled` 与 `file_server_enabled` 都是 false。
 
-一次云同步会占住这条 ops 线程，最长约 45 秒（HTTP 超时）。这段时间里置顶、删除、粘贴等请求会在通道里排队。这是单连接所有者的代价，不是另开了一条数据库线程。
+一次云同步会占住这条 ops 线程，最长约 45 秒（HTTP 超时）。这段时间里置顶、删除、粘贴等请求会在通道里排队。这是单连接所有者的代价，不是另开了一条数据库线程。传输监听在 Tokio 任务上；绑定端口的短等待仍在 ops 线程，而且只在用户打开接收服务或 Boot 看到 `file_server_enabled=true` 时发生。Pulse 会取走空闲关闭提示，但不会打开密钥库。
 
 ## 3. 云同步
 
@@ -74,19 +74,42 @@ WebDAV 路径与旧客户端相同：`{base}/devices`、`settings`、`ops`、`bl
 
 ## 4. 文件传输
 
-默认端口 12345，`file_server_enabled` 默认 false。Boot 时若设置为 true 才绑定。绑定从配置端口起，最多再试 20 个，不是扫完整段端口。
+默认端口 12345，`file_server_enabled` 默认 false。Boot 时若设置为 true 才绑定。绑定从配置端口起，最多再试 20 个。`cargo check` 不执行 Boot，因此不会监听。
 
-页面路径：`/`、`/poll`、`/upload`、`/send_text`、`/send-text`、`/download/{token}`、`OPTIONS`。`/ws`、`/upload_chunk`、`/upload-chunk` 返回 501。
+页面路径：`/`、`/poll`、`/upload`、`/send_text`、`/send-text`、`/download/{token}`、`OPTIONS`、`/ws`、`/upload_chunk`、`/upload-chunk`。`/ws` 完成握手后接受 `{"type":"identity","device_id","device_name"}`，并广播 `{"type":"devices_update","devices":[{"id","name","last_seen"}]}`。分片请求带 `metadata` 以及 `data` 或 `file`，按到达顺序追加到 `.tmp_{upload_id}`，最后一片改名为 `{毫秒时间戳}_{文件名}`。
 
 收到的文字或文件，仅当 `file_transfer_auto_copy` 为 true 时进入历史。文本用 `process_new_entry`，再在当前 Tokio 句柄上 `spawn` `set_plain_text_from_app`。文件同样入库，并 `spawn` `prepare_clipboard_payload`，以便监听器的回声哈希被设上。这里不能 `block_on`，因为接收循环已经在运行时里。接收路径上的同步数据库调用跑在 Tokio 工作线程上，和 ops 线程抢同一把 SQLite 锁。
 
 `file_transfer_auto_open` 为 true 时，对保存目录的父文件夹执行 `explorer`。这只在真正收到文件时发生。
 
-`file_transfer_auto_close` 会通过 `set_file_server_auto_close` 写入设置并更新内存原子。Tauri 里 `update_activity` 只记下时间，没有读取它的空闲退出逻辑。GPUI 不另做 10 分钟看门狗，因此这个开关不会把服务关掉。
+`file_transfer_auto_close` 为 true 时，接收循环大约每 400 毫秒看一次活动时间。轮询、整文件上传、文字、下载、WebSocket 和分片都会刷新它。满 5 分钟没有这些活动就停止监听，端口记为 0，把 `file_server_enabled` 写成 false。下一轮 Pulse 把「5分钟无传输，接收服务已关闭」交给界面。原版 `update_activity` 只写时间戳。这个关闭只存在于 GPUI。
 
 本机地址用 UDP `connect` 到 `192.0.2.1:9` 选择出口 IPv4，不发送业务数据。失败则 `127.0.0.1`。
 
-手机页的二维码由 `qrcode` 在界面里生成。轮询脚本只把最新一批消息画进页面，不是完整历史。发出的文字和文件只进聊天记录，不粘贴。正文上限 32MB，消息最多 300 条。拖放和系统文件对话框没有做，发送文件要填路径。
+手机页的二维码由 `qrcode` 在界面里生成。轮询脚本只把最新一批消息画进页面。发出的文字和文件只进聊天记录，不粘贴。单请求正文上限 32MB，消息最多 300 条。WebSocket 单帧上限 64KB。客户端帧必须带掩码，服务端帧不带掩码。握手用 SHA-1 摘要，只服务协议，不是构建校验。
+
+拖放只作用在「发给手机的文件路径」和「要收藏的图片路径」。放下后填入第一个路径，并提示「已填入路径，按 Enter 才会读取或发送」。不读文件字节，不自动发送，不打开系统文件框。
+
+同一数据库只运行一个主机。两个进程会抢同一个端口，也会各自写接收目录。
+
+和旧传输实现的差异，不能当成已经互通：
+
+- WebSocket 是手写 TCP，不是 axum。没有 `online-devices-updated` 事件。
+- `upload_id` 只允许 1 到 80 位字母、数字、减号和下划线。总片数是 1 到 1024。声明大小和已写入字节都不超过 256MB。超限的一片不追加，失败的字节也不计入累计。
+- 分片按到达顺序追加，不按 `chunk_index` 定位。文件名只保留最后一段。最终名字用毫秒时间戳。
+- 分片 `content_type` 以 `image/` 或 `video/` 开头时，记录类型跟它；否则按扩展名。整文件上传仍只按扩展名。
+- 空闲关闭只在 GPUI。监听套接字随任务结束才释放，紧接着再开可能用到后面的端口。
+- 没有和正在运行的手机页或 Tauri 对过。编译通过不是互通。
+
+### 接力密钥
+
+服务名 `com.tiez.clipboard-relay`，账户 `shared-key-v1`。值必须是 64 位小写十六进制。写入后立刻读回核对。生成用 `getrandom` 取 32 字节再编码。界面、日志和 `Debug` 都不包含密钥；`Request::RelayStore` 的调试输出只写 `RelaySecret`。
+
+只有用户点「查询密钥」「生成密钥」「清除密钥」「迁入旧密钥」，或在接力密钥行按 Enter，ops 线程才打开密钥库。Boot 和 Pulse 不打开。数据目录与可执行文件旁的 `data` 路径相等时拒绝，提示「便携数据目录不支持剪贴板接力安全密钥」。比较前不规范化路径。GPUI 没有 portable 编译特性。
+
+迁入读取 `clipboard_relay_shared_key`。密钥库已有值时不覆盖，然后删除这一设置行。写入失败时保留设置行。密钥不进 SQLite，不进云快照，不进日志。
+
+和旧客户端的差异：Tauri 在启动时自动迁入，GPUI 不自动迁。编译检查没有调用密钥库，也没有和 Windows 凭据管理器对过。
 
 ## 5. 表情
 
@@ -98,6 +121,6 @@ WebDAV 路径与旧客户端相同：`{base}/devices`、`settings`、`ops`、`bl
 
 ## 7. 不要动的边界
 
-未改 `src/`、`src-tauri/`、`crates/tiez-core` 的源码，也未改根目录 `rust-toolchain.toml`。GPUI 自己的工具链仍是 `crates/tiez-gpui/rust-toolchain.toml` 里的 1.100.1。依赖只加在 `crates/tiez-gpui/Cargo.toml`：`serde`、`serde_json`、`reqwest`（rustls，无 blocking）、`rusqlite`（bundled）、`qrcode`、`urlencoding`、`sha2`（附件内容哈希，不是构建校验）。不再用 `uuid` 生成设备号。Tokio 有 `net`、`io-util`、`sync`。
+未改 `src/`、`src-tauri/`、`crates/tiez-core` 的源码，也未改根目录 `rust-toolchain.toml`。GPUI 自己的工具链仍是 `crates/tiez-gpui/rust-toolchain.toml` 里的 1.100.1。依赖只加在 `crates/tiez-gpui/Cargo.toml`：`serde`、`serde_json`、`reqwest`（rustls，无 blocking）、`rusqlite`（bundled）、`qrcode`、`urlencoding`、`sha2`（附件内容哈希，不是构建校验）、`sha1`（WebSocket 握手摘要，不是构建校验）、`getrandom` 0.2、`keyring` 4.1.5 且只开 `v1`。不再用 `uuid` 生成设备号。Tokio 有 `net`、`io-util`、`sync`、`macros`。
 
-检查命令只有在 `crates/tiez-gpui` 目录执行的 `cargo +1.100.1 check`。这次检查结束时退出码为 0，输出里没有警告。没有测试、没有 `--smoke`、没有启动 exe、没有 GitNexus。编译通过不等于同步、监听、粘贴或识别已经在桌面上跑通。
+检查命令只有在 `crates/tiez-gpui` 目录执行的 `cargo +1.100.1 check`。传输和接力密钥这轮检查结束时退出码为 0，输出里没有警告。没有测试、没有 `--smoke`、没有启动 exe、没有绑定端口、没有打开密钥库、没有 GitNexus。编译通过不等于同步、监听、粘贴、识别、空闲关闭或接力密钥已经在桌面上跑通。

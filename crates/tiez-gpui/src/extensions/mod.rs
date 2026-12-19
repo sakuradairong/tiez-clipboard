@@ -8,6 +8,7 @@ mod cloud;
 mod cloud_protocol;
 mod emoji;
 mod ocr;
+mod relay;
 mod transfer;
 mod view;
 
@@ -51,6 +52,7 @@ pub enum Field {
     TransferChat,
     TransferFile,
     EmojiPath,
+    RelayKey,
 }
 
 impl Field {
@@ -67,6 +69,7 @@ impl Field {
             Field::TransferChat => "发给手机的文字",
             Field::TransferFile => "发给手机的文件路径",
             Field::EmojiPath => "要收藏的图片路径",
+            Field::RelayKey => "接力密钥",
         }
     }
 
@@ -80,8 +83,24 @@ impl Field {
             Field::Snapshot => Some("cloud_sync_snapshot_interval_min"),
             Field::TransferPort => Some("file_server_port"),
             Field::TransferPath => Some("file_transfer_path"),
-            Field::TransferChat | Field::TransferFile | Field::EmojiPath => None,
+            Field::TransferChat | Field::TransferFile | Field::EmojiPath | Field::RelayKey => None,
         }
+    }
+}
+
+/// Explicit relay secret. Debug output never includes the value.
+#[derive(Clone)]
+pub struct RelaySecret(String);
+
+impl From<String> for RelaySecret {
+    fn from(value: String) -> Self {
+        Self(value)
+    }
+}
+
+impl std::fmt::Debug for RelaySecret {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("RelaySecret")
     }
 }
 
@@ -102,6 +121,11 @@ pub enum Request {
     EmojiPasteImage { path: String },
     Ocr { id: i64, force: bool },
     Copy { text: String },
+    RelayStatus,
+    RelayGenerate,
+    RelayStore { value: RelaySecret },
+    RelayClear,
+    RelayMigrate,
 }
 
 #[derive(Debug)]
@@ -112,6 +136,7 @@ pub struct Reply {
     pub transfer: Option<TransferStatus>,
     pub favorites: Option<Vec<String>>,
     pub ocr: Option<OcrSnapshot>,
+    pub relay: Option<String>,
 }
 
 /// Panel-owned extension state. Background work goes through [`perform`].
@@ -144,6 +169,7 @@ pub struct Hub {
     pub favorites: Vec<String>,
     pub groups: Vec<EmojiGroup>,
     pub ocr: OcrSnapshot,
+    pub relay_status: String,
 }
 
 impl Hub {
@@ -192,6 +218,7 @@ impl Hub {
             favorites: Vec::new(),
             groups: emoji::groups(),
             ocr: OcrSnapshot::idle(),
+            relay_status: "尚未查询接力密钥。启动和定时脉冲不会打开密钥库。".into(),
         }
     }
 
@@ -248,7 +275,7 @@ impl Hub {
             Field::Snapshot => self.snapshot_min.clone(),
             Field::TransferPort => self.transfer_port.clone(),
             Field::TransferPath => self.transfer.path.clone(),
-            Field::TransferChat | Field::TransferFile | Field::EmojiPath => String::new(),
+            Field::TransferChat | Field::TransferFile | Field::EmojiPath | Field::RelayKey => String::new(),
         }
     }
 
@@ -286,6 +313,9 @@ impl Hub {
             self.ocr = ocr;
             self.lane = Some(Lane::Ocr);
         }
+        if let Some(relay) = reply.relay {
+            self.relay_status = relay;
+        }
         (reply.hint, reply.reload_history)
     }
 }
@@ -315,6 +345,7 @@ pub fn perform(
         transfer: None,
         favorites: None,
         ocr: None,
+        relay: None,
     };
     match request {
         Request::Boot => {
@@ -326,6 +357,7 @@ pub fn perform(
             reply.cloud = Some(cloud::pulse(core, runtime));
             reply.transfer = Some(transfer::snapshot(core));
             reply.reload_history = reply.cloud.as_ref().is_some_and(|s| s.received > 0);
+            reply.hint = transfer::take_idle_note();
         }
         Request::Save { key, value } => {
             let saved = save_setting(core, &key, &value);
@@ -408,18 +440,50 @@ pub fn perform(
                 Err(err) => format!("复制失败: {err}"),
             });
         }
+        Request::RelayStatus => {
+            let text = relay::status(core);
+            reply.relay = Some(text.clone());
+            reply.hint = Some(text);
+        }
+        Request::RelayGenerate => {
+            let text = relay::generate(core);
+            reply.relay = Some(text.clone());
+            reply.hint = Some(text);
+        }
+        Request::RelayStore { value } => {
+            let text = relay::store(core, &value.0);
+            reply.relay = Some(text.clone());
+            reply.hint = Some(text);
+        }
+        Request::RelayClear => {
+            let text = relay::clear(core);
+            reply.relay = Some(text.clone());
+            reply.hint = Some(text);
+        }
+        Request::RelayMigrate => {
+            let text = relay::migrate(core);
+            reply.relay = Some(text.clone());
+            reply.hint = Some(text);
+        }
     }
     reply
 }
 
 fn save_setting(core: &Core, key: &str, value: &str) -> Result<(), String> {
     match key {
-        "file_transfer_auto_close" => tiez_core::services::settings::set_file_server_auto_close(
-            &core.settings,
-            &core.db,
-            value == "true",
-        )
-        .map_err(|e| e.to_string()),
+        "file_transfer_auto_close" => {
+            let enabled = value == "true";
+            let saved = tiez_core::services::settings::set_file_server_auto_close(
+                &core.settings,
+                &core.db,
+                enabled,
+            )
+            .map_err(|e| e.to_string());
+            if saved.is_ok() {
+                transfer::set_auto_close(enabled);
+            }
+            saved
+        }
         "file_transfer_auto_copy" => {
             tiez_core::services::settings::set_auto_copy_file(&core.settings, &core.db, value == "true")
                 .map_err(|e| e.to_string())
