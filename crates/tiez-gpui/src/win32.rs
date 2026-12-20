@@ -451,13 +451,58 @@ pub fn drag_input_held() -> bool {
 /// GPUI 0.3 answers MA_ACTIVATE even for WS_EX_NOACTIVATE. Keep our
 /// pinned host passive and move caption hitboxes without entering the
 /// activating native caption loop. Coordinates stay in physical screen pixels.
+struct PanelFrame {
+    drag: Option<POINT>,
+    region_corners: bool,
+}
+
+/// Keep DWM's light/dark-independent outline out of our themed GPUI border.
+/// Windows 11 supplies the silhouette; older DWM versions use a sized region.
+fn configure_panel_corners(hwnd: HWND) -> bool {
+    use windows::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWA_BORDER_COLOR, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWMWCP_ROUND,
+    };
+    unsafe {
+        let no_border = 0xfffffffe_u32; // DWMWA_COLOR_NONE
+        let _ = DwmSetWindowAttribute(hwnd, DWMWA_BORDER_COLOR,
+            &no_border as *const _ as _, std::mem::size_of_val(&no_border) as u32);
+        DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE,
+            &DWMWCP_ROUND as *const _ as _, std::mem::size_of_val(&DWMWCP_ROUND) as u32).is_err()
+    }
+}
+
+fn update_panel_region(hwnd: HWND) {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::Graphics::Gdi::{CreateRoundRectRgn, DeleteObject, SetWindowRgn};
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowRect, IsZoomed};
+    unsafe {
+        if IsZoomed(hwnd).as_bool() {
+            SetWindowRgn(hwnd, None, true);
+            return;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() { return; }
+        let diameter = ((20 * GetDpiForWindow(hwnd).max(96) + 48) / 96) as i32;
+        let region = CreateRoundRectRgn(0, 0, rect.right - rect.left + 1,
+            rect.bottom - rect.top + 1, diameter, diameter);
+        if !region.is_invalid() && SetWindowRgn(hwnd, Some(region), true) == 0 {
+            // On success USER owns the region; only dispose a failed transfer.
+            let _ = DeleteObject(region.into());
+        }
+    }
+}
+
 pub fn install_passive_caption(hwnd: HWND) {
     use windows::Win32::UI::Shell::{GetWindowSubclass, SetWindowSubclass};
     unsafe {
         if GetWindowSubclass(hwnd, Some(passive_caption_proc), 0x54495a, None).as_bool() {
             return;
         }
-        let state = Box::into_raw(Box::new(None::<POINT>));
+        let region_corners = configure_panel_corners(hwnd);
+        if region_corners { update_panel_region(hwnd); }
+        let state = Box::into_raw(Box::new(PanelFrame { drag: None, region_corners }));
         if !SetWindowSubclass(hwnd, Some(passive_caption_proc), 0x54495a, state as usize).as_bool() {
             drop(Box::from_raw(state));
             log::warn!("unable to install passive caption handler");
@@ -473,16 +518,21 @@ unsafe extern "system" fn passive_caption_proc(
     use windows::Win32::UI::Input::KeyboardAndMouse::{GetAsyncKeyState, GetCapture, ReleaseCapture, SetCapture, VK_ESCAPE, VK_LBUTTON};
     use windows::Win32::UI::Shell::{DefSubclassProc, RemoveWindowSubclass};
     use windows::Win32::UI::WindowsAndMessaging::*;
-    let state = data as *mut Option<POINT>;
+    let state = data as *mut PanelFrame;
     const DRAG_TIMER: usize = 0x54495a;
     unsafe {
         match msg {
+            WM_SIZE | WM_DPICHANGED if (*state).region_corners => {
+                let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+                update_panel_region(hwnd);
+                return result;
+            }
             WM_MOUSEACTIVATE if ex_style_has_noactivate(hwnd) => return LRESULT(MA_NOACTIVATE as isize),
             WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK
                 if wparam.0 == HTCAPTION as usize && ex_style_has_noactivate(hwnd) => {
                 let mut cursor = POINT::default();
                 if GetCursorPos(&mut cursor).is_ok() {
-                    *state = Some(cursor);
+                    (*state).drag = Some(cursor);
                     SetCapture(hwnd);
                     // A background NOACTIVATE window cannot capture outside its
                     // visible area reliably. Sample on this window's UI thread
@@ -491,20 +541,20 @@ unsafe extern "system" fn passive_caption_proc(
                 }
                 return LRESULT(0);
             }
-            WM_MOUSEMOVE | WM_TIMER if (*state).is_some()
+            WM_MOUSEMOVE | WM_TIMER if (*state).drag.is_some()
                 && (msg != WM_TIMER || wparam.0 == DRAG_TIMER) => {
                 if GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0
                     || GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 {
-                    *state = None;
+                    (*state).drag = None;
                     let _ = KillTimer(Some(hwnd), DRAG_TIMER);
                     if GetCapture() == hwnd { let _ = ReleaseCapture(); }
                     return LRESULT(0);
                 }
-                let previous = (*state).unwrap();
+                let previous = (*state).drag.unwrap();
                 let mut cursor = POINT::default();
                 let mut rect = RECT::default();
                 if GetCursorPos(&mut cursor).is_ok() && GetWindowRect(hwnd, &mut rect).is_ok() {
-                    *state = Some(cursor);
+                    (*state).drag = Some(cursor);
                     // Never resize or activate. GPUI continues to handle WM_DPICHANGED.
                     let _ = SetWindowPos(hwnd, None,
                         rect.left + cursor.x - previous.x,
@@ -513,18 +563,18 @@ unsafe extern "system" fn passive_caption_proc(
                 }
                 return LRESULT(0);
             }
-            WM_LBUTTONUP | WM_CANCELMODE if (*state).is_some() => {
-                *state = None;
+            WM_LBUTTONUP | WM_CANCELMODE if (*state).drag.is_some() => {
+                (*state).drag = None;
                 let _ = KillTimer(Some(hwnd), DRAG_TIMER);
                 if GetCapture() == hwnd { let _ = ReleaseCapture(); }
                 return LRESULT(0);
             }
             WM_CAPTURECHANGED => {
-                *state = None;
+                (*state).drag = None;
                 let _ = KillTimer(Some(hwnd), DRAG_TIMER);
             }
             WM_SHOWWINDOW if wparam.0 == 0 => {
-                *state = None;
+                (*state).drag = None;
                 let _ = KillTimer(Some(hwnd), DRAG_TIMER);
                 if GetCapture() == hwnd { let _ = ReleaseCapture(); }
             }
