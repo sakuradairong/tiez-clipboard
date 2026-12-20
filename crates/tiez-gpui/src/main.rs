@@ -59,7 +59,7 @@ pub enum UiMsg {
 }
 
 pub enum WinEvent {
-    HotkeyToggle,
+    HotkeyToggle(Option<tiez_core::infrastructure::windows_api::window_tracker::PasteTarget>),
     HotkeyReady { label: String, ok: bool },
     /// The core hid the panel (paste flow) — sync the model's `visible`.
     PanelHidden,

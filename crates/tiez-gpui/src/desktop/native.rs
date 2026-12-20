@@ -13,6 +13,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::{autostart::Autostart, Preferences, UiEvent};
 use crate::UiMsg;
+use tiez_core::infrastructure::windows_api::window_tracker::PasteTarget;
 
 const CALLBACK: u32 = WM_APP + 40;
 const COMMANDS: u32 = WM_APP + 41;
@@ -93,7 +94,7 @@ pub fn start(
                     let mut msg = MSG::default();
                     'messages: loop {
                         match MsgWaitForMultipleObjectsEx(Some(&activation), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) {
-                            WAIT_OBJECT_0 => state.emit(UiEvent::Show),
+                            WAIT_OBJECT_0 => state.emit(UiEvent::Summon(PasteTarget::capture())),
                             WAIT_FAILED => {
                                 state.emit(UiEvent::Status("桌面集成消息等待失败".into()));
                                 state.emit(UiEvent::Show);
@@ -286,12 +287,20 @@ impl State {
         }
         let mut cursor = POINT::default();
         let _ = GetCursorPos(&mut cursor);
+        let target = PasteTarget::capture();
         let _ = SetForegroundWindow(hwnd);
         let selected = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, cursor.x, cursor.y, None, hwnd, None).0 as usize;
         let _ = PostMessageW(Some(hwnd), WM_NULL, WPARAM(0), LPARAM(0));
         let _ = DestroyMenu(menu);
         let event = match selected {
-            SHOW => UiEvent::Show,
+            SHOW => {
+                // The tray menu temporarily owns foreground. Give it back
+                // only if the menu is still the active window after dismissal.
+                if GetForegroundWindow() == hwnd {
+                    if let Some(target) = target { target.restore(hwnd.0 as usize); }
+                }
+                UiEvent::Summon(target)
+            }
             SETTINGS => UiEvent::OpenSettings,
             AUTOSTART => UiEvent::SetAutostart(self.autostart_enabled != Some(true)),
             SILENT => UiEvent::SavePreference { key: "app.silent_start", enabled: !self.prefs.silent },
@@ -315,7 +324,7 @@ impl State {
         }
         match msg {
             CALLBACK => match lp as u32 {
-                WM_LBUTTONUP | NIN_BALLOONUSERCLICK => self.emit(UiEvent::Show),
+                WM_LBUTTONUP | NIN_BALLOONUSERCLICK => self.emit(UiEvent::Summon(PasteTarget::capture())),
                 WM_RBUTTONUP | WM_CONTEXTMENU => self.menu(hwnd),
                 _ => {}
             },

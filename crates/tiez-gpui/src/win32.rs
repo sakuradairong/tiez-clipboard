@@ -286,7 +286,8 @@ unsafe fn integration_thread(
     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
         if msg.message == WM_HOTKEY && msg.wParam.0 == HOTKEY_ID_TOGGLE as usize {
             // Never block the message loop; channel is unbounded.
-            let _ = tx.send_blocking(crate::UiMsg::Win(crate::WinEvent::HotkeyToggle));
+            let target = tiez_core::infrastructure::windows_api::window_tracker::PasteTarget::capture();
+            let _ = tx.send_blocking(crate::UiMsg::Win(crate::WinEvent::HotkeyToggle(target)));
         }
     }
     if ok { let _ = UnregisterHotKey(None, HOTKEY_ID_TOGGLE); }

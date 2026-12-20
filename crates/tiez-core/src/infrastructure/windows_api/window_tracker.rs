@@ -96,8 +96,12 @@ impl PasteTarget {
             || self.shell.is_some_and(|shell| WindowIdentity::capture(foreground) == Some(shell))
     }
 
-    pub(crate) fn restore(self, panel: usize) -> bool {
-        if !self.allows_current_focus(panel) {
+    /// Restore only from a known TieZ-owned window or the captured shell origin.
+    pub fn restore(self, origin: usize) -> bool {
+        if origin != 0 && !is_own_process_window(HWND(origin as _)) {
+            return false;
+        }
+        if !self.allows_current_focus(origin) {
             return false;
         }
         if !self.is_foreground() {
