@@ -24,7 +24,9 @@ pub fn render_panel(
     let theme = cx.theme();
     let (background, foreground, border) = (theme.background, theme.foreground, theme.border);
 
-    div()
+    // Opaque D3D11 surfaces clear to white. Paint every pixel beneath the
+    // clipped root; the native window supplies the outer rounded silhouette.
+    div().size_full().bg(background).child(div()
         .id("panel-root")
         .on_action(cx.listener(PanelModel::on_dismiss))
         .on_action(cx.listener(PanelModel::on_toggle_pin_mode))
@@ -86,7 +88,7 @@ pub fn render_panel(
             .when(model.status_hint.as_ref().is_some_and(|s| ["失败", "异常", "不可用", "未全部", "不能", "无法", "错误"].iter().any(|word| s.contains(word))), |root| root.child(render_footer(model, cx))))
         .child(render_menu(model, cx))
         .child(render_overlay(model, cx))
-        .child(crate::desktop::render(model, cx))
+        .child(crate::desktop::render(model, cx)))
 }
 
 fn render_main_column(model: &mut PanelModel, window: &mut Window, cx: &mut Context<PanelModel>) -> AnyElement {
