@@ -23,7 +23,7 @@ use crate::{model::PanelModel, ops::OpRequest, UiMsg};
 use native::Command;
 use updater::{AvailableUpdate, StagedUpdate, UpdateConfig};
 
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Preferences {
     pub silent: bool,
     pub notifications: bool,
@@ -157,7 +157,11 @@ impl State {
     }
 
     pub fn apply_settings(&mut self, settings: &HashMap<String, String>) {
-        self.prefs = Preferences::from_settings(settings);
+        let prefs = Preferences::from_settings(settings);
+        if prefs != self.prefs {
+            self.prefs = prefs;
+            self.send(Command::Preferences(self.prefs.clone()));
+        }
         let updater = UpdateConfig::from_settings(settings);
         if updater != self.updater {
             self.updater = updater;
@@ -169,7 +173,6 @@ impl State {
             self.staged = None;
             self.confirm_install = false;
         }
-        self.send(Command::Preferences(self.prefs.clone()));
     }
 
     pub fn setting_saved(&mut self, key: &str, value: &str, error: &Option<String>) {

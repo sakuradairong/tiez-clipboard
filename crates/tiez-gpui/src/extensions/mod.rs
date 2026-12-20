@@ -29,6 +29,9 @@ pub use ocr::Snapshot as OcrSnapshot;
 pub use transfer::Status as TransferStatus;
 
 static PULSE_ARMED: AtomicBool = AtomicBool::new(false);
+static PULSE_NEEDED: AtomicBool = AtomicBool::new(false);
+static PULSE_QUEUED: AtomicBool = AtomicBool::new(false);
+static PULSE_SETTINGS: tokio::sync::Notify = tokio::sync::Notify::const_new();
 
 /// Which extension surface is covering the history list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -138,8 +141,22 @@ pub struct Reply {
     pub favorites: Option<Vec<String>>,
     pub ocr: Option<OcrSnapshot>,
     pub relay: Option<String>,
+    pub refresh_settings: bool,
 }
 
+impl Reply {
+    fn empty() -> Self {
+        Self {
+            hint: None, reload_history: false, cloud: None, transfer: None, favorites: None,
+            ocr: None, relay: None, refresh_settings: false,
+        }
+    }
+
+    pub fn has_update(&self) -> bool {
+        self.hint.is_some() || self.reload_history || self.cloud.is_some() || self.transfer.is_some()
+            || self.favorites.is_some() || self.ocr.is_some() || self.relay.is_some()
+    }
+}
 /// Panel-owned extension state. Background work goes through [`perform`].
 pub struct Hub {
     pub lane: Option<Lane>,
@@ -236,7 +253,11 @@ impl Hub {
         let flag = |key: &str, default: bool| {
             map.get(key).map(|v| v == "true").unwrap_or(default)
         };
-        self.cloud_enabled = flag("cloud_sync_enabled", false);
+        let cloud_enabled = flag("cloud_sync_enabled", false);
+        if self.cloud_enabled && !cloud_enabled {
+            self.cloud = cloud::Status::disabled();
+        }
+        self.cloud_enabled = cloud_enabled;
         self.cloud_auto = map.get("cloud_sync_auto").map(|v| v != "false").unwrap_or(true);
         self.interval = map.get("cloud_sync_interval_sec").cloned().unwrap_or_else(|| "120".into());
         self.snapshot_min = map.get("cloud_sync_snapshot_interval_min").cloned().unwrap_or_else(|| "720".into());
@@ -253,6 +274,10 @@ impl Hub {
             }
         }
         self.transfer_enabled = flag("file_server_enabled", false);
+        let pulse_needed = (self.cloud_enabled && self.cloud_auto) || self.transfer_enabled;
+        if PULSE_NEEDED.swap(pulse_needed, Ordering::AcqRel) != pulse_needed {
+            PULSE_SETTINGS.notify_one();
+        }
         self.transfer_port = map.get("file_server_port").cloned().unwrap_or_else(|| "12345".into());
         self.transfer_auto_open = flag("file_transfer_auto_open", false);
         self.transfer_auto_close = flag("file_transfer_auto_close", false);
@@ -312,7 +337,6 @@ impl Hub {
         }
         if let Some(ocr) = reply.ocr {
             self.ocr = ocr;
-            self.lane = Some(Lane::Ocr);
         }
         if let Some(relay) = reply.relay {
             self.relay_status = relay;
@@ -321,18 +345,31 @@ impl Hub {
     }
 }
 
-pub fn arm_background(runtime: &'static tokio::runtime::Runtime, requeue: Sender<OpRequest>) {
+pub fn queue_pulse(requeue: &Sender<OpRequest>) {
+    if shutdown::requested() || PULSE_QUEUED.swap(true, Ordering::AcqRel) {
+        return;
+    }
+    if requeue.send(OpRequest::Ext(Request::Pulse)).is_err() {
+        PULSE_QUEUED.store(false, Ordering::Release);
+    }
+}
+
+fn arm_background(runtime: &'static tokio::runtime::Runtime, requeue: Sender<OpRequest>) {
     if PULSE_ARMED.swap(true, Ordering::SeqCst) {
         return;
     }
     runtime.spawn(async move {
         loop {
-            tokio::time::sleep(std::time::Duration::from_secs(5)).await;
-            if shutdown::requested() {
-                // Keep the timer alive so a cancelled exit can resume it.
+            if !PULSE_NEEDED.load(Ordering::Acquire) {
+                PULSE_SETTINGS.notified().await;
                 continue;
             }
-            let _ = requeue.send(OpRequest::Ext(Request::Pulse));
+            tokio::select! {
+                _ = tokio::time::sleep(std::time::Duration::from_secs(5)) => {
+                    if PULSE_NEEDED.load(Ordering::Acquire) { queue_pulse(&requeue); }
+                }
+                _ = PULSE_SETTINGS.notified() => {}
+            }
         }
     });
 }
@@ -345,25 +382,46 @@ pub fn resume_after_shutdown(core: &Core, runtime: &'static tokio::runtime::Runt
     }
 }
 
+pub fn start_ocr(
+    core: Core,
+    runtime: &'static tokio::runtime::Runtime,
+    id: i64,
+    force: bool,
+    ui: smol::channel::Sender<crate::UiMsg>,
+) {
+    let result = |ocr: OcrSnapshot| {
+        let mut reply = Reply::empty();
+        reply.hint = Some(if ocr.error.is_some() { "图片识别失败".into() } else { "图片识别完成".into() });
+        reply.ocr = Some(ocr);
+        crate::UiMsg::Op(crate::ops::OpReply::Ext(reply))
+    };
+    let Some(guard) = shutdown::try_enter(shutdown::WriteKind::Ocr) else {
+        let _ = ui.try_send(result(OcrSnapshot {
+            entry_id: id, error: Some("扩展宿主正在退出".into()), ..OcrSnapshot::idle()
+        }));
+        return;
+    };
+    runtime.spawn_blocking(move || {
+        let reply = result(ocr::analyze(&core, runtime, id, force));
+        let _ = ui.try_send(reply);
+        drop(guard);
+    });
+}
+
 pub fn perform(
     core: &Core,
     request: Request,
     runtime: &'static tokio::runtime::Runtime,
     requeue: &Sender<OpRequest>,
 ) -> Reply {
-    let mut reply = Reply {
-        hint: None,
-        reload_history: false,
-        cloud: None,
-        transfer: None,
-        favorites: None,
-        ocr: None,
-        relay: None,
-    };
+    let mut reply = Reply::empty();
+    let pulse = matches!(request, Request::Pulse);
+    if pulse { PULSE_QUEUED.store(false, Ordering::Release); }
     let Some(_guard) = shutdown::try_enter(write_kind(&request)) else {
-        reply.hint = Some("扩展宿主正在退出，已拒绝新的云同步、识别和传输任务".into());
+        if !pulse { reply.hint = Some("扩展宿主正在退出，已拒绝新的云同步、识别和传输任务".into()); }
         return reply;
     };
+    reply.refresh_settings = !pulse;
     match request {
         Request::Boot => {
             arm_background(runtime, requeue.clone());
@@ -371,12 +429,19 @@ pub fn perform(
             reply.hint = Some("扩展服务已按设置就绪".into());
         }
         Request::Pulse => {
-            reply.cloud = Some(cloud::pulse(core, runtime));
+            let status = cloud::pulse(core, runtime);
+            if !matches!(status.state.as_str(), "disabled" | "unchanged") {
+                reply.cloud = Some(status);
+            }
             // Reconcile persisted admission after cancelled shutdown too.
             // The old accept task may have finished just after recovery.
-            reply.transfer = Some(transfer::boot_if_enabled(core, runtime));
-            reply.reload_history = reply.cloud.as_ref().is_some_and(|s| s.received > 0);
             reply.hint = transfer::take_idle_note();
+            reply.transfer = if reply.hint.is_some() {
+                Some(transfer::snapshot(core))
+            } else {
+                transfer::refresh_if_enabled(core, runtime)
+            };
+            reply.reload_history = reply.cloud.as_ref().is_some_and(|s| s.received > 0);
         }
         Request::Save { key, value } => {
             let saved = save_setting(core, &key, &value);
@@ -449,10 +514,7 @@ pub fn perform(
                 Err(err) => format!("粘贴失败: {err}"),
             });
         }
-        Request::Ocr { id, force } => {
-            reply.ocr = Some(ocr::analyze(core, runtime, id, force));
-            reply.hint = Some("图片识别完成".into());
-        }
+        Request::Ocr { .. } => unreachable!("OCR is dispatched before synchronous extension work"),
         Request::Copy { text } => {
             reply.hint = Some(match emoji::copy_text(runtime, text) {
                 Ok(()) => "已复制到剪贴板".into(),

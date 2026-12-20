@@ -29,6 +29,7 @@ mod preview;
 mod settings;
 mod smoke;
 mod theme;
+mod thumbnails;
 mod ui;
 
 #[cfg(windows)]

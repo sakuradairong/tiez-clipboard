@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use tiez_core::database::has_sensitive_tag;
+use tiez_core::infrastructure::repository::settings_repo::SettingsRepository;
 use tiez_core::services::clipboard::ClipboardData;
 use tiez_core::Core;
 
@@ -54,7 +55,7 @@ pub struct Status {
 }
 
 impl Status {
-    fn disabled() -> Self {
+    pub(super) fn disabled() -> Self {
         Self::plain("disabled", String::new())
     }
 
@@ -138,6 +139,11 @@ impl Config {
 
 pub fn pulse(core: &Core, runtime: &'static tokio::runtime::Runtime) -> Status {
     let requested = REQUESTED.swap(false, Ordering::SeqCst);
+    match core.db.settings_repo.get("cloud_sync_enabled") {
+        Ok(Some(enabled)) if enabled == "true" => {}
+        Ok(_) => return Status::disabled(),
+        Err(err) => return Status::plain("error", err.to_string()),
+    }
     let cfg = match load_config(core) {
         Ok(cfg) => cfg,
         Err(err) => return Status::plain("error", err),

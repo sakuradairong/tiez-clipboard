@@ -1113,7 +1113,7 @@ impl SettingsModel {
             let decode_path = path.clone();
             let decoded = cx
                 .background_executor()
-                .spawn(async move { ui::decode_thumbnail(&decode_path) })
+                .spawn(async move { crate::thumbnails::decode(&decode_path, None) })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if !this.writes_enabled.load(Ordering::SeqCst) { return; }

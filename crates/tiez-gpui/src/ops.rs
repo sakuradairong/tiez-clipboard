@@ -65,7 +65,6 @@ pub enum OpReply {
         entries: Vec<ClipboardEntry>,
         limit: i32,
         offset: i32,
-        content_type: Option<String>,
         db_rows: usize,
         epoch: u64,
         error: Option<String>,
@@ -152,7 +151,14 @@ fn worker_loop(
     runtime: &'static tokio::runtime::Runtime,
 ) {
     while let Ok(req) = rx.recv() {
+        if let OpRequest::Ext(crate::extensions::Request::Ocr { id, force }) = req {
+            crate::extensions::start_ocr(core.clone(), runtime, id, force, ui_tx.clone());
+            continue;
+        }
         let reply = handle(&core, req, runtime, &tx);
+        if matches!(&reply, OpReply::Ext(reply) if !reply.refresh_settings && !reply.has_update()) {
+            continue;
+        }
         // UI loop is long-lived; send never blocks on an unbounded channel.
         let _ = ui_tx.send_blocking(UiMsg::Op(reply));
     }
@@ -226,14 +232,13 @@ fn handle(
             OpReply::ShutdownCancelled
         }
         OpRequest::LoadHistory { limit, offset, content_type, epoch } => {
-            match core.history(limit, offset, content_type.clone()) {
+            match core.history(limit, offset, content_type) {
                 Ok(entries) => {
                     let db_rows = entries.iter().filter(|e| e.id > 0).count();
                     OpReply::History {
                         entries,
                         limit,
                         offset,
-                        content_type,
                         db_rows,
                         epoch,
                         error: None,
@@ -243,7 +248,6 @@ fn handle(
                     entries: Vec::new(),
                     limit,
                     offset,
-                    content_type,
                     db_rows: 0,
                     epoch,
                     error: Some(err_string(&e)),

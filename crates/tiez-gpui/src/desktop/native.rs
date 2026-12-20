@@ -5,9 +5,9 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
 use windows::core::{w, PCWSTR};
-use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WAIT_OBJECT_0, WPARAM};
+use windows::Win32::Foundation::{HANDLE, HWND, LPARAM, LRESULT, POINT, WAIT_FAILED, WAIT_OBJECT_0, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::Threading::WaitForSingleObject;
+use windows::Win32::System::Threading::INFINITE;
 use windows::Win32::UI::Shell::*;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
@@ -82,27 +82,38 @@ pub fn start(
             let (window_tx, window_rx) = mpsc::channel::<WindowMessage>();
             let mut state = Box::new(State {
                 ui, rx, prefs, autostart, autostart_enabled: None,
-                activation_event, icon: HICON::default(), added: false,
+                icon: HICON::default(), added: false,
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             });
             let result = state.create_window(&window_tx);
             match result {
                 Ok(hwnd) => {
                     let _ = ready_tx.send(Ok(hwnd.0 as usize));
+                    let activation = [HANDLE(activation_event as *mut _)];
                     let mut msg = MSG::default();
-                    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
-                        let _ = TranslateMessage(&msg);
-                        DispatchMessageW(&msg);
-                        let mut running = true;
-                        while let Ok(message) = window_rx.try_recv() {
-                            if !state.window_message(hwnd, message) {
-                                running = false;
+                    'messages: loop {
+                        match MsgWaitForMultipleObjectsEx(Some(&activation), INFINITE, QS_ALLINPUT, MWMO_INPUTAVAILABLE) {
+                            WAIT_OBJECT_0 => state.emit(UiEvent::Show),
+                            WAIT_FAILED => {
+                                state.emit(UiEvent::Status("桌面集成消息等待失败".into()));
+                                state.emit(UiEvent::Show);
                                 break;
                             }
+                            _ => {}
                         }
-                        if !running { break; }
+                        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+                            if msg.message == WM_QUIT { break 'messages; }
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                        // PeekMessage also dispatches sent messages, even
+                        // when there is no posted message to return.
+                        while let Ok(message) = window_rx.try_recv() {
+                            if !state.window_message(hwnd, message) {
+                                break 'messages;
+                            }
+                        }
                     }
-                    let _ = KillTimer(Some(hwnd), 1);
                     let _ = state.set_visible(hwnd, false);
                     SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     let _ = DestroyWindow(hwnd);
@@ -122,7 +133,6 @@ struct State {
     prefs: Preferences,
     autostart: Autostart,
     autostart_enabled: Option<bool>,
-    activation_event: usize,
     icon: HICON,
     added: bool,
     taskbar_created: u32,
@@ -151,10 +161,6 @@ impl State {
             WS_OVERLAPPED, 0, 0, 0, 0, None, None, Some(module.into()), None,
         ).map_err(|e| e.to_string())?;
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, window_tx as *const Sender<WindowMessage> as isize);
-        if SetTimer(Some(hwnd), 1, 100, None) == 0 {
-            let _ = DestroyWindow(hwnd);
-            return Err("无法启动单实例唤起计时器".into());
-        }
         self.refresh_autostart();
         if let Err(e) = self.refresh_icon(hwnd) {
             let _ = DestroyWindow(hwnd);
@@ -313,12 +319,6 @@ impl State {
                 WM_RBUTTONUP | WM_CONTEXTMENU => self.menu(hwnd),
                 _ => {}
             },
-            WM_TIMER => {
-                if WaitForSingleObject(HANDLE(self.activation_event as *mut _), 0) == WAIT_OBJECT_0 {
-                    self.emit(UiEvent::Show);
-                }
-                return self.commands(hwnd);
-            }
             COMMANDS => return self.commands(hwnd),
             WM_SETTINGCHANGE | WM_THEMECHANGED => {
                 if let Err(e) = self.refresh_icon(hwnd) { self.emit(UiEvent::Status(e)); }
