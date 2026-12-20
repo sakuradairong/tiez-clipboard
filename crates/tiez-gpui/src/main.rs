@@ -257,7 +257,7 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
             kind: WindowKind::PopUp,
             is_movable: true,
             is_resizable: true,
-            window_min_size: Some(size(px(320.), px(360.))),
+            window_min_size: Some(size(px(win32::PANEL_MIN_WIDTH), px(win32::PANEL_MIN_HEIGHT))),
             ..WindowOptions::default()
         };
 
