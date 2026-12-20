@@ -43,7 +43,7 @@ pub trait Host: Send + Sync + 'static {
     fn panel_focused(&self) -> bool;
     fn panel_pinned(&self) -> bool;
     fn disable_panel_focus(&self);
-    /// Hide, release modifier keys, and optionally clear navigation state.
+    /// Hide and optionally clear navigation state.
     fn hide_panel(&self, after_paste: bool) -> bool;
 }
 

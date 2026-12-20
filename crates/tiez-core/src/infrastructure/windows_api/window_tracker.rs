@@ -10,14 +10,114 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsWindowVisible,
-    EVENT_SYSTEM_FOREGROUND, WINEVENT_OUTOFCONTEXT,
+    GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, SendMessageTimeoutW, SetForegroundWindow, GUITHREADINFO,
+    EVENT_SYSTEM_FOREGROUND, SMTO_ABORTIFHUNG, WINEVENT_OUTOFCONTEXT, WM_NULL,
 };
+use windows::Win32::Foundation::{LPARAM, WPARAM};
 
 #[derive(Debug, Clone, Default)]
 pub struct ActiveAppInfo {
     pub app_name: String,
     pub process_path: Option<String>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct WindowIdentity {
+    hwnd: usize,
+    pid: u32,
+    thread: u32,
+}
+
+impl WindowIdentity {
+    fn capture(hwnd: HWND) -> Option<Self> {
+        if hwnd.0.is_null() || !is_window_visible(hwnd) {
+            return None;
+        }
+        let mut pid = 0;
+        let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+        (pid != 0 && thread != 0).then_some(Self { hwnd: hwnd.0 as usize, pid, thread })
+    }
+
+    fn handle(self) -> HWND {
+        HWND(self.hwnd as _)
+    }
+}
+
+/// Captured before a passive panel show. The shell fallback is only valid
+/// while the same shell window (or the explicit panel editor) owns focus.
+#[derive(Clone, Copy, Debug)]
+pub struct PasteTarget {
+    window: WindowIdentity,
+    shell: Option<WindowIdentity>,
+    focused_control: usize,
+}
+
+impl PasteTarget {
+    pub fn capture() -> Option<Self> {
+        let foreground = unsafe { GetForegroundWindow() };
+        let shell = is_system_focus_window(foreground);
+        let target = if shell {
+            HWND(LAST_ACTIVE_HWND.load(Ordering::SeqCst) as _)
+        } else {
+            foreground
+        };
+        if is_own_process_window(target) || is_system_focus_window(target) {
+            return None;
+        }
+        let window = WindowIdentity::capture(target)?;
+        let shell = shell.then(|| WindowIdentity::capture(foreground)).flatten();
+        Some(Self { window, shell, focused_control: Self::focus(window.thread) })
+    }
+
+    fn focus(thread: u32) -> usize {
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..GUITHREADINFO::default()
+        };
+        if unsafe { GetGUIThreadInfo(thread, &mut info) }.is_ok() {
+            info.hwndFocus.0 as usize
+        } else {
+            0
+        }
+    }
+
+    pub fn allows_current_focus(self, panel: usize) -> bool {
+        if WindowIdentity::capture(self.window.handle()) != Some(self.window)
+            || unsafe { IsIconic(self.window.handle()).as_bool() }
+        {
+            return false;
+        }
+        let foreground = unsafe { GetForegroundWindow() };
+        if foreground.0 as usize == self.window.hwnd {
+            return self.focused_control == 0 || Self::focus(self.window.thread) == self.focused_control;
+        }
+        foreground.0 as usize == panel && panel != 0
+            || self.shell.is_some_and(|shell| WindowIdentity::capture(foreground) == Some(shell))
+    }
+
+    pub(crate) fn restore(self, panel: usize) -> bool {
+        if !self.allows_current_focus(panel) {
+            return false;
+        }
+        if !self.is_foreground() {
+            unsafe {
+                if !SetForegroundWindow(self.window.handle()).as_bool() {
+                    return false;
+                }
+                // A different input queue may process activation asynchronously.
+                // Wait for that window's message queue with a bounded timeout.
+                let _ = SendMessageTimeoutW(self.window.handle(), WM_NULL, WPARAM(0), LPARAM(0),
+                    SMTO_ABORTIFHUNG, 100, None);
+            }
+        }
+        self.is_foreground()
+    }
+
+    pub(crate) fn is_foreground(self) -> bool {
+        (unsafe { GetForegroundWindow() == self.window.handle() })
+            && self.allows_current_focus(0)
+    }
 }
 
 fn unknown_app_info() -> ActiveAppInfo {
@@ -131,6 +231,8 @@ pub fn start_window_tracking() {
                 0,
                 WINEVENT_OUTOFCONTEXT,
             );
+            // Setup may start after the user's last focus change.
+            event_hook_callback(_hook, EVENT_SYSTEM_FOREGROUND, GetForegroundWindow(), 0, 0, 0, 0);
 
             // Keep the thread alive and processing messages
             let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();

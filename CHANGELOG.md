@@ -15,6 +15,8 @@ The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0
 
 ### Changed
 
+- GPUI 以不激活方式显示普通和钉住面板。点击条目向唤出前的有效外部窗口直贴。点击搜索框或编辑控件后可以使用 IME 和面板快捷键，焦点校验失败时暂停粘贴并提示重新唤出。
+
 - GPUI 浮窗补齐原生缩放样式与优先于滚动内容的四边/四角命中及光标，共用外圈为列表、滚动条和同壳设置保留空间；普通模式交给 Windows 缩放，置顶不激活模式使用带最小尺寸约束的被动缩放，处理跨屏负坐标和 DPI。尚待实机验收，构建依据及区分后的安装包见[第三轮窗口补修报告](docs/ui-refinement/window-frame-fix-round3.md)。
 
 - GPUI 窗口增加随明暗主题变化的完整背景底层，覆盖圆角裁切外的白色清屏；保留圆角并显式关闭 DWM 外边框，旧版 Windows 回退到随尺寸和 DPI 更新的圆角区域。仅静态核对及构建，未运行验收。

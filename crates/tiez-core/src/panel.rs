@@ -83,4 +83,18 @@ impl Core {
         )
         .await
     }
+
+    #[cfg(target_os = "windows")]
+    pub async fn paste_panel_entry(
+        &self,
+        entry_id: i64,
+        rich: bool,
+        destination: clipboard_ops::PanelPaste,
+    ) -> AppResult<()> {
+        clipboard_ops::copy_to_clipboard_for_panel(
+            self, &self.db, &self.session, String::new(), String::new(), true, entry_id,
+            self.settings.delete_after_paste.load(Ordering::Relaxed), Some(rich), None,
+            Some(destination),
+        ).await
+    }
 }

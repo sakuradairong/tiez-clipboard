@@ -247,7 +247,52 @@ async fn restore_clipboard_snapshot(snapshot: ClipboardSnapshot) -> AppResult<()
     }
 }
 
+#[cfg(target_os = "windows")]
+use crate::infrastructure::windows_api::window_tracker::PasteTarget;
+
+#[cfg(target_os = "windows")]
+#[derive(Clone, Debug)]
+pub struct PanelPaste {
+    pub target: PasteTarget,
+    pub panel: usize,
+    pub cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+#[cfg(not(target_os = "windows"))]
+type PanelPaste = ();
+
+#[cfg(target_os = "windows")]
+impl PanelPaste {
+    fn validate(&self, valid: bool) -> AppResult<()> {
+        if valid && !self.cancelled.load(Ordering::Acquire) {
+            Ok(())
+        } else {
+            Err(AppError::Validation(
+                "目标窗口或输入焦点已改变，未继续粘贴。请在目标窗口重新唤出面板。".into(),
+            ))
+        }
+    }
+}
+
 pub async fn copy_to_clipboard(
+    core: &crate::Core,
+    state: &DbState,
+    session: &SessionHistory,
+    content: String,
+    content_type: String,
+    paste: bool,
+    id: i64,
+    delete_after_use: bool,
+    paste_with_format: Option<bool>,
+    move_to_top: Option<bool>,
+) -> AppResult<()> {
+    copy_to_clipboard_for_panel(
+        core, state, session, content, content_type, paste, id,
+        delete_after_use, paste_with_format, move_to_top, None,
+    ).await
+}
+
+pub(crate) async fn copy_to_clipboard_for_panel(
     core: &crate::Core,
     state: &DbState,
     session: &SessionHistory,
@@ -258,6 +303,7 @@ pub async fn copy_to_clipboard(
     delete_after_use: bool,
     paste_with_format: Option<bool>,
     move_to_top: Option<bool>,
+    panel_paste: Option<PanelPaste>,
 ) -> AppResult<()> {
     println!(
         "[DEBUG] copy_to_clipboard called: id={}, paste={}, content_type={}, content_len={}",
@@ -268,6 +314,10 @@ pub async fn copy_to_clipboard(
     );
 
     let mut html_content: Option<String> = None;
+    #[cfg(target_os = "windows")]
+    if let Some(destination) = &panel_paste {
+        destination.validate(destination.target.allows_current_focus(destination.panel))?;
+    }
 
     // 0. Resolve full content if ID is provided and content is placeholder/truncated
     let mut current_type = content_type;
@@ -280,6 +330,8 @@ pub async fn copy_to_clipboard(
                 content = full_content;
                 html_content = html;
                 current_type = ctype;
+            } else if panel_paste.is_some() {
+                return Err(AppError::Validation("无法读取原条目，请刷新历史后再试。".into()));
             }
         } else {
             // Fetch from Session
@@ -288,6 +340,8 @@ pub async fn copy_to_clipboard(
                 content = item.content.clone();
                 html_content = item.html_content.clone();
                 current_type = item.content_type.clone();
+            } else if panel_paste.is_some() {
+                return Err(AppError::Validation("原条目已经移除。".into()));
             }
         }
     }
@@ -302,16 +356,22 @@ pub async fn copy_to_clipboard(
 
     // 1. Handle Window Visibility and Focus
     if paste {
+        #[cfg(target_os = "windows")]
+        if let Some(destination) = &panel_paste {
+            destination.validate(destination.target.allows_current_focus(destination.panel))?;
+        }
         remember_recent_paste(
             core,
             &content,
             &current_type,
             html_content.as_deref(),
         );
-        handle_window_focus_for_paste(core).await.map_err(|error| {
-            clear_recent_paste_marker(core);
-            error
-        })?;
+        if panel_paste.is_none() {
+            handle_window_focus_for_paste(core).await.map_err(|error| {
+                clear_recent_paste_marker(core);
+                error
+            })?;
+        }
     }
 
     // 2. Copy to system clipboard
@@ -339,6 +399,7 @@ pub async fn copy_to_clipboard(
             Some(&content),
             &current_type,
             move_to_top,
+            panel_paste.as_ref(),
         )
         .await?;
     }
@@ -483,6 +544,7 @@ pub async fn paste_content_transiently(
         false,
         Some(&content),
         &current_type,
+        None,
         None,
     )
     .await;
@@ -1118,6 +1180,7 @@ async fn perform_paste_action(
     content: Option<&str>,
     content_type: &str,
     move_to_top: Option<bool>,
+    panel_paste: Option<&PanelPaste>,
 ) -> AppResult<()> {
     println!(
         "[DEBUG] perform_paste_action: pinned={}",
@@ -1126,7 +1189,9 @@ async fn perform_paste_action(
 
     // Settling time is now mostly handled in handle_window_focus_for_paste
     // But we add a small extra buffer here to be absolutely sure the focus is solid
-    tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    if panel_paste.is_none() {
+        tokio::time::sleep(std::time::Duration::from_millis(40)).await;
+    }
 
     // Verify foreground window is not our window before pasting
     #[cfg(target_os = "windows")]
@@ -1134,7 +1199,7 @@ async fn perform_paste_action(
     #[cfg(not(target_os = "windows"))]
     let stole_focus = false;
 
-    if stole_focus {
+    if stole_focus && panel_paste.is_none() {
         println!("[WARN] Clipboard window STOLE focus back, attempting one last restore...");
         restore_focus_before_paste(core).await.map_err(|error| {
             clear_recent_paste_marker(core);
@@ -1151,13 +1216,25 @@ async fn perform_paste_action(
         .unwrap_or_else(|| "shift_insert".to_string());
 
     // Send paste keystroke
-    send_paste_keystroke(&paste_method, content, Some(content_type)).map_err(|error| {
+    let result = (|| {
+        #[cfg(target_os = "windows")]
+        if let Some(destination) = panel_paste {
+            destination.validate(destination.target.allows_current_focus(destination.panel))?;
+            destination.validate(destination.target.restore(destination.panel))?;
+        }
+        send_paste_keystroke_guarded(&paste_method, content, Some(content_type), panel_paste)
+    })();
+    result.map_err(|error| {
         clear_recent_paste_marker(core);
         error
     })?;
 
     // Hide after paste if not pinned
-    hide_window_after_paste(core).await;
+    if panel_paste.is_none() {
+        hide_window_after_paste(core).await;
+    } else if !core.host.panel_pinned() {
+        core.host.hide_panel(true);
+    }
 
     // Handle post-paste actions
     handle_post_paste_actions(core, state, id, delete_after_use, move_to_top)?;
@@ -1264,6 +1341,17 @@ pub fn send_paste_keystroke(
     content: Option<&str>,
     content_type: Option<&str>,
 ) -> AppResult<()> {
+    send_paste_keystroke_guarded(method, content, content_type, None)
+}
+
+fn send_paste_keystroke_guarded(
+    method: &str,
+    content: Option<&str>,
+    content_type: Option<&str>,
+    destination: Option<&PanelPaste>,
+) -> AppResult<()> {
+    #[cfg(not(target_os = "windows"))]
+    let _ = destination;
     println!("[DEBUG] Sending paste keystroke using method: {}", method);
     #[cfg(target_os = "windows")]
     unsafe {
@@ -1325,8 +1413,14 @@ pub fn send_paste_keystroke(
                 },
             },
         ];
+        let send = |inputs: &[INPUT], pending: &mut Vec<PasteKey>| {
+            if let Some(destination) = destination {
+                destination.validate(destination.target.is_foreground())?;
+            }
+            send_paste_inputs(inputs, pending)
+        };
         let mut pending_keys = Vec::new();
-        send_paste_inputs(&release_modifiers, &mut pending_keys)?;
+        send(&release_modifiers, &mut pending_keys)?;
 
         std::thread::sleep(std::time::Duration::from_millis(50));
 
@@ -1366,7 +1460,7 @@ pub fn send_paste_keystroke(
                         },
                     },
                 ];
-                send_paste_inputs(&inputs, &mut pending_keys)?;
+                send(&inputs, &mut pending_keys)?;
                 std::thread::sleep(std::time::Duration::from_millis(50));
 
                 let inputs_up = [
@@ -1393,11 +1487,14 @@ pub fn send_paste_keystroke(
                         },
                     },
                 ];
-                send_paste_inputs(&inputs_up, &mut pending_keys)?;
+                send(&inputs_up, &mut pending_keys)?;
             } else if effective_method == "game_mode" {
                 if let Some(text) = content {
                     std::thread::sleep(std::time::Duration::from_millis(250));
 
+                    if let Some(destination) = destination {
+                        destination.validate(destination.target.is_foreground())?;
+                    }
                     let target_hwnd = GetForegroundWindow();
                     let target_thread = GetWindowThreadProcessId(target_hwnd, None);
                     let current_thread = windows::Win32::System::Threading::GetCurrentThreadId();
@@ -1481,9 +1578,9 @@ pub fn send_paste_keystroke(
                                         },
                                     },
                                 };
-                                send_paste_inputs(&[enter_down], &mut pending_keys)?;
+                                send(&[enter_down], &mut pending_keys)?;
                                 std::thread::sleep(std::time::Duration::from_millis(down_delay_ms));
-                                send_paste_inputs(&[enter_up], &mut pending_keys)?;
+                                send(&[enter_up], &mut pending_keys)?;
                                 std::thread::sleep(std::time::Duration::from_millis(up_delay_ms));
                                 idx += 1;
                                 continue;
@@ -1502,11 +1599,11 @@ pub fn send_paste_keystroke(
                                     },
                                 },
                             };
-                            send_paste_inputs(&[input], &mut pending_keys)?;
+                            send(&[input], &mut pending_keys)?;
                             std::thread::sleep(std::time::Duration::from_millis(down_delay_ms));
                             input.Anonymous.ki.dwFlags |=
                                 windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_KEYUP;
-                            send_paste_inputs(&[input], &mut pending_keys)?;
+                            send(&[input], &mut pending_keys)?;
                             std::thread::sleep(std::time::Duration::from_millis(up_delay_ms));
                             idx += 1;
                         }
@@ -1542,17 +1639,17 @@ pub fn send_paste_keystroke(
                     },
                 };
 
-                send_paste_inputs(&[input], &mut pending_keys)?;
+                send(&[input], &mut pending_keys)?;
                 std::thread::sleep(std::time::Duration::from_millis(80));
                 input.Anonymous.ki.wScan = v_scan;
-                send_paste_inputs(&[input], &mut pending_keys)?;
+                send(&[input], &mut pending_keys)?;
                 std::thread::sleep(std::time::Duration::from_millis(120));
                 input.Anonymous.ki.dwFlags |= KEYEVENTF_KEYUP;
-                send_paste_inputs(&[input], &mut pending_keys)?;
+                send(&[input], &mut pending_keys)?;
                 std::thread::sleep(std::time::Duration::from_millis(80));
                 input.Anonymous.ki.wScan = ctrl_scan;
                 input.Anonymous.ki.dwFlags = KEYEVENTF_SCANCODE | KEYEVENTF_KEYUP;
-                send_paste_inputs(&[input], &mut pending_keys)?;
+                send(&[input], &mut pending_keys)?;
             }
         } else {
             let shift_scan = MapVirtualKeyW(VK_SHIFT.0 as u32, MAPVK_VK_TO_VSC) as u16;
@@ -1569,7 +1666,7 @@ pub fn send_paste_keystroke(
                     },
                 },
             };
-            send_paste_inputs(&[shift_down], &mut pending_keys)?;
+            send(&[shift_down], &mut pending_keys)?;
             std::thread::sleep(std::time::Duration::from_millis(10));
 
             let insert_down = INPUT {
@@ -1583,7 +1680,7 @@ pub fn send_paste_keystroke(
                     },
                 },
             };
-            send_paste_inputs(&[insert_down], &mut pending_keys)?;
+            send(&[insert_down], &mut pending_keys)?;
             std::thread::sleep(std::time::Duration::from_millis(10));
 
             let insert_up = INPUT {
@@ -1597,7 +1694,7 @@ pub fn send_paste_keystroke(
                     },
                 },
             };
-            send_paste_inputs(&[insert_up], &mut pending_keys)?;
+            send(&[insert_up], &mut pending_keys)?;
             std::thread::sleep(std::time::Duration::from_millis(10));
 
             let shift_up = INPUT {
@@ -1611,7 +1708,7 @@ pub fn send_paste_keystroke(
                     },
                 },
             };
-            send_paste_inputs(&[shift_up], &mut pending_keys)?;
+            send(&[shift_up], &mut pending_keys)?;
         }
         Ok(())
         })();
