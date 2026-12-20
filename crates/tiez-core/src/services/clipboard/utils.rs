@@ -2246,8 +2246,7 @@ pub fn detect_content_type(text: &str) -> String {
         return "url".to_string();
     }
 
-    let mut score = 0;
-    let keywords = [
+    const KEYWORDS: &[&str] = &[
         "import ",
         "const ",
         "let ",
@@ -2268,10 +2267,14 @@ pub fn detect_content_type(text: &str) -> String {
         "=>",
     ];
 
-    for k in keywords {
-        if text.contains(k) {
-            score += 1;
-        }
+    static CODE_KEYWORDS: OnceLock<regex::RegexSet> = OnceLock::new();
+    let matches = CODE_KEYWORDS.get_or_init(|| {
+        regex::RegexSet::new(KEYWORDS.iter().map(|keyword| regex::escape(keyword)))
+            .expect("literal code keywords")
+    }).matches(text);
+    let mut score = matches.iter().take(2).count();
+    if score == 2 {
+        return "code".to_string();
     }
 
     if text.contains(";") {
