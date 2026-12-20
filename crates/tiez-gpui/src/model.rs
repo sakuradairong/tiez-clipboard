@@ -12,6 +12,7 @@ use gpui::{
     WindowOptions, prelude::*,
 };
 use gpui_component::input::InputState;
+use tiez_core::infrastructure::windows_api::window_tracker::PasteTarget;
 
 use crate::host::HostShared;
 use crate::ops::{OpReply, OpRequest};
@@ -242,7 +243,7 @@ pub struct PanelModel {
     /// A `PasteEntry` op is in flight: blur-hide is deferred (see the
     /// activation observer) and re-pastes are single-flighted.
     pub pasting: bool,
-    paste_target: Option<tiez_core::infrastructure::windows_api::window_tracker::PasteTarget>,
+    paste_target: Option<PasteTarget>,
     paste_cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub light: bool,
     pub hotkey_label: String,
@@ -561,11 +562,11 @@ impl PanelModel {
 
     fn handle_win_event(&mut self, event: WinEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            WinEvent::HotkeyToggle => {
+            WinEvent::HotkeyToggle(target) => {
                 if self.visible {
                     self.hide_panel(cx);
                 } else {
-                    self.show_panel(window, cx);
+                    self.show_panel_with_target(target, window, cx);
                 }
             }
             WinEvent::HotkeyReady { label, ok } => {
@@ -863,13 +864,17 @@ impl PanelModel {
         // Search/tag lanes may contain only matches. Ignore live entries
         // outside the ordinary type lane before touching list geometry.
         let existing = self.entries.iter().position(|row| row.id == entry.id);
-        let matches_type = self.category.content_type().is_none_or(|kind| entry.content_type == kind);
+        let matches_category = match &self.category {
+            Category::Pinned => entry.is_pinned,
+            Category::Tag(tag) => entry.tags.contains(tag),
+            category => category.content_type().is_none_or(|kind| entry.content_type == kind),
+        };
         if let Some(pos) = existing {
             self.entries.remove(pos);
-        } else if !matches_type {
+        } else if !matches_category {
             return;
         }
-        if matches_type {
+        if matches_category {
             if !self.entries_ordered {
                 self.entries.sort_by(Self::entry_less);
                 self.entries_ordered = true;
@@ -1893,6 +1898,10 @@ impl PanelModel {
         if self.extensions.ocr.loading || self.desktop.quitting
             || crate::extensions::shutdown::requested()
         {
+            if self.extensions.ocr.loading {
+                self.status_hint = Some("图片识别正在处理，请等当前识别完成。".into());
+                cx.notify();
+            }
             return;
         }
         self.extensions.ocr.loading = true;
@@ -1940,6 +1949,10 @@ impl PanelModel {
     // ------------------------------------------------------------------
 
     pub fn show_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.show_panel_with_target(PasteTarget::capture(), window, cx);
+    }
+
+    pub fn show_panel_with_target(&mut self, target: Option<PasteTarget>, window: &mut Window, cx: &mut Context<Self>) {
         // Also catch system color-mode changes if native integration failed.
         let light = theme::prefers_light(&self.color_mode);
         if light != self.light {
@@ -1951,8 +1964,8 @@ impl PanelModel {
             return;
         }
         if !self.visible {
-            self.paste_target = tiez_core::infrastructure::windows_api::window_tracker::PasteTarget::capture();
-            self.thumbnails.forget_failures();
+            self.paste_target = target;
+            self.thumbnails.on_summon(cx);
         }
         #[cfg(windows)]
         win32::show_panel_near_cursor(
@@ -2029,7 +2042,7 @@ impl PanelModel {
         if let Some(result) = self.thumbnails.get(id, &entry.content, width, height) {
             return Some(result);
         }
-        let key = crate::thumbnails::Key { path: entry.content.clone(), width, height };
+        let key = crate::thumbnails::Key { path: entry.content.clone(), width, height, external: entry.is_external };
         if self.visible && self.thumbnails.begin(id, &key) {
             let job = cx.background_spawn(async move { crate::thumbnails::decode_card(&key) });
             cx.spawn(async move |this, cx| {

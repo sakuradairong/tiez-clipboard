@@ -14,6 +14,7 @@ pub(crate) struct Key {
     pub(crate) path: String,
     pub(crate) width: u32,
     pub(crate) height: u32,
+    pub(crate) external: bool,
 }
 
 struct Entry {
@@ -100,8 +101,14 @@ impl Cache {
         }
     }
 
-    pub(crate) fn forget_failures(&mut self) {
-        self.entries.retain(|_, entry| entry.image.is_some());
+    pub(crate) fn on_summon(&mut self, cx: &mut App) {
+        // A linked file can change while hidden without a clipboard event.
+        let expired: Vec<_> = self.entries.iter().filter_map(|(id, entry)|
+            (entry.key.external || entry.image.is_none()).then_some(*id)).collect();
+        for id in expired { self.remove(id, cx); }
+        for (key, valid) in self.pending.values_mut() {
+            if key.external { *valid = false; }
+        }
     }
 
     pub(crate) fn clear(&mut self, cx: &mut App) {
