@@ -2,7 +2,6 @@
 //! quick actions, overlays (detail / tag editor / clear confirm), footer.
 //! TieZ-like dark/light look built on gpui-component theme tokens.
 
-use std::sync::Arc;
 
 use gpui::{
     div, img, px, relative, rgb, AnyElement, Context, Div, Hsla, SharedString, Window, prelude::*,
@@ -89,7 +88,7 @@ pub fn render_panel(
             .child(render_main_column(model, window, cx))
             .when(model.status_hint.as_ref().is_some_and(|s| ["失败", "异常", "不可用", "未全部", "不能", "无法", "错误"].iter().any(|word| s.contains(word))), |root| root.child(render_footer(model, cx))))
         .child(render_menu(model, cx))
-        .child(render_overlay(model, cx))
+        .child(render_overlay(model, window, cx))
         .child(crate::desktop::render(model, cx)))
 }
 
@@ -340,7 +339,7 @@ fn render_list(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> impl Int
         .overflow_hidden()
         .child(
             gpui::list(model.scroll.clone(),
-                cx.processor(|this, row, _window, cx| render_card(this, row, cx)))
+                cx.processor(|this, row, window, cx| render_card(this, row, window, cx)))
             .size_full(),
         )
         .child(gpui_component::scroll::Scrollbar::vertical(&model.scroll))
@@ -365,15 +364,14 @@ fn render_list(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> impl Int
         })
 }
 
-fn render_card(model: &mut PanelModel, row: usize, cx: &mut Context<PanelModel>) -> AnyElement {
+fn render_card(model: &mut PanelModel, row: usize, window: &Window, cx: &mut Context<PanelModel>) -> AnyElement {
     let Some(&index) = model.filtered.get(row) else { return div().into_any_element(); };
-    let entry = model.entries[index].clone();
+    let is_image = model.entries[index].content_type == "image";
+    let thumbnail = if is_image { model.thumbnail(index, false, window, cx) } else { None };
+    let entry = &model.entries[index];
     let theme = cx.theme().clone();
     let selected = row == model.selected;
-    let is_image = entry.content_type == "image";
-    let thumbnail = model.thumbnail(entry.id).cloned();
-    if is_image && thumbnail.is_none() { model.ensure_thumbnail(index, cx); }
-    let layout = for_entry(&entry, model.item_font_size, model.tag_font_size);
+    let layout = for_entry(entry, model.item_font_size, model.tag_font_size);
     let id = entry.id;
     let pinned = entry.is_pinned;
     let drop_target = model.pin_drop_target.filter(|(target, _)| *target == id);
@@ -384,12 +382,13 @@ fn render_card(model: &mut PanelModel, row: usize, cx: &mut Context<PanelModel>)
         }));
     if is_image {
         body = body.child(div().w_full().h_full().max_h(px(IMAGE_HEIGHT)).overflow_hidden().flex().items_center()
-            .when_some(thumbnail.clone(), |d, image| {
+            .when_some(thumbnail.clone().flatten(), |d, image| {
                 let size = image.size(0);
                 let width = IMAGE_HEIGHT * i32::from(size.width).max(1) as f32 / i32::from(size.height).max(1) as f32;
                 d.child(img(image).h(px(IMAGE_HEIGHT)).w(px(width)).max_w_full().object_fit(gpui::ObjectFit::Contain))
             })
-            .when(thumbnail.is_none(), |d| d.text_size(px(12.)).text_color(theme.muted_foreground).child("图片 · 正在准备预览")));
+            .when(thumbnail.as_ref().is_none_or(Option::is_none), |d| d.text_size(px(12.)).text_color(theme.muted_foreground)
+                .child(if thumbnail.is_some() { "图片 · 无法读取预览" } else { "图片 · 正在准备预览" })));
     } else {
         for line in entry.preview.lines().take(layout.text_lines) {
             body = body.child(div().w_full().min_w_0().truncate().text_size(px(model.item_font_size as f32))
@@ -403,14 +402,14 @@ fn render_card(model: &mut PanelModel, row: usize, cx: &mut Context<PanelModel>)
         .track_focus(model.row_focus.get(&id).expect("virtual row focus"))
         .when(pinned, |card| card
             .on_drop(cx.listener(move |m, drag: &PinnedDrag, window, cx| {
-                let current_row = m.filtered.iter().position(|&i| m.entries[i].id == id);
+                let current_row = m.row_for_entry(id);
                 let after = current_row.and_then(|r| m.scroll.bounds_for_item(r))
                     .is_some_and(|bounds| window.mouse_position().y >= bounds.center().y);
                 m.drop_pinned(drag.id, id, after, cx);
             })))
         .on_hover(cx.listener(move |m, hovered: &bool, _, cx| {
             if *hovered {
-                if let Some(current) = m.filtered.iter().position(|&i| m.entries[i].id == id) { m.hover_preview_started(current, cx); }
+                if let Some(current) = m.row_for_entry(id) { m.hover_preview_started(current, cx); }
             } else { m.hover_preview_ended(cx); }
         }))
         .child(v_flex().w_full().h_full().min_w_0().px_3().py_1().rounded(px(9.))
@@ -541,10 +540,10 @@ fn render_footer(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
 // Overlays
 // ---------------------------------------------------------------------------
 
-fn render_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElement {
+fn render_overlay(model: &mut PanelModel, window: &Window, cx: &mut Context<PanelModel>) -> AnyElement {
     match &model.overlay {
         Overlay::None => div().into_any_element(),
-        Overlay::Detail { .. } => render_detail_overlay(model, cx).into_any_element(),
+        Overlay::Detail { .. } => render_detail_overlay(model, window, cx).into_any_element(),
         Overlay::TagEditor { .. } => render_tag_editor_overlay(model, cx).into_any_element(),
         Overlay::ConfirmClear => render_confirm_clear_overlay(model, cx).into_any_element(),
         Overlay::ConfirmDelete { .. } => render_confirm_delete(model, cx),
@@ -623,22 +622,22 @@ fn render_tag_manager(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> A
     root.child(items).into_any_element()
 }
 
-fn render_detail_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElement {
+fn render_detail_overlay(model: &mut PanelModel, window: &Window, cx: &mut Context<PanelModel>) -> AnyElement {
     let theme = cx.theme().clone();
     let Overlay::Detail { entry_id, loading, text } = &model.overlay else {
         return div().into_any_element();
     };
     let entry_id = *entry_id;
-    let entry = model.entries.iter().find(|e| e.id == entry_id).cloned();
+    let loading = *loading;
+    let text = SharedString::from(text.clone());
+    let entry_index = model.entries.iter().position(|e| e.id == entry_id);
+    let entry = entry_index.map(|index| model.entries[index].clone());
     let is_image = entry.as_ref().is_some_and(|e| e.content_type == "image");
     let image_thumb = if is_image {
-        // Full-resolution decode (decode_thumbnail does no downscale), lazy
-        // via the card's ensure_thumbnail since the entry is on screen.
-        model.thumbnail(entry_id).cloned()
+        entry_index.and_then(|index| model.thumbnail(index, true, window, cx))
     } else {
         None
     };
-    let loading = *loading;
 
     let header = h_flex()
         .px_3()
@@ -666,7 +665,7 @@ fn render_detail_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel>) -
 
     let mut body = v_flex().flex_1().min_h_0().px_3().py_2().gap_2();
     if is_image {
-        match image_thumb {
+        match image_thumb.clone().flatten() {
             Some(thumb) => {
                 body = body.child(
                     div()
@@ -688,7 +687,7 @@ fn render_detail_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel>) -
                         .items_center()
                         .justify_center()
                         .text_color(theme.muted_foreground)
-                        .child("解码图片中…"),
+                        .child(if image_thumb.is_some() { "无法读取图片" } else { "解码图片中…" }),
                 );
             }
         }
@@ -704,7 +703,7 @@ fn render_detail_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel>) -
                 .text_size(px(12.))
                 .line_height(relative(1.5))
                 .text_color(theme.foreground)
-                .child(SharedString::from(text.clone())),
+                .child(text),
         );
     }
     if let Some(e) = &entry {
@@ -1009,19 +1008,6 @@ fn civil_parts(secs: i64) -> (i64, u32, u32, u32, u32) {
     )
 }
 
-/// Decode a file image into a GPUI `RenderImage` (BGRA frames).
-pub fn decode_thumbnail(path: &str) -> Option<Arc<gpui::RenderImage>> {
-    let bytes = std::fs::read(path).ok()?;
-    let img = image::load_from_memory(&bytes).ok()?;
-    let mut rgba = img.to_rgba8();
-    for px in rgba.pixels_mut() {
-        let [r, g, b, a] = px.0;
-        *px = image::Rgba([b, g, r, a]); // RGBA → BGRA (GPUI expects BGRA)
-    }
-    Some(Arc::new(gpui::RenderImage::new(
-        smallvec::smallvec![image::Frame::new(rgba)],
-    )))
-}
 
 
 /// Small original line icons, embedded at compile time; no external font or file lookup.

@@ -11,6 +11,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use tiez_core::services::clipboard::ClipboardData;
+use tiez_core::infrastructure::repository::settings_repo::SettingsRepository;
 use tiez_core::Core;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -130,20 +131,20 @@ pub fn snapshot(core: &Core) -> Status {
 }
 
 pub fn boot_if_enabled(core: &Core, runtime: &'static tokio::runtime::Runtime) -> Status {
-    let enabled = tiez_core::services::settings::get_settings(&core.db)
-        .ok()
-        .and_then(|map| map.get("file_server_enabled").cloned())
-        .map(|v| v == "true")
-        .unwrap_or(false);
-    if !enabled {
-        return snapshot(core);
+    refresh_if_enabled(core, runtime).unwrap_or_else(|| snapshot(core))
+}
+
+pub fn refresh_if_enabled(core: &Core, runtime: &'static tokio::runtime::Runtime) -> Option<Status> {
+    let repo = &core.db.settings_repo;
+    if !repo.get("file_server_enabled").ok().flatten().is_some_and(|value| value == "true") {
+        return None;
     }
-    let port = tiez_core::services::settings::get_settings(&core.db)
-        .ok()
-        .and_then(|map| map.get("file_server_port").cloned())
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(12345);
-    toggle(core, runtime, true, port)
+    if server().port.load(Ordering::SeqCst) != 0 {
+        return Some(snapshot(core));
+    }
+    let port = repo.get("file_server_port").ok().flatten()
+        .and_then(|value| value.parse().ok()).unwrap_or(12345);
+    Some(toggle(core, runtime, true, port))
 }
 
 pub fn toggle(core: &Core, runtime: &'static tokio::runtime::Runtime, enabled: bool, port: u16) -> Status {
@@ -941,10 +942,10 @@ fn mark_idle_stop(core: &Core) {
     let state = server();
     state.stop.store(true, Ordering::SeqCst);
     state.port.store(0, Ordering::SeqCst);
-    let _ = core.save_setting("file_server_enabled".into(), "false".into());
     if let Ok(mut note) = state.idle_note.lock() {
         *note = Some("5分钟无传输，接收服务已关闭".into());
     }
+    let _ = core.save_setting("file_server_enabled".into(), "false".into());
 }
 
 fn auto_close_setting(core: &Core) -> bool {

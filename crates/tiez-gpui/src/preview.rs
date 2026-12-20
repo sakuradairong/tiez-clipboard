@@ -35,6 +35,7 @@ pub struct PreviewModel {
     text: String,
     loading: bool,
     image: Option<Arc<gpui::RenderImage>>,
+    decoding: bool,
     visible: bool,
     /// Custom background shared from the panel (old parity: the compact
     /// preview paints the same background image).
@@ -69,6 +70,7 @@ impl PreviewModel {
             text: String::new(),
             loading: false,
             image: None,
+            decoding: false,
             visible: false,
             bg_image: None,
             bg_opacity: 1.0,
@@ -87,17 +89,18 @@ impl PreviewModel {
     ) {
         self.bg_image = bg;
         self.bg_opacity = bg_opacity;
-        let same = self.entry.as_ref().is_some_and(|e| e.id == entry.id);
+        let same = self.entry.as_ref().is_some_and(|e| e.id == entry.id && e.content == entry.content);
         if !same {
             let is_image = entry.content_type == "image";
-            self.entry = Some(entry.clone());
+            let id = entry.id;
+            self.entry = Some(entry);
             self.text.clear();
-            self.image = None;
+            if let Some(image) = self.image.take() { cx.drop_image(image, None); }
             self.loading = !is_image;
             if is_image {
-                self.decode_image(entry.content.clone(), entry.id, cx);
+                self.decode_image(cx);
             } else {
-                let _ = self.ops_tx.send(OpRequest::Content { id: entry.id });
+                let _ = self.ops_tx.send(OpRequest::Content { id });
             }
         }
         self.place_and_show();
@@ -111,7 +114,7 @@ impl PreviewModel {
         self.visible = false;
         self.entry = None;
         self.text.clear();
-        self.image = None;
+        if let Some(image) = self.image.take() { cx.drop_image(image, None); }
         self.loading = false;
         if self.hwnd != 0 {
             win32::hide_panel_window(win32::HWND(self.hwnd as *mut _));
@@ -149,18 +152,27 @@ impl PreviewModel {
         self.visible = true;
     }
 
-    fn decode_image(&mut self, path: String, id: i64, cx: &mut Context<Self>) {
+    fn decode_image(&mut self, cx: &mut Context<Self>) {
+        let Some(entry) = self.entry.as_ref().filter(|entry| entry.content_type == "image") else { return };
+        if self.decoding { return; }
+        self.decoding = true;
+        let id = entry.id;
+        let path = entry.content.clone();
+        let decode_path = path.clone();
+        let job = cx.background_spawn(async move { crate::thumbnails::decode(&decode_path, None) });
         cx.spawn(async move |this, cx| {
-            let decoded = ui::decode_thumbnail(&path);
+            let decoded = job.await;
             let _ = this.update(cx, |this, cx| {
+                this.decoding = false;
                 let still_current = this
                     .entry
                     .as_ref()
                     .is_some_and(|e| e.id == id && e.content == path);
                 if still_current {
                     this.image = decoded;
-
                     cx.notify();
+                } else {
+                    this.decode_image(cx);
                 }
             });
         })

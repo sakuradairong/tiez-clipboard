@@ -3,7 +3,7 @@
 //! lifecycle. All storage access flows through `ops::OpRequest` replies and
 //! `tiez_core::Event`s — the UI thread never touches the database directly.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use gpui::{
@@ -229,6 +229,8 @@ pub struct PanelModel {
     pub scroll: ListState,
     pub category_scroll: gpui::ScrollHandle,
     list_rows: Vec<crate::card_layout::RowKey>,
+    list_height: f32,
+    row_positions: HashMap<i64, usize>,
     pub row_focus: HashMap<i64, gpui::FocusHandle>,
     pub overlay: Overlay,
     pub tags_info: HashMap<String, i32>,
@@ -255,6 +257,13 @@ pub struct PanelModel {
     pub loading: bool,
     /// A load was requested while one was in flight: re-request on reply.
     pending_reload: bool,
+    requested_category: Category,
+    /// Positive rows still represent the same database prefix. A capture or
+    /// deletion can change offsets, so the next page then reconciles first.
+    history_prefix_clean: bool,
+    history_changed_during_load: bool,
+    history_anchor: Option<i64>,
+    entries_ordered: bool,
     /// Monotonic request counter; replies carry it and stale ones are dropped
     /// so an old page can never wipe newer event-driven upserts.
     pub request_epoch: u64,
@@ -304,8 +313,9 @@ pub struct PanelModel {
     /// Monotonic hover generation; bumping it cancels the pending 1s
     /// hover timer and any pending preview open.
     pub hover_epoch: u64,
-    thumbnails: HashMap<i64, Arc<gpui::RenderImage>>,
-    pending_thumbnails: HashSet<i64>,
+    hover_entry_id: Option<i64>,
+    hover_task: Option<gpui::Task<()>>,
+    thumbnails: crate::thumbnails::Cache,
     _activation_sub: Option<gpui::Subscription>,
     _input_sub: Option<gpui::Subscription>,
 }
@@ -379,7 +389,7 @@ impl PanelModel {
             selected: 0,
             input,
             scroll: ListState::new(0, ListAlignment::Top, px(300.)),
-            list_rows: Vec::new(), row_focus: HashMap::new(),
+            list_rows: Vec::new(), list_height: 0.0, row_positions: HashMap::new(), row_focus: HashMap::new(),
             overlay: Overlay::None,
             category_scroll: gpui::ScrollHandle::new(),
             tag_operation_pending: false,
@@ -403,6 +413,11 @@ impl PanelModel {
             has_more: false,
             loading: false,
             pending_reload: false,
+            requested_category: Category::All,
+            history_prefix_clean: false,
+            history_changed_during_load: false,
+            history_anchor: None,
+            entries_ordered: true,
             request_epoch: 0,
             counters: EventCounters::default(),
             ops_tx,
@@ -432,8 +447,9 @@ impl PanelModel {
             preview_opening: false,
             preview_pending: None,
             hover_epoch: 0,
-            thumbnails: HashMap::new(),
-            pending_thumbnails: HashSet::new(),
+            hover_entry_id: None,
+            hover_task: None,
+            thumbnails: crate::thumbnails::Cache::default(),
             _activation_sub: Some(activation_sub),
             _input_sub: Some(input_sub),
         };
@@ -506,6 +522,8 @@ impl PanelModel {
             E::ClipboardChanged => {
                 self.counters.clipboard_changed += 1;
                 // Broader change (dedup, pin reorder, sync): refresh view.
+                self.thumbnails.clear(cx);
+                self.hover_preview_ended(cx);
                 self.request_list();
             }
             E::SettingsChanged { appearance } => {
@@ -528,10 +546,12 @@ impl PanelModel {
             E::SyncRequested => {
                 // Remote apply publishes this too. The guard stays set until the
                 // UI applies the sync reply, which is queued after those events.
-                if !crate::extensions::cloud_apply_active() {
+                if self.extensions.cloud_enabled && self.extensions.cloud_auto
+                    && !crate::extensions::cloud_apply_active()
+                {
                     crate::extensions::request_cloud_soon();
                     if self.extensions.booted {
-                        let _ = self.ops_tx.send(OpRequest::Ext(crate::extensions::Request::Pulse));
+                        crate::extensions::queue_pulse(&self.ops_tx);
                     }
                 }
             }
@@ -598,21 +618,22 @@ impl PanelModel {
 
     /// Collapse bursts (keystrokes, events) into one in-flight load; a
     /// request arriving mid-load is re-issued when the reply lands.
-    fn finish_load(&mut self) {
+    fn finish_load(&mut self) -> bool {
         self.loading = false;
-        if self.pending_reload {
-            self.pending_reload = false;
-            self.request_list();
-        }
+        std::mem::take(&mut self.pending_reload)
     }
 
     /// Request the view's data source from the ops worker.
     pub fn request_list(&mut self) {
+        self.history_prefix_clean = false;
         if self.loading {
             self.pending_reload = true;
             return;
         }
         self.loading = true;
+        self.requested_category = self.category.clone();
+        self.history_changed_during_load = false;
+        self.history_anchor = None;
         self.request_epoch += 1;
         let epoch = self.request_epoch;
         let req = if !self.query.is_empty() {
@@ -629,7 +650,7 @@ impl PanelModel {
             OpRequest::LoadHistory { limit: 1000, offset: 0, content_type: None, epoch }
         } else {
             OpRequest::LoadHistory {
-                limit: self.loaded_db_rows.max(self.page_size),
+                limit: self.loaded_db_rows.max(self.page_size).saturating_add(1),
                 offset: 0,
                 content_type: self.category.content_type(),
                 epoch,
@@ -645,20 +666,50 @@ impl PanelModel {
         cx.notify();
     }
 
+    fn append_history(&mut self, entries: Vec<ClipboardEntry>, keep: Option<i64>, cx: &mut Context<Self>) {
+        use crate::card_layout::{for_entry, RowKey};
+        // A session entry may be older than the appended DB page.
+        if self.entries.last().zip(entries.first()).is_some_and(|(last, first)| Self::entry_less(last, first).is_gt()) {
+            self.entries.extend(entries);
+            self.entries.sort_by(Self::entry_less);
+            self.recompute_filtered(cx);
+            self.restore_selection(keep);
+            cx.notify();
+            return;
+        }
+
+        let from = self.filtered.len();
+        for entry in entries {
+            if !(self.pinned_collapsed && entry.is_pinned) {
+                let height = for_entry(&entry, self.item_font_size, self.tag_font_size).height;
+                self.row_positions.insert(entry.id, self.filtered.len());
+                self.filtered.push(self.entries.len());
+                self.list_rows.push(RowKey { id: entry.id, height });
+                self.row_focus.insert(entry.id, cx.focus_handle());
+                self.list_height += height;
+            }
+            self.entries.push(entry);
+        }
+        self.scroll.splice_focusable(from..from,
+            self.list_rows[from..].iter().map(|row| self.row_focus.get(&row.id).cloned()));
+        cx.notify();
+    }
+
     /// Category client-filter over the server-provided rows.
     pub(crate) fn recompute_filtered(&mut self, cx: &mut Context<Self>) {
-        let category = self.category.clone();
+        let category = &self.category;
+        let content_type = category.content_type();
         self.filtered = self
             .entries
             .iter()
             .enumerate()
             .filter(|(_, e)| !(self.pinned_collapsed && e.is_pinned && !matches!(category, Category::Pinned)))
-            .filter(|(_, e)| match &category {
+            .filter(|(_, e)| match category {
                 Category::All | Category::Text | Category::RichText | Category::Image
                 | Category::Url | Category::Code | Category::File | Category::Video => {
                     // Server already constrained the type for typed
                     // categories; the local check keeps event upserts honest.
-                    match category.content_type() {
+                    match content_type.as_deref() {
                         Some(t) => e.content_type == t,
                         None => true,
                     }
@@ -688,24 +739,28 @@ impl PanelModel {
         let prefix = self.list_rows.iter().zip(&next).take_while(|(a, b)| a == b).count();
         let suffix = self.list_rows[prefix..].iter().rev().zip(next[prefix..].iter().rev())
             .take_while(|(a, b)| a == b).count();
-        for row in &next { self.row_focus.entry(row.id).or_insert_with(|| cx.focus_handle()); }
+        for row in &next[prefix..next.len() - suffix] {
+            self.row_focus.entry(row.id).or_insert_with(|| cx.focus_handle());
+        }
         self.scroll.splice_focusable(prefix..self.list_rows.len() - suffix,
             next[prefix..next.len() - suffix].iter().map(|r| self.row_focus.get(&r.id).cloned()));
         // Seed unmeasured rows cheaply. No eager measurement or offscreen
         // thumbnail work; measured rows keep their previous size as a hint.
-        let average = if next.is_empty() { 67.0 }
-            else { next.iter().map(|r| r.height).sum::<f32>() / next.len() as f32 };
-        self.scroll.clone().with_uniform_item_height(px(average));
+        self.list_height = next.iter().map(|row| row.height).sum();
+        if !next.is_empty() && prefix == 0 && suffix == 0 {
+            self.scroll.clone().with_uniform_item_height(px(self.list_height / next.len() as f32));
+        }
+        self.row_positions.clear();
+        self.row_positions.extend(next.iter().enumerate().map(|(row, key)| (key.id, row)));
         if let Some(previous) = old_top {
-            let ix = next.iter().position(|r| r.id == previous.id)
+            let ix = self.row_positions.get(&previous.id).copied()
                 .unwrap_or(anchor.item_ix.min(next.len().saturating_sub(1)));
             let height = next.get(ix).map_or(67.0, |r| r.height);
             let offset = (f32::from(anchor.offset_in_item) * height / previous.height)
                 .clamp(0.0, (height - 1.0).max(0.0));
             self.scroll.scroll_to(ListOffset { item_ix: ix, offset_in_item: px(offset) });
         }
-        let ids: HashSet<_> = next.iter().map(|r| r.id).collect();
-        self.row_focus.retain(|id, _| ids.contains(id));
+        self.row_focus.retain(|id, _| self.row_positions.contains_key(id));
         self.list_rows = next;
     }
 
@@ -723,8 +778,22 @@ impl PanelModel {
         if self.has_more && !self.loading && self.query.is_empty()
             && !matches!(self.category, Category::Pinned | Category::Tag(_))
             && row.saturating_add(5) >= self.filtered.len() {
-            self.loaded_db_rows += self.page_size;
-            self.request_list(); cx.notify();
+            let offset = self.loaded_db_rows;
+            self.loaded_db_rows = offset.saturating_add(self.page_size);
+            self.history_anchor = self.entries.iter().rfind(|entry| entry.id > 0).map(|entry| entry.id);
+            if self.history_prefix_clean && offset > 1 && self.history_anchor.is_some() {
+                self.loading = true;
+                self.requested_category = self.category.clone();
+                self.history_changed_during_load = false;
+                self.request_epoch += 1;
+                let _ = self.ops_tx.send(OpRequest::LoadHistory {
+                    limit: self.page_size.saturating_add(2), offset: offset - 1,
+                    content_type: self.category.content_type(), epoch: self.request_epoch,
+                });
+            } else {
+                self.request_list();
+            }
+            cx.notify();
         }
     }
 
@@ -736,7 +805,7 @@ impl PanelModel {
 
     fn restore_selection(&mut self, keep_id: Option<i64>) {
         if let Some(id) = keep_id {
-            if let Some(pos) = self.filtered.iter().position(|&i| self.entries[i].id == id) {
+            if let Some(pos) = self.row_for_entry(id) {
                 self.selected = pos;
                 return;
             }
@@ -748,8 +817,12 @@ impl PanelModel {
     }
 
     pub(crate) fn select_entry(&mut self, id: i64) -> bool {
-        let Some(row) = self.filtered.iter().position(|&i| self.entries[i].id == id) else { return false; };
+        let Some(row) = self.row_for_entry(id) else { return false; };
         self.selected = row; true
+    }
+
+    pub(crate) fn row_for_entry(&self, id: i64) -> Option<usize> {
+        self.row_positions.get(&id).copied()
     }
 
     fn selected_entry(&self) -> Option<&ClipboardEntry> {
@@ -772,30 +845,58 @@ impl PanelModel {
     }
 
     fn upsert_entry(&mut self, entry: ClipboardEntry, cx: &mut Context<Self>) {
+        let image_path = (entry.content_type == "image").then_some(entry.content.as_str());
+        self.thumbnails.invalidate(entry.id, image_path, cx);
+        if self.hover_entry_id == Some(entry.id) {
+            self.hover_preview_ended(cx);
+        }
+        if entry.id > 0 {
+            self.history_prefix_clean = false;
+        }
+        self.history_changed_during_load = true;
         let selected_id = self.selected_entry_id();
         // Server-owned result sets (search / tag filter) refresh wholesale.
         if !self.query.is_empty() {
             self.request_list();
             return;
         }
-        if let Some(pos) = self.entries.iter().position(|e| e.id == entry.id) {
-            self.entries[pos] = entry.clone();
-        } else {
-            self.entries.push(entry);
+        // Search/tag lanes may contain only matches. Ignore live entries
+        // outside the ordinary type lane before touching list geometry.
+        let existing = self.entries.iter().position(|row| row.id == entry.id);
+        let matches_type = self.category.content_type().is_none_or(|kind| entry.content_type == kind);
+        if let Some(pos) = existing {
+            self.entries.remove(pos);
+        } else if !matches_type {
+            return;
         }
-        self.entries.sort_by(Self::entry_less);
+        if matches_type {
+            if !self.entries_ordered {
+                self.entries.sort_by(Self::entry_less);
+                self.entries_ordered = true;
+            }
+            let pos = self.entries.partition_point(|existing| Self::entry_less(existing, &entry).is_lt());
+            self.entries.insert(pos, entry);
+        }
         self.recompute_filtered(cx);
         self.restore_selection(selected_id);
-        cx.notify();
+        if self.visible { cx.notify(); }
     }
 
     fn remove_entry(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.thumbnails.invalidate(id, None, cx);
+        if self.hover_entry_id == Some(id) {
+            self.hover_preview_ended(cx);
+        }
+        if id > 0 {
+            self.history_prefix_clean = false;
+        }
+        self.history_changed_during_load = true;
         let selected_id = self.selected_entry_id();
-        if self.entries.iter().any(|e| e.id == id) {
-            self.entries.retain(|e| e.id != id);
+        if let Some(pos) = self.entries.iter().position(|e| e.id == id) {
+            self.entries.remove(pos);
             self.recompute_filtered(cx);
             self.restore_selection(selected_id);
-            cx.notify();
+            if self.visible { cx.notify(); }
         }
         // Note: pinned mode auto-hide session entries may not be loaded;
         // a missing id is a no-op (Tauri behaves the same).
@@ -829,28 +930,58 @@ impl PanelModel {
                 cx.notify();
             }
             OpReply::BackupDone { .. } => { cx.notify(); }
-            OpReply::History { entries, limit, offset: _, content_type: _, db_rows, epoch, error } => {
+            OpReply::History { mut entries, mut limit, mut offset, mut db_rows, epoch, error } => {
                 // Drop replies that predate a newer request: they would wipe
                 // event-driven upserts with an outdated page.
                 if epoch != self.request_epoch {
                     return;
                 }
-                self.finish_load();
+                let reload = self.finish_load();
+                if reload || !self.query.is_empty() || self.category != self.requested_category
+                    || self.history_changed_during_load
+                {
+                    self.request_list();
+                    return;
+                }
                 if let Some(e) = error {
                     self.status_hint = Some(format!("加载失败: {e}"));
                     cx.notify();
                     return;
                 }
-                self.loaded_db_rows = if db_rows as i32 >= limit { limit } else { db_rows as i32 };
-                self.has_more = db_rows as i32 >= limit;
+                if offset > 0 {
+                    if entries.first().map(|entry| entry.id) != self.history_anchor {
+                        self.request_list();
+                        return;
+                    }
+                    entries.remove(0);
+                    db_rows -= 1;
+                    limit -= 1;
+                    offset += 1;
+                }
+                let pageable = !matches!(self.category, Category::Pinned | Category::Tag(_));
+                self.has_more = pageable && db_rows as i32 >= limit;
+                if self.has_more {
+                    if let Some(last) = entries.iter().rposition(|entry| entry.id > 0) {
+                        entries.remove(last);
+                    }
+                }
+                let accepted = db_rows as i32 - i32::from(self.has_more);
+                self.loaded_db_rows = offset.saturating_add(accepted);
+                self.history_prefix_clean = pageable;
                 let keep = self.selected_entry_id();
-                self.apply_entries(entries, keep, cx);
+                self.entries_ordered = true;
+                if offset == 0 {
+                    self.apply_entries(entries, keep, cx);
+                } else {
+                    self.append_history(entries, keep, cx);
+                }
             }
             OpReply::SearchDone { entries, term, tag_only, epoch, error } => {
                 if epoch != self.request_epoch {
                     return; // stale
                 }
-                self.finish_load();
+                let reload = self.finish_load();
+                if reload { self.request_list(); return; }
                 if let Some(e) = error {
                     self.status_hint = Some(format!("搜索失败: {e}"));
                     cx.notify();
@@ -860,13 +991,15 @@ impl PanelModel {
                     return; // stale (category changed mid-flight)
                 }
                 let keep = self.selected_entry_id();
+                self.entries_ordered = false;
                 self.apply_entries(entries, keep, cx);
             }
             OpReply::TagItemsDone { tag, entries, epoch, error } => {
                 if epoch != self.request_epoch {
                     return; // stale
                 }
-                self.finish_load();
+                let reload = self.finish_load();
+                if reload { self.request_list(); return; }
                 if let Some(e) = error {
                     self.status_hint = Some(format!("标签筛选失败: {e}"));
                     cx.notify();
@@ -876,6 +1009,7 @@ impl PanelModel {
                     return; // stale
                 }
                 let keep = self.selected_entry_id();
+                self.entries_ordered = false;
                 self.apply_entries(entries, keep, cx);
             }
             OpReply::ContentDone { id, text, error } => {
@@ -899,6 +1033,7 @@ impl PanelModel {
                 }
                 // Session rows persist to a new positive ID: track it.
                 if new_id != old_id {
+                    if let Some(row) = self.row_positions.remove(&old_id) { self.row_positions.insert(new_id, row); }
                     for row in &mut self.list_rows { if row.id == old_id { row.id = new_id; } }
                     if let Some(focus) = self.row_focus.remove(&old_id) { self.row_focus.insert(new_id, focus); }
                     if let Some(e) = self.entries.iter_mut().find(|e| e.id == old_id) {
@@ -924,6 +1059,7 @@ impl PanelModel {
                     return;
                 }
                 if new_id != old_id {
+                    if let Some(row) = self.row_positions.remove(&old_id) { self.row_positions.insert(new_id, row); }
                     for row in &mut self.list_rows { if row.id == old_id { row.id = new_id; } }
                     if let Some(focus) = self.row_focus.remove(&old_id) { self.row_focus.insert(new_id, focus); }
                     if let Some(e) = self.entries.iter_mut().find(|e| e.id == old_id) {
@@ -1002,9 +1138,13 @@ impl PanelModel {
                 cx.notify();
             }
             OpReply::Settings(map) => {
+                let transfer_was_enabled = self.extensions.transfer_enabled;
                 self.desktop.apply_settings(&map);
                 self.apply_settings_snapshot(&map, window, cx);
                 self.extensions.ingest(&map);
+                if transfer_was_enabled && !self.extensions.transfer_enabled && self.extensions.booted {
+                    crate::extensions::queue_pulse(&self.ops_tx);
+                }
                 if !self.extensions.booted && !self.smoke_mode {
                     self.extensions.booted = true;
                     let _ = self.ops_tx.send(OpRequest::Ext(crate::extensions::Request::Boot));
@@ -1012,6 +1152,7 @@ impl PanelModel {
                 cx.notify();
             }
             OpReply::Ext(reply) => {
+                let refresh = reply.refresh_settings;
                 let (hint, reload) = self.extensions.apply(reply);
                 if let Some(hint) = hint {
                     self.status_hint = Some(hint);
@@ -1019,8 +1160,8 @@ impl PanelModel {
                 if reload {
                     self.request_list();
                 }
-                let _ = self.ops_tx.send(OpRequest::GetSettings);
-                cx.notify();
+                if refresh { let _ = self.ops_tx.send(OpRequest::GetSettings); }
+                if self.visible { cx.notify(); }
             }
             OpReply::ShutdownReady { .. } | OpReply::ShutdownCancelled => {},
             OpReply::Injected { kind, error } => {
@@ -1058,6 +1199,9 @@ impl PanelModel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let old_theme = (self.theme_id.clone(), self.light, self.customization.clone());
+        let old_fonts = (self.item_font_size, self.tag_font_size);
+        let old_opacity = self.custom_background_opacity;
         if let Some(t) = map.get("app.theme") {
             // Keep the raw id: store-* themes stay selected (persistence
             // parity) and only render with the fallback palette.
@@ -1097,11 +1241,16 @@ impl PanelModel {
         if let Some(raw) = map.get("app.theme_customization") {
             self.customization = theme::Customization::parse(raw);
         }
-        self.sync_list_rows(cx);
+        if old_fonts != (self.item_font_size, self.tag_font_size) {
+            self.sync_list_rows(cx);
+        }
         self.refresh_background_image(cx);
-        theme::apply(&self.theme_id, &self.color_mode, &self.customization, Some(window), cx);
-        self.refresh_preview_background(cx);
-        cx.notify();
+        if old_theme.0 != self.theme_id || old_theme.1 != self.light || old_theme.2 != self.customization {
+            theme::apply(&self.theme_id, &self.color_mode, &self.customization, Some(window), cx);
+        }
+        if old_opacity != self.custom_background_opacity {
+            self.refresh_preview_background(cx);
+        }
     }
 
     /// Decode the custom background image when the current theme supports
@@ -1109,13 +1258,14 @@ impl PanelModel {
     /// visible result as the old frontend's failed CSS background load).
     fn refresh_background_image(&mut self, cx: &mut Context<Self>) {
         let usable = theme::supports_custom_background(&self.theme_id)
-            && !self.custom_background.is_empty()
-            && std::path::Path::new(&self.custom_background).is_file();
+            && !self.custom_background.is_empty();
         if !usable {
-            self.bg_image = None;
+            if let Some(image) = self.bg_image.take() {
+                cx.drop_image(image, None);
+                self.refresh_preview_background(cx);
+                cx.notify();
+            }
             self.bg_path = None;
-            self.refresh_preview_background(cx);
-            cx.notify();
             return;
         }
         // Up to date or already decoding: nothing to do.
@@ -1127,12 +1277,13 @@ impl PanelModel {
         cx.spawn(async move |this, cx| {
             let decode_path = path.clone();
             let decoded = cx.background_executor()
-                .spawn(async move { ui::decode_thumbnail(&decode_path) }).await;
+                .spawn(async move { crate::thumbnails::decode(&decode_path, None) }).await;
             let _ = this.update(cx, |this, cx| {
                 this.bg_decoding = false;
                 // Keep the newest request's result only.
                 if this.custom_background == path && theme::supports_custom_background(&this.theme_id) {
                     this.bg_path = Some(path.clone());
+                    if let Some(image) = this.bg_image.take() { cx.drop_image(image, None); }
                     this.bg_image = decoded;
                     this.refresh_preview_background(cx);
                     cx.notify();
@@ -1739,6 +1890,11 @@ impl PanelModel {
     }
 
     pub fn recognize_image(&mut self, id: i64, force: bool, cx: &mut Context<Self>) {
+        if self.extensions.ocr.loading || self.desktop.quitting
+            || crate::extensions::shutdown::requested()
+        {
+            return;
+        }
         self.extensions.ocr.loading = true;
         self.extensions.ocr.entry_id = id;
         self.extensions.ocr.error = None;
@@ -1776,7 +1932,7 @@ impl PanelModel {
     }
 
     pub fn list_content_height(&self) -> f32 {
-        self.list_rows.iter().map(|row| row.height).sum()
+        self.list_height
     }
 
     // ------------------------------------------------------------------
@@ -1785,14 +1941,18 @@ impl PanelModel {
 
     pub fn show_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         // Also catch system color-mode changes if native integration failed.
-        self.light = theme::prefers_light(&self.color_mode);
-        theme::apply(&self.theme_id, &self.color_mode, &self.customization, Some(window), cx);
+        let light = theme::prefers_light(&self.color_mode);
+        if light != self.light {
+            self.light = light;
+            theme::apply(&self.theme_id, &self.color_mode, &self.customization, Some(window), cx);
+        }
         let hwnd = self.shared.hwnd();
         if hwnd == 0 {
             return;
         }
         if !self.visible {
             self.paste_target = tiez_core::infrastructure::windows_api::window_tracker::PasteTarget::capture();
+            self.thumbnails.forget_failures();
         }
         #[cfg(windows)]
         win32::show_panel_near_cursor(
@@ -1806,10 +1966,11 @@ impl PanelModel {
         // while the panel stays open).
         if !self.query.is_empty() {
             self.clear_search(window, cx);
+        } else if !self.loading && self.entries.is_empty() && !self.history_prefix_clean {
+            self.request_list();
         }
         // Fresh summon: any stale compact preview goes away.
         self.hover_preview_ended(cx);
-        self.request_list();
         cx.notify();
     }
 
@@ -1854,34 +2015,32 @@ impl PanelModel {
     // Thumbnails (lazy, background decode)
     // ------------------------------------------------------------------
 
-    pub fn ensure_thumbnail(&mut self, entry_index: usize, cx: &mut Context<Self>) {
-        let Some(entry) = self.entries.get(entry_index) else { return };
-        if entry.content_type != "image"
-            || self.thumbnails.contains_key(&entry.id)
-            || self.pending_thumbnails.contains(&entry.id)
-        {
-            return;
+    pub(crate) fn thumbnail(&mut self, entry_index: usize, detail: bool, window: &Window, cx: &mut Context<Self>)
+        -> Option<Option<Arc<gpui::RenderImage>>>
+    {
+        let entry = &self.entries[entry_index];
+        let id = (entry.id, detail);
+        let scale = window.scale_factor();
+        let viewport = window.viewport_size();
+        // Round width up so normal live resizing reuses the same image.
+        let width = ((f32::from(viewport.width) * scale).ceil() as u32).max(1).next_power_of_two();
+        let height = if detail { f32::from(viewport.height) } else { crate::card_layout::IMAGE_HEIGHT };
+        let height = (height * scale).ceil().max(1.0) as u32;
+        if let Some(result) = self.thumbnails.get(id, &entry.content, width, height) {
+            return Some(result);
         }
-        let path = entry.content.clone();
-        if std::path::Path::new(&path).is_file() {
-            self.pending_thumbnails.insert(entry.id);
-            let id = entry.id;
+        let key = crate::thumbnails::Key { path: entry.content.clone(), width, height };
+        if self.visible && self.thumbnails.begin(id, &key) {
+            let job = cx.background_spawn(async move { crate::thumbnails::decode_card(&key) });
             cx.spawn(async move |this, cx| {
-                let decoded = ui::decode_thumbnail(&path);
+                let decoded = job.await;
                 let _ = this.update(cx, |this, cx| {
-                    this.pending_thumbnails.remove(&id);
-                    if let Some(img) = decoded {
-                        this.thumbnails.insert(id, img);
-                        cx.notify();
-                    }
+                    this.thumbnails.finish(id, decoded, cx);
+                    if this.visible { cx.notify(); }
                 });
-            })
-            .detach();
+            }).detach();
         }
-    }
-
-    pub(crate) fn thumbnail(&self, id: i64) -> Option<&Arc<gpui::RenderImage>> {
-        self.thumbnails.get(&id)
+        None
     }
 
     /// Decoded custom background image for the window backdrop, if any.
@@ -1936,12 +2095,9 @@ impl PanelModel {
         };
         self.hover_epoch += 1;
         let epoch = self.hover_epoch;
-        if self.preview_window.is_none() && !self.preview_opening {
-            self.preview_pending = Some((epoch, entry.clone()));
-            self.ensure_preview_window(cx);
-        }
+        self.hover_entry_id = Some(entry.id);
         let delay = std::time::Duration::from_millis(1000);
-        cx.spawn(async move |this, cx| {
+        self.hover_task = Some(cx.spawn(async move |this, cx| {
             cx.background_executor().timer(delay).await;
             let _ = this.update(cx, |this, cx| {
                 if this.hover_epoch == epoch && this.compact_mode && this.visible {
@@ -1949,19 +2105,23 @@ impl PanelModel {
                         let bg = this.background_image();
                         let opacity = this.background_opacity();
                         let _ = handle.update(cx, |p, _w, cx| {
-                            p.show_entry(entry.clone(), bg, opacity, cx)
+                            p.show_entry(entry, bg, opacity, cx)
                         });
+                    } else {
+                        this.preview_pending = Some((epoch, entry));
+                        this.ensure_preview_window(cx);
                     }
                 }
             });
-        })
-        .detach();
+        }));
     }
 
     /// Hover left / panel hidden / compact mode off: cancel pending timers
     /// and hide the popup.
     pub fn hover_preview_ended(&mut self, cx: &mut Context<Self>) {
         self.hover_epoch += 1;
+        self.hover_entry_id = None;
+        self.hover_task = None;
         self.preview_pending = None;
         if let Some(handle) = self.preview_window.clone() {
             let _ = handle.update(cx, |p, _w, cx| p.hide(cx));
