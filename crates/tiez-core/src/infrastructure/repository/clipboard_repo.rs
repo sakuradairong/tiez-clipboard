@@ -535,14 +535,15 @@ impl SqliteClipboardRepository {
         // Encrypt only when explicitly marked as sensitive
         let should_encrypt = has_sensitive_tag(&entry.tags);
 
-        let mut final_content = entry.content.clone();
+        use std::borrow::Cow;
+        let mut final_content = Cow::Borrowed(entry.content.as_str());
         let mut final_is_external = entry.is_external;
 
         // Externalize image if possible
         if entry.content_type == "image" && entry.content.starts_with("data:image/") {
             if let Some(dir) = data_dir {
                 if let Some(path) = save_image_to_file(&entry.content, dir) {
-                    final_content = path;
+                    final_content = Cow::Owned(path);
                     final_is_external = true;
                 }
             }
@@ -567,27 +568,13 @@ impl SqliteClipboardRepository {
             calc_text_hash(&final_content) as i64
         };
 
-        let (content, preview, content_hash, html_content) = if should_encrypt {
-            let encrypted_content = self.maybe_encrypt_text(&final_content);
-            let encrypted_preview = self.maybe_encrypt_text(&entry.preview);
-            let encrypted_html = entry
-                .html_content
-                .as_ref()
-                .map(|html| self.maybe_encrypt_text(html));
-            (
-                encrypted_content,
-                encrypted_preview,
-                calculated_hash,
-                encrypted_html,
-            )
-        } else {
-            (
-                final_content.clone(),
-                entry.preview.clone(),
-                calculated_hash,
-                entry.html_content.clone(),
-            )
-        };
+        let store_text = |text: &'_ str| self.maybe_encrypt_text(text);
+        let stored_content = should_encrypt.then(|| store_text(&final_content));
+        let stored_preview = should_encrypt.then(|| store_text(&entry.preview));
+        let stored_html = entry.html_content.as_deref().filter(|_| should_encrypt).map(store_text);
+        let content = stored_content.as_deref().unwrap_or(&final_content);
+        let preview = stored_preview.as_deref().unwrap_or(&entry.preview);
+        let html_content = stored_html.as_deref().or(entry.html_content.as_deref());
 
         let mut seen: HashSet<String> = HashSet::new();
         let mut cleaned_tags: Vec<String> = Vec::new();
@@ -641,7 +628,7 @@ impl SqliteClipboardRepository {
             if entry.id > 0 {
                 // Update existing entry (Move to top logic)
                 let affected = conn
-                    .execute(
+                    .prepare_cached(
                         "UPDATE clipboard_history SET
                             content_type = ?1,
                             content = ?2,
@@ -658,21 +645,22 @@ impl SqliteClipboardRepository {
                             sync_updated_at = ?11,
                             sync_updated_by = COALESCE((SELECT value FROM settings WHERE key = 'app.anon_id'), '')
                          WHERE id = ?12",
-                        params![
+                    )
+                    .map_err(|e| e.to_string())?
+                    .execute(params![
                             entry.content_type,
                             content,
                             html_content,
                             entry.source_app,
                             entry.timestamp,
                             preview,
-                            content_hash,
+                            calculated_hash,
                             tags_json,
                             if final_is_external { 1 } else { 0 },
                             entry.source_app_path.as_deref(),
                             entry.timestamp,
                             entry.id
-                        ],
-                    )
+                        ])
                     .map_err(|e| e.to_string())?;
                 if affected != 1 {
                     return Err(format!(
@@ -684,10 +672,12 @@ impl SqliteClipboardRepository {
                 Ok(entry.id)
             } else {
                 // Insert new entry
-                conn.execute(
+                conn.prepare_cached(
                     "INSERT INTO clipboard_history (content_type, content, html_content, source_app, timestamp, preview, is_pinned, content_hash, tags, is_external, pinned_order, source_app_path, sync_updated_at, sync_updated_by)
                      VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, COALESCE((SELECT value FROM settings WHERE key = 'app.anon_id'), ''))",
-                    params![
+                )
+                .map_err(|e| e.to_string())?
+                .execute(params![
                         entry.content_type,
                         content,
                         html_content,
@@ -695,14 +685,13 @@ impl SqliteClipboardRepository {
                         entry.timestamp,
                         preview,
                         if entry.is_pinned { 1 } else { 0 },
-                        content_hash,
+                        calculated_hash,
                         tags_json,
                         if final_is_external { 1 } else { 0 },
                         entry.pinned_order,
                         entry.source_app_path.as_deref(),
                         entry.timestamp
-                    ],
-                )
+                    ])
                 .map_err(|e| e.to_string())?;
 
                 let new_id = conn.last_insert_rowid();
@@ -815,7 +804,7 @@ impl SqliteClipboardRepository {
         if content_type == Some("image") {
             if let Some(hash) = calc_image_hash(content) {
                 let mut stmt = conn
-                    .prepare(
+                    .prepare_cached(
                         "SELECT id FROM clipboard_history \
                      WHERE (content_type = 'image' AND content_hash = ?) OR content = ?",
                     )
@@ -833,7 +822,7 @@ impl SqliteClipboardRepository {
         let hash = calc_text_hash(content) as i64;
 
         if let Some(ct) = content_type {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id FROM clipboard_history \
                  WHERE (content_type = ? AND content_hash = ?) OR (content_type = ? AND content = ?)",
             ).map_err(|e| e.to_string())?;
@@ -846,7 +835,7 @@ impl SqliteClipboardRepository {
                 Ok(None)
             }
         } else {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id FROM clipboard_history \
                  WHERE ((content_type IN ('text', 'rich_text', 'code', 'url')) AND content_hash = ?) OR content = ?",
             ).map_err(|e| e.to_string())?;

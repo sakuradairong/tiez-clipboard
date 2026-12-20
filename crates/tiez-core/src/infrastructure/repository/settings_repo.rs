@@ -102,7 +102,7 @@ impl SqliteSettingsRepository {
     }
 
     pub fn get_raw(conn: &Connection, key: &str) -> Result<Option<String>> {
-        let mut stmt = conn.prepare("SELECT value FROM settings WHERE key = ?")?;
+        let mut stmt = conn.prepare_cached("SELECT value FROM settings WHERE key = ?")?;
         let mut rows = stmt.query(params![key])?;
 
         if let Some(row) = rows.next()? {
