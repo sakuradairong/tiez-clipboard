@@ -701,6 +701,41 @@ impl SqliteClipboardRepository {
         })
     }
 
+    /// A successful capture may reuse an existing row or externalize an
+    /// image. Publish its stored ordering and attachment path in the delta.
+    pub(crate) fn read_capture_metadata(
+        &self,
+        conn: &Connection,
+        entry: &mut ClipboardEntry,
+    ) -> Result<(), rusqlite::Error> {
+        let (pinned, order, tags, uses, external, image) = conn.prepare_cached(
+            "SELECT is_pinned, pinned_order, tags, use_count, is_external,
+                    CASE WHEN content_type = 'image' AND substr(content, 1, 5) <> 'data:'
+                         THEN content END
+             FROM clipboard_history WHERE id = ?1",
+        )?.query_row([entry.id], |row| {
+            Ok((
+                row.get::<_, i32>(0)? == 1,
+                row.get::<_, i64>(1)?,
+                row.get::<_, Option<String>>(2)?,
+                row.get::<_, i32>(3)?,
+                row.get::<_, i32>(4)? == 1,
+                row.get::<_, Option<String>>(5)?,
+            ))
+        })?;
+        entry.is_pinned = pinned;
+        entry.pinned_order = order;
+        entry.tags = tags.as_deref()
+            .and_then(|tags| serde_json::from_str(tags).ok())
+            .unwrap_or_default();
+        entry.use_count = uses;
+        entry.is_external = external;
+        if let Some(image) = image {
+            entry.content = self.decrypt_owned(image);
+        }
+        Ok(())
+    }
+
     pub fn delete_with_conn(
         &self,
         conn: &Connection,
