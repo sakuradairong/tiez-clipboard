@@ -130,6 +130,12 @@ pub(crate) fn decode(path: &str, bounds: Option<(u32, u32)>) -> Option<Arc<Rende
     let mut image = image::ImageReader::open(path).ok()?.with_guessed_format().ok()?.decode().ok()?;
     if let Some((width, height)) = bounds {
         if image.width() > width || image.height() > height {
+            // Average source pixel blocks before the final Lanczos pass on
+            // large reductions. This preserves antialiasing while keeping
+            // the expensive resampling pass close to the display size.
+            if image.width() > width.saturating_mul(4) || image.height() > height.saturating_mul(4) {
+                image = image.thumbnail(width.saturating_mul(2), height.saturating_mul(2));
+            }
             image = image.resize(width, height, image::imageops::FilterType::Lanczos3);
         }
     }
