@@ -60,6 +60,8 @@ pub fn render_panel(
         .border_1()
         .border_color(border)
         .rounded(px(10.))
+        // Reserve the native resize rim outside every page, scrollbar and list.
+        .p(px(crate::win32::PANEL_RESIZE_BORDER))
         .overflow_hidden()
         // Custom background layer (old `has-custom-bg`): painted first so
         // the panel content stacks on top; opacity = setting/100.

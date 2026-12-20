@@ -319,7 +319,7 @@ impl PanelModel {
     ) -> Self {
         let panel_hwnd = hwnd_of(window).unwrap_or(0);
         if panel_hwnd != 0 {
-            win32::install_passive_caption(win32::HWND(panel_hwnd as *mut _));
+            win32::install_panel_frame(win32::HWND(panel_hwnd as *mut _));
         }
         shared.set_hwnd(panel_hwnd as usize);
         shared.pinned.store(config.pinned, std::sync::atomic::Ordering::SeqCst);

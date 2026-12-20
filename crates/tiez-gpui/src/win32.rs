@@ -448,12 +448,105 @@ pub fn drag_input_held() -> bool {
     unsafe { GetAsyncKeyState(VK_LBUTTON.0 as i32) < 0 && GetAsyncKeyState(VK_ESCAPE.0 as i32) >= 0 }
 }
 
-/// GPUI 0.3 answers MA_ACTIVATE even for WS_EX_NOACTIVATE. Keep our
-/// pinned host passive and move caption hitboxes without entering the
-/// activating native caption loop. Coordinates stay in physical screen pixels.
+/// Logical sizing values shared by the native frame and GPUI layout/options.
+pub const PANEL_RESIZE_BORDER: f32 = 4.;
+pub const PANEL_MIN_WIDTH: f32 = 320.;
+pub const PANEL_MIN_HEIGHT: f32 = 360.;
+
+#[derive(Clone, Copy)]
+enum PanelDrag {
+    Caption(POINT),
+    Resize { hit: u32, cursor: POINT, rect: windows::Win32::Foundation::RECT },
+}
+
 struct PanelFrame {
-    drag: Option<POINT>,
+    drag: Option<PanelDrag>,
     region_corners: bool,
+    native_sizing: bool,
+}
+
+fn panel_dpi_pixels(hwnd: HWND, logical: f32) -> i32 {
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
+    (logical * dpi as f32 / 96.).round() as i32
+}
+
+fn resize_cursor(hit: u32) -> Option<PCWSTR> {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    match hit {
+        HTLEFT | HTRIGHT => Some(IDC_SIZEWE),
+        HTTOP | HTBOTTOM => Some(IDC_SIZENS),
+        HTTOPLEFT | HTBOTTOMRIGHT => Some(IDC_SIZENWSE),
+        HTTOPRIGHT | HTBOTTOMLEFT => Some(IDC_SIZENESW),
+        _ => None,
+    }
+}
+
+fn set_resize_cursor(hit: u32) {
+    use windows::Win32::UI::WindowsAndMessaging::{LoadCursorW, SetCursor};
+    if let Some(name) = resize_cursor(hit) {
+        unsafe { if let Ok(cursor) = LoadCursorW(None, name) { SetCursor(Some(cursor)); } }
+    }
+}
+
+/// Only the reserved outer rim belongs to resizing. Extend the corner's arms
+/// along that rim, rather than stealing a square from a scrollbar or control.
+fn panel_resize_hit(hwnd: HWND, lparam: windows::Win32::Foundation::LPARAM) -> Option<u32> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::Input::KeyboardAndMouse::IsWindowEnabled;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        if IsZoomed(hwnd).as_bool() || IsIconic(hwnd).as_bool()
+            || !IsWindowEnabled(hwnd).as_bool()
+            || GetWindowLongPtrW(hwnd, GWL_STYLE) & WS_THICKFRAME.0 as isize == 0 {
+            return None;
+        }
+        let mut rect = RECT::default();
+        if GetWindowRect(hwnd, &mut rect).is_err() { return None; }
+        // GET_X/Y_LPARAM semantics: sign extend each word for negative monitors.
+        let x = lparam.0 as u16 as i16 as i32 - rect.left;
+        let y = (lparam.0 >> 16) as u16 as i16 as i32 - rect.top;
+        let width = rect.right - rect.left;
+        let height = rect.bottom - rect.top;
+        if x < 0 || y < 0 || x >= width || y >= height { return None; }
+        let rim = panel_dpi_pixels(hwnd, PANEL_RESIZE_BORDER).max(1);
+        let corner = panel_dpi_pixels(hwnd, 10.).max(rim);
+        let left = x < rim;
+        let right = x >= width - rim;
+        let top = y < rim;
+        let bottom = y >= height - rim;
+        // Corners take priority over straight edges, on all four sides.
+        Some(if (left && y < corner) || (top && x < corner) { HTTOPLEFT }
+            else if (right && y < corner) || (top && x >= width - corner) { HTTOPRIGHT }
+            else if (left && y >= height - corner) || (bottom && x < corner) { HTBOTTOMLEFT }
+            else if (right && y >= height - corner) || (bottom && x >= width - corner) { HTBOTTOMRIGHT }
+            else if left { HTLEFT } else if right { HTRIGHT }
+            else if top { HTTOP } else if bottom { HTBOTTOM }
+            else { return None; })
+    }
+}
+
+fn passive_resize_rect(hwnd: HWND, hit: u32, start: POINT,
+    mut rect: windows::Win32::Foundation::RECT, cursor: POINT,
+) -> windows::Win32::Foundation::RECT {
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    let min_width = panel_dpi_pixels(hwnd, PANEL_MIN_WIDTH);
+    let min_height = panel_dpi_pixels(hwnd, PANEL_MIN_HEIGHT);
+    let dx = cursor.x - start.x;
+    let dy = cursor.y - start.y;
+    if matches!(hit, HTLEFT | HTTOPLEFT | HTBOTTOMLEFT) {
+        rect.left = (rect.left + dx).min(rect.right - min_width);
+    }
+    if matches!(hit, HTRIGHT | HTTOPRIGHT | HTBOTTOMRIGHT) {
+        rect.right = (rect.right + dx).max(rect.left + min_width);
+    }
+    if matches!(hit, HTTOP | HTTOPLEFT | HTTOPRIGHT) {
+        rect.top = (rect.top + dy).min(rect.bottom - min_height);
+    }
+    if matches!(hit, HTBOTTOM | HTBOTTOMLEFT | HTBOTTOMRIGHT) {
+        rect.bottom = (rect.bottom + dy).max(rect.top + min_height);
+    }
+    rect
 }
 
 /// Keep DWM's light/dark-independent outline out of our themed GPUI border.
@@ -494,23 +587,36 @@ fn update_panel_region(hwnd: HWND) {
     }
 }
 
-pub fn install_passive_caption(hwnd: HWND) {
+/// Install the panel-only frame before adding THICKFRAME. GPUI 0.3 PopUp
+/// omits that style, only patches top resizing, and dispatches NC clicks to
+/// content before Windows. Keep passive caption/resize out of activation loops.
+pub fn install_panel_frame(hwnd: HWND) {
     use windows::Win32::UI::Shell::{GetWindowSubclass, SetWindowSubclass};
     unsafe {
-        if GetWindowSubclass(hwnd, Some(passive_caption_proc), 0x54495a, None).as_bool() {
+        if GetWindowSubclass(hwnd, Some(panel_frame_proc), 0x54495a, None).as_bool() {
             return;
         }
         let region_corners = configure_panel_corners(hwnd);
         if region_corners { update_panel_region(hwnd); }
-        let state = Box::into_raw(Box::new(PanelFrame { drag: None, region_corners }));
-        if !SetWindowSubclass(hwnd, Some(passive_caption_proc), 0x54495a, state as usize).as_bool() {
+        let state = Box::into_raw(Box::new(PanelFrame {
+            drag: None, region_corners, native_sizing: false,
+        }));
+        if !SetWindowSubclass(hwnd, Some(panel_frame_proc), 0x54495a, state as usize).as_bool() {
             drop(Box::from_raw(state));
-            log::warn!("unable to install passive caption handler");
+            log::warn!("unable to install panel frame handler");
+            return;
         }
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        // GPUI's PopUp branch ignores is_resizable when choosing WS_* styles.
+        // Keep TOOLWINDOW/TOPMOST/NOACTIVATE, adding only native sizing support.
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+        SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_THICKFRAME.0 as isize);
+        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
     }
 }
 
-unsafe extern "system" fn passive_caption_proc(
+unsafe extern "system" fn panel_frame_proc(
     hwnd: HWND, msg: u32, wparam: windows::Win32::Foundation::WPARAM,
     lparam: windows::Win32::Foundation::LPARAM, id: usize, data: usize,
 ) -> windows::Win32::Foundation::LRESULT {
@@ -522,17 +628,80 @@ unsafe extern "system" fn passive_caption_proc(
     const DRAG_TIMER: usize = 0x54495a;
     unsafe {
         match msg {
-            WM_SIZE | WM_DPICHANGED if (*state).region_corners => {
+            // Full client decorations: adding THICKFRAME must not reintroduce
+            // native left/right/bottom insets or a separate white frame.
+            WM_NCCALCSIZE => return LRESULT(0),
+            WM_GETMINMAXINFO => {
                 let result = DefSubclassProc(hwnd, msg, wparam, lparam);
-                update_panel_region(hwnd);
+                let info = &mut *(lparam.0 as *mut MINMAXINFO);
+                info.ptMinTrackSize.x = panel_dpi_pixels(hwnd, PANEL_MIN_WIDTH);
+                info.ptMinTrackSize.y = panel_dpi_pixels(hwnd, PANEL_MIN_HEIGHT);
+                return result;
+            }
+            WM_NCHITTEST => {
+                // Captured client gestures (pin reorder, scrollbar, title)
+                // stay client gestures even when they cross our outer rim.
+                if !GetCapture().is_invalid() && !(*state).native_sizing {
+                    return LRESULT(HTCLIENT as isize);
+                }
+                if let Some(hit) = panel_resize_hit(hwnd, lparam) {
+                    return LRESULT(hit as isize);
+                }
+                let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+                // Suppress GPUI's extra top-only strip inside our client area.
+                return if resize_cursor(result.0 as u32).is_some() {
+                    LRESULT(HTCLIENT as isize)
+                } else { result };
+            }
+            WM_SETCURSOR if resize_cursor(lparam.0 as u16 as u32).is_some() => {
+                set_resize_cursor(lparam.0 as u16 as u32);
+                return LRESULT(1);
+            }
+            WM_NCMOUSEMOVE if resize_cursor(wparam.0 as u32).is_some() => {
+                set_resize_cursor(wparam.0 as u32);
+                return LRESULT(0);
+            }
+            WM_NCLBUTTONUP if resize_cursor(wparam.0 as u32).is_some() => return LRESULT(0),
+            WM_ENTERSIZEMOVE => { (*state).native_sizing = true; }
+            WM_EXITSIZEMOVE => { (*state).native_sizing = false; }
+            WM_SIZE | WM_DPICHANGED => {
+                let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+                if (*state).region_corners { update_panel_region(hwnd); }
+                if msg == WM_DPICHANGED {
+                    // GPUI owns suggested-DPI placement. Rebase passive resizing
+                    // afterwards so the next timer does not undo that placement.
+                    if let Some(PanelDrag::Resize { hit, .. }) = (*state).drag {
+                        let mut cursor = POINT::default();
+                        let mut rect = RECT::default();
+                        if GetCursorPos(&mut cursor).is_ok() && GetWindowRect(hwnd, &mut rect).is_ok() {
+                            (*state).drag = Some(PanelDrag::Resize { hit, cursor, rect });
+                        }
+                    }
+                }
                 return result;
             }
             WM_MOUSEACTIVATE if ex_style_has_noactivate(hwnd) => return LRESULT(MA_NOACTIVATE as isize),
+            WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if resize_cursor(wparam.0 as u32).is_some() => {
+                if !ex_style_has_noactivate(hwnd) {
+                    // Bypass GPUI: it dispatches NC clicks to the list first,
+                    // which can consume even a correctly hit-tested bottom edge.
+                    return DefWindowProcW(hwnd, msg, wparam, lparam);
+                }
+                let mut cursor = POINT::default();
+                let mut rect = RECT::default();
+                if GetCursorPos(&mut cursor).is_ok() && GetWindowRect(hwnd, &mut rect).is_ok() {
+                    (*state).drag = Some(PanelDrag::Resize { hit: wparam.0 as u32, cursor, rect });
+                    SetCapture(hwnd);
+                    SetTimer(Some(hwnd), DRAG_TIMER, 16, None);
+                    set_resize_cursor(wparam.0 as u32);
+                }
+                return LRESULT(0);
+            }
             WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK
                 if wparam.0 == HTCAPTION as usize && ex_style_has_noactivate(hwnd) => {
                 let mut cursor = POINT::default();
                 if GetCursorPos(&mut cursor).is_ok() {
-                    (*state).drag = Some(cursor);
+                    (*state).drag = Some(PanelDrag::Caption(cursor));
                     SetCapture(hwnd);
                     // A background NOACTIVATE window cannot capture outside its
                     // visible area reliably. Sample on this window's UI thread
@@ -550,16 +719,28 @@ unsafe extern "system" fn passive_caption_proc(
                     if GetCapture() == hwnd { let _ = ReleaseCapture(); }
                     return LRESULT(0);
                 }
-                let previous = (*state).drag.unwrap();
+                let drag = (*state).drag.unwrap();
                 let mut cursor = POINT::default();
                 let mut rect = RECT::default();
                 if GetCursorPos(&mut cursor).is_ok() && GetWindowRect(hwnd, &mut rect).is_ok() {
-                    (*state).drag = Some(cursor);
-                    // Never resize or activate. GPUI continues to handle WM_DPICHANGED.
-                    let _ = SetWindowPos(hwnd, None,
-                        rect.left + cursor.x - previous.x,
-                        rect.top + cursor.y - previous.y, 0, 0,
-                        SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER);
+                    match drag {
+                        PanelDrag::Caption(previous) => {
+                            (*state).drag = Some(PanelDrag::Caption(cursor));
+                            let _ = SetWindowPos(hwnd, None,
+                                rect.left + cursor.x - previous.x,
+                                rect.top + cursor.y - previous.y, 0, 0,
+                                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER);
+                        }
+                        PanelDrag::Resize { hit, cursor: start, rect: initial } => {
+                            let next = passive_resize_rect(hwnd, hit, start, initial, cursor);
+                            set_resize_cursor(hit);
+                            if next != rect {
+                                let _ = SetWindowPos(hwnd, None, next.left, next.top,
+                                    next.right - next.left, next.bottom - next.top,
+                                    SWP_NOACTIVATE | SWP_NOZORDER);
+                            }
+                        }
+                    }
                 }
                 return LRESULT(0);
             }
@@ -580,7 +761,7 @@ unsafe extern "system" fn passive_caption_proc(
             }
             WM_NCDESTROY => {
                 let _ = KillTimer(Some(hwnd), DRAG_TIMER);
-                let _ = RemoveWindowSubclass(hwnd, Some(passive_caption_proc), id);
+                let _ = RemoveWindowSubclass(hwnd, Some(panel_frame_proc), id);
                 drop(Box::from_raw(state));
                 return DefSubclassProc(hwnd, msg, wparam, lparam);
             }
