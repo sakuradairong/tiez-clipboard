@@ -5,7 +5,7 @@ use crate::infrastructure::windows_api::window_tracker::{
 };
 use crate::services::clipboard::utils::*;
 use base64::Engine;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn normalize_text_preserving_edge_whitespace(content: &str) -> String {
@@ -63,18 +63,18 @@ pub trait PipelineStage {
 }
 
 pub struct ClipboardPipeline {
-    stages: Vec<Box<dyn PipelineStage + Send + Sync>>,
+    stages: [&'static (dyn PipelineStage + Send + Sync); 5],
 }
 
 impl ClipboardPipeline {
     pub fn new() -> Self {
         Self {
-            stages: vec![
-                Box::new(DiscoveryStage),
-                Box::new(TransformationStage),
-                Box::new(ValidationStage),
-                Box::new(PersistenceStage),
-                Box::new(DistributionStage),
+            stages: [
+                &DiscoveryStage,
+                &TransformationStage,
+                &ValidationStage,
+                &PersistenceStage,
+                &DistributionStage,
             ],
         }
     }
@@ -93,14 +93,15 @@ impl ClipboardPipeline {
 pub struct DiscoveryStage;
 impl PipelineStage for DiscoveryStage {
     fn process(&self, ctx: &mut PipelineContext) {
-        let (content_type, content, html_content) = match &ctx.data {
-            ClipboardData::Text(t) => (detect_content_type(t), t.clone(), None),
+        let data = std::mem::replace(&mut ctx.data, ClipboardData::Text(String::new()));
+        let (content_type, content, html_content) = match data {
+            ClipboardData::Text(t) => (detect_content_type(&t), t, None),
             ClipboardData::RichText { text, html } => (
                 "rich_text".to_string(),
-                derive_rich_text_content(text, Some(html)),
-                Some(html.clone()),
+                derive_rich_text_content(&text, Some(&html)),
+                Some(html),
             ),
-            ClipboardData::Image { data_url } => ("image".to_string(), data_url.clone(), None),
+            ClipboardData::Image { data_url } => ("image".to_string(), data_url, None),
             ClipboardData::Files(f) => {
                 let content = f.join("\n");
                 if f.len() == 1 {
@@ -202,7 +203,9 @@ impl PipelineStage for TransformationStage {
         let settings = &ctx.core.settings;
 
         // Normalize line endings, but preserve meaningful leading/trailing whitespace.
-        entry.content = normalize_text_preserving_edge_whitespace(&entry.content);
+        if entry.content.as_bytes().contains(&b'\r') {
+            entry.content = normalize_text_preserving_edge_whitespace(&entry.content);
+        }
 
         let app_cleanup_policies_raw = settings.app_cleanup_policies.lock().unwrap().clone();
         if !app_cleanup_policies_raw.trim().is_empty() {
@@ -255,14 +258,10 @@ impl PipelineStage for TransformationStage {
         }
 
         // Sensitive Info
-        let protect_kinds = settings.privacy_protection_kinds.lock().unwrap().clone();
-        let custom_rules = settings
-            .privacy_protection_custom_rules
-            .lock()
-            .unwrap()
-            .clone();
         if settings.privacy_protection.load(Ordering::Relaxed) && is_text_type(&entry.content_type)
         {
+            let protect_kinds = settings.privacy_protection_kinds.lock().unwrap().clone();
+            let custom_rules = settings.privacy_protection_custom_rules.lock().unwrap().clone();
             if contains_sensitive_info(&entry.content, &protect_kinds, &custom_rules) {
                 entry.tags.push("sensitive".to_string());
             }
@@ -333,19 +332,14 @@ impl PipelineStage for ValidationStage {
             let conn = db_state.conn.lock().unwrap();
 
             let mut existing_id = None;
-            let (content, content_type, html_content) = {
-                let e = ctx.entry.as_ref().unwrap();
-                (
-                    e.content.clone(),
-                    e.content_type.clone(),
-                    e.html_content.clone(),
-                )
-            };
+            let entry = ctx.entry.as_ref().unwrap();
+            let content = entry.content.as_str();
+            let content_type = entry.content_type.as_str();
+            let html_content = entry.html_content.as_deref();
 
             // Try precise match and line-ending-normalized/hash match.
-            let normalized_content = normalize_text_preserving_edge_whitespace(&content);
             let normalized_html = |html: &str| html.trim().replace("\r\n", "\n");
-            let normalized_content_hash = calc_text_hash(&normalized_content) as i64;
+            let normalized_content_hash = calc_text_hash(content) as i64;
             let recent_self_copy_window = {
                 let last_app_time = crate::LAST_APP_SET_TIMESTAMP.load(Ordering::Relaxed);
                 let now_secs = SystemTime::now()
@@ -357,7 +351,7 @@ impl PipelineStage for ValidationStage {
             let htmls_equivalent = |a: Option<&str>, b: Option<&str>| -> bool {
                 match (a, b) {
                     (None, None) => true,
-                    (Some(left), Some(right)) => normalized_html(left) == normalized_html(right),
+                    (Some(left), Some(right)) => left == right || normalized_html(left) == normalized_html(right),
                     _ => false,
                 }
             };
@@ -369,7 +363,7 @@ impl PipelineStage for ValidationStage {
                     if c_type != "rich_text" {
                         return false;
                     }
-                    if htmls_equivalent(html_content.as_deref(), h_content.as_deref()) {
+                    if htmls_equivalent(html_content, h_content.as_deref()) {
                         return true;
                     }
                     return recent_self_copy_window
@@ -379,17 +373,17 @@ impl PipelineStage for ValidationStage {
             };
 
             // For rich text, we want to deduplicate against all text types
-            let types_to_check = if content_type == "rich_text" {
-                vec!["rich_text", "text", "code", "url"]
+            let types_to_check: &[&str] = if content_type == "rich_text" {
+                &["rich_text", "text", "code", "url"]
             } else {
-                vec![content_type.as_str()]
+                &[content_type]
             };
 
-            for t in types_to_check {
+            for &t in types_to_check {
                 if let Ok(Some(id)) =
                     db_state
                         .repo
-                        .find_by_content_with_conn(&conn, &content, Some(t))
+                        .find_by_content_with_conn(&conn, content, Some(t))
                 {
                     if content_type == "rich_text"
                         && t == "rich_text"
@@ -401,6 +395,7 @@ impl PipelineStage for ValidationStage {
                     break;
                 }
             }
+            drop(conn);
 
             if persistent_enabled {
                 if let Some(id) = existing_id {
@@ -418,32 +413,27 @@ impl PipelineStage for ValidationStage {
             {
                 let session = session_history.0.lock().unwrap();
                 let entry = ctx.entry.as_ref().expect("entry exists");
-                let normalized_content_hash = calc_text_hash(&entry.content) as i64;
-                let entry_image_hash = if entry.content_type == "image" {
+                let entry_image_hash = if entry.content_type == "image" && !session.is_empty() {
                     calc_image_hash(&entry.content)
                 } else {
                     None
                 };
                 for item in session.iter() {
-                    let item_normalized_hash = calc_text_hash(&item.content) as i64;
-                    let rich_text_match =
-                        if entry.content_type == "rich_text" && item.content_type == "rich_text" {
-                            htmls_equivalent(
-                                item.html_content.as_deref(),
-                                entry.html_content.as_deref(),
-                            ) || (recent_self_copy_window
-                                && item_normalized_hash == normalized_content_hash)
-                        } else {
-                            true
-                        };
+                    let hash_matches = || calc_text_hash(&item.content) as i64 == normalized_content_hash;
                     let image_match = entry.content_type == "image"
                         && item.content_type == "image"
                         && entry_image_hash.is_some()
                         && calc_image_hash(&item.content) == entry_image_hash;
-                    let text_match = (item.content == entry.content
-                        || item_normalized_hash == normalized_content_hash)
-                        && rich_text_match;
-                    let match_found = image_match || text_match;
+                    let text_match = || {
+                        if item.content != entry.content && !hash_matches() {
+                            return false;
+                        }
+                        entry.content_type != "rich_text"
+                            || item.content_type != "rich_text"
+                            || (recent_self_copy_window && hash_matches())
+                            || htmls_equivalent(item.html_content.as_deref(), entry.html_content.as_deref())
+                    };
+                    let match_found = image_match || text_match();
                     if match_found {
                         removed_ids.push(item.id);
                         if !persistent_enabled {
@@ -552,12 +542,10 @@ impl PipelineStage for PersistenceStage {
                 }
             }
 
-            // Use a unique negative ID for new session-only items
-            let id = -(SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_micros() as i64
-                / 1000);
+            // Multiple captures can land in the same millisecond.
+            static SESSION_ID: std::sync::OnceLock<AtomicI64> = std::sync::OnceLock::new();
+            let id = SESSION_ID.get_or_init(|| AtomicI64::new((-ctx.timestamp).min(-1)))
+                .fetch_sub(1, Ordering::Relaxed);
             entry.id = id;
             let session_history = &ctx.core.session;
             let mut session = session_history.0.lock().unwrap();

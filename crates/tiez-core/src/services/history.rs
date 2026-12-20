@@ -5,8 +5,22 @@ use crate::error::{AppError, AppResult};
 use crate::infrastructure::repository::clipboard_repo::ClipboardRepository;
 use crate::infrastructure::repository::tag_repo::TagRepository;
 use crate::services::clipboard::{
-    build_entry_preview, derive_rich_text_content, truncate_html_for_preview,
+    build_entry_preview, derive_rich_text_content, truncate_entry_for_ui,
 };
+use std::collections::HashSet;
+
+fn prepare_panel_entry(mut item: ClipboardEntry) -> ClipboardEntry {
+    normalize_rich_text_item_content(&mut item);
+    let mut item = truncate_entry_for_ui(item);
+    if matches!(item.content_type.as_str(), "text" | "code" | "url" | "rich_text") {
+        item.preview = build_entry_preview(
+            &item.content_type,
+            &item.content,
+            item.html_content.as_deref(),
+        );
+    }
+    item
+}
 
 fn normalize_rich_text_item_content(item: &mut ClipboardEntry) {
     if item.content_type != "rich_text" {
@@ -32,9 +46,14 @@ pub fn get_clipboard_history(
         .repo
         .get_history(limit, offset, content_type.as_deref())?;
 
+    let db_rows = history.len();
     // 2. Add session history items (non-persisted) ONLY on the first page
     if offset == 0 {
         let session_items = session.0.lock().unwrap();
+        let mut seen = HashSet::new();
+        if !session_items.is_empty() {
+            seen.extend(history.iter().map(|item| item.id));
+        }
         for item in session_items.iter().rev() {
             if let Some(ct) = content_type.as_deref() {
                 if item.content_type != ct {
@@ -42,7 +61,7 @@ pub fn get_clipboard_history(
                 }
             }
             // Avoid duplicates: if item is already in DB, it will have id > 0
-            if !history.iter().any(|h| h.id == item.id && item.id != 0) {
+            if item.id == 0 || seen.insert(item.id) {
                 history.push(item.clone());
             }
         }
@@ -50,54 +69,23 @@ pub fn get_clipboard_history(
 
     // 3. Apply stable sorting: Pinned -> Pinned Order -> Timestamp -> ID
     // This MUST match the repository's logic to maintain pagination stability
-    history.sort_by(|a, b| {
-        b.is_pinned
-            .cmp(&a.is_pinned)
-            .then_with(|| b.pinned_order.cmp(&a.pinned_order))
-            .then_with(|| b.timestamp.cmp(&a.timestamp))
-            .then_with(|| b.id.cmp(&a.id))
-    });
+    // The repository already ordered persistent rows. Only a merged first
+    // page can contain rows whose positions need to be recomputed.
+    if history.len() != db_rows {
+        history.sort_by(|a, b| {
+            b.is_pinned
+                .cmp(&a.is_pinned)
+                .then_with(|| b.pinned_order.cmp(&a.pinned_order))
+                .then_with(|| b.timestamp.cmp(&a.timestamp))
+                .then_with(|| b.id.cmp(&a.id))
+        });
+    }
 
     // List pagination returns all bounded session-only rows alongside the DB page.
     // Native quick-paste callers retain the original merged limit by default.
     limit_history_page(&mut history, limit, include_all_session.unwrap_or(false));
 
-    // 5. Truncate content for UI performance
-    for item in &mut history {
-        normalize_rich_text_item_content(item);
-
-        if (item.content_type == "text"
-            || item.content_type == "code"
-            || item.content_type == "url"
-            || item.content_type == "rich_text")
-            && item.content.chars().count() > 2000
-        {
-            item.content = format!(
-                "{}... [Truncated for speed]",
-                item.content.chars().take(2000).collect::<String>()
-            );
-        }
-
-        if let Some(ref html) = item.html_content {
-            if html.chars().count() > 5000 {
-                item.html_content = truncate_html_for_preview(html);
-            }
-        }
-
-        if item.content_type == "text"
-            || item.content_type == "code"
-            || item.content_type == "url"
-            || item.content_type == "rich_text"
-        {
-            item.preview = build_entry_preview(
-                &item.content_type,
-                &item.content,
-                item.html_content.as_deref(),
-            );
-        }
-    }
-
-    Ok(history)
+    Ok(history.into_iter().map(prepare_panel_entry).collect())
 }
 
 fn limit_history_page(history: &mut Vec<ClipboardEntry>, limit: i32, include_all_session: bool) {
@@ -177,6 +165,10 @@ pub fn search_clipboard_history(
 
     let term = search_term.to_lowercase();
     let session_items = session.0.lock().unwrap();
+    let mut seen = HashSet::new();
+    if !session_items.is_empty() {
+        seen.extend(history.iter().map(|item| item.id));
+    }
     for item in session_items.iter().rev() {
         let matches = if is_tag_only {
             item.tags.iter().any(|t| t.to_lowercase().contains(&term))
@@ -186,53 +178,18 @@ pub fn search_clipboard_history(
                 || item.tags.iter().any(|t| t.to_lowercase().contains(&term))
         };
 
-        if matches {
-            if !history.iter().any(|h| h.id == item.id && item.id != 0) {
-                history.push(item.clone());
-            }
+        if matches && (item.id == 0 || seen.insert(item.id)) {
+            history.push(item.clone());
         }
     }
+    drop(session_items);
 
     history.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then_with(|| b.id.cmp(&a.id)));
     if history.len() > limit as usize {
         history.truncate(limit as usize);
     }
 
-    for item in &mut history {
-        normalize_rich_text_item_content(item);
-
-        if (item.content_type == "text"
-            || item.content_type == "code"
-            || item.content_type == "url"
-            || item.content_type == "rich_text")
-            && item.content.chars().count() > 2000
-        {
-            item.content = format!(
-                "{}... [Truncated for speed]",
-                item.content.chars().take(2000).collect::<String>()
-            );
-        }
-
-        if let Some(ref html) = item.html_content {
-            if html.chars().count() > 5000 {
-                item.html_content = truncate_html_for_preview(html);
-            }
-        }
-
-        if item.content_type == "text"
-            || item.content_type == "code"
-            || item.content_type == "url"
-            || item.content_type == "rich_text"
-        {
-            item.preview = build_entry_preview(
-                &item.content_type,
-                &item.content,
-                item.html_content.as_deref(),
-            );
-        }
-    }
-
-    Ok(history)
+    Ok(history.into_iter().map(prepare_panel_entry).collect())
 }
 
 pub fn delete_clipboard_entry(

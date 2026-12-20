@@ -371,6 +371,14 @@ impl SqliteClipboardRepository {
             .unwrap_or_else(|| value.to_string())
     }
 
+    fn decrypt_owned(&self, value: String) -> String {
+        if value.starts_with(ENCRYPT_PREFIX) {
+            self.try_decrypt_text(&value).unwrap_or(value)
+        } else {
+            value
+        }
+    }
+
     fn extract_rich_image_fallback_payload(html: &str) -> Option<String> {
         if let Some(start) = html.rfind(RICH_IMAGE_FALLBACK_PREFIX) {
             let marker_start = start + RICH_IMAGE_FALLBACK_PREFIX.len();
@@ -1173,9 +1181,14 @@ impl ClipboardRepository for SqliteClipboardRepository {
             let content_raw: String = row.get(2)?;
             let html_raw: Option<String> = row.get(3).ok();
             let preview_raw: String = row.get(6)?;
-            let content = self.maybe_decrypt_text(&content_raw);
-            let preview = self.maybe_decrypt_text(&preview_raw);
-            let html_content = html_raw.as_ref().map(|v| self.maybe_decrypt_text(v));
+            let encryption = (
+                content_raw.starts_with(ENCRYPT_PREFIX),
+                preview_raw.starts_with(ENCRYPT_PREFIX),
+                html_raw.as_ref().map(|html| html.starts_with(ENCRYPT_PREFIX)),
+            );
+            let content = self.decrypt_owned(content_raw);
+            let preview = self.decrypt_owned(preview_raw);
+            let html_content = html_raw.map(|html| self.decrypt_owned(html));
 
             Ok((
                 ClipboardEntry {
@@ -1196,15 +1209,13 @@ impl ClipboardRepository for SqliteClipboardRepository {
                     // Missing files are still handled by frontend image/file preview error fallback.
                     file_preview_exists: true,
                 },
-                content_raw,
-                preview_raw,
-                html_raw,
+                encryption,
             ))
         };
 
         let mut mapped_rows = Vec::new();
         if let Some(ct) = content_type {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, content_type, content, html_content, source_app, timestamp, preview, is_pinned, tags, use_count, is_external, pinned_order, source_app_path 
                  FROM clipboard_history 
                  WHERE content_type = ? 
@@ -1218,7 +1229,7 @@ impl ClipboardRepository for SqliteClipboardRepository {
                 mapped_rows.push(row.map_err(|e| e.to_string())?);
             }
         } else {
-            let mut stmt = conn.prepare(
+            let mut stmt = conn.prepare_cached(
                 "SELECT id, content_type, content, html_content, source_app, timestamp, preview, is_pinned, tags, use_count, is_external, pinned_order, source_app_path 
                  FROM clipboard_history 
                  ORDER BY is_pinned DESC, pinned_order DESC, timestamp DESC, id DESC 
@@ -1232,29 +1243,20 @@ impl ClipboardRepository for SqliteClipboardRepository {
             }
         }
 
-        let mut history = Vec::new();
-        for (entry, content_raw, preview_raw, html_raw) in mapped_rows {
+        let mut history = Vec::with_capacity(mapped_rows.len());
+        for (entry, encryption) in mapped_rows {
             #[cfg(feature = "portable")]
-            let _ = (content_raw, preview_raw, html_raw);
+            let _ = encryption;
             #[cfg(not(feature = "portable"))]
             {
                 let is_sensitive = has_sensitive_tag(&entry.tags);
-                let content_encrypted = content_raw.starts_with(ENCRYPT_PREFIX);
-                let preview_encrypted = preview_raw.starts_with(ENCRYPT_PREFIX);
-                let html_encrypted = html_raw
-                    .as_ref()
-                    .map(|h| h.starts_with(ENCRYPT_PREFIX))
-                    .unwrap_or(false);
-                let html_needs_encrypt = html_raw
-                    .as_ref()
-                    .map(|h| !h.starts_with(ENCRYPT_PREFIX))
-                    .unwrap_or(false);
+                let (content_encrypted, preview_encrypted, html_encrypted) = encryption;
 
-                if is_sensitive && (!content_encrypted || !preview_encrypted || html_needs_encrypt)
+                if is_sensitive && (!content_encrypted || !preview_encrypted || html_encrypted == Some(false))
                 {
                     let _ = self.encrypt_entry_with_conn(&conn, entry.id);
                 } else if !is_sensitive
-                    && (content_encrypted || preview_encrypted || html_encrypted)
+                    && (content_encrypted || preview_encrypted || html_encrypted == Some(true))
                 {
                     let _ = self.decrypt_entry_with_conn(&conn, entry.id);
                 }
@@ -1314,7 +1316,7 @@ impl ClipboardRepository for SqliteClipboardRepository {
                  LIMIT ?2"
             };
 
-            let mut stmt = conn.prepare(sql).map_err(|e| e.to_string())?;
+            let mut stmt = conn.prepare_cached(sql).map_err(|e| e.to_string())?;
 
             let rows = stmt
                 .query_map(params![term, limit], |row| {
@@ -1413,7 +1415,7 @@ impl ClipboardRepository for SqliteClipboardRepository {
             };
 
             let mut stmt = conn
-                .prepare(&sql_non_sensitive)
+                .prepare_cached(&sql_non_sensitive)
                 .map_err(|e| e.to_string())?;
             let rows = stmt
                 .query_map(params![term, limit], |row| {
@@ -1422,9 +1424,9 @@ impl ClipboardRepository for SqliteClipboardRepository {
                     let content_raw: String = row.get(2)?;
                     let preview_raw: String = row.get(6)?;
                     let html_raw: Option<String> = row.get(3).ok();
-                    let content = self.maybe_decrypt_text(&content_raw);
-                    let preview = self.maybe_decrypt_text(&preview_raw);
-                    let html_content = html_raw.map(|v| self.maybe_decrypt_text(&v));
+                    let content = self.decrypt_owned(content_raw);
+                    let preview = self.decrypt_owned(preview_raw);
+                    let html_content = html_raw.map(|html| self.decrypt_owned(html));
 
                     Ok(ClipboardEntry {
                         id: row.get(0)?,
