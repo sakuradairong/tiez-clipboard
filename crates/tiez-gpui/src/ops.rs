@@ -43,9 +43,9 @@ pub enum OpRequest {
     SetTagColor { tag: String, color: String },
     /// Smoke-only: inject a new entry through the real pipeline.
     InjectEntry { data: ClipboardData, source: String },
-    /// Full paste closed loop via `core.copy_entry(entry, true, rich)`.
+    /// Resolve and paste the full stored entry to the captured external target.
     /// Must run on the Tokio runtime (core sleeps with tokio::time).
-    PasteEntry { entry: ClipboardEntry, rich: bool },
+    PasteEntry { entry_id: i64, rich: bool, destination: tiez_core::services::clipboard_ops::PanelPaste },
     ManageTag { old: Option<String>, name: String },
     DeleteTag { name: String },
     ResetPreferences,
@@ -339,12 +339,8 @@ fn handle(
             tiez_core::services::clipboard::process_new_entry(core, data, Some(source), None);
             OpReply::Injected { kind, error: None }
         }
-        OpRequest::PasteEntry { entry, rich } => {
-            let entry_id = entry.id;
-            let core_for_paste = core.clone();
-            let result = runtime.block_on(async move {
-                core_for_paste.copy_entry(&entry, true, rich).await
-            });
+        OpRequest::PasteEntry { entry_id, rich, destination } => {
+            let result = runtime.block_on(core.paste_panel_entry(entry_id, rich, destination));
             match result {
                 Ok(()) => OpReply::PasteDone { entry_id, rich, error: None },
                 Err(e) => OpReply::PasteDone { entry_id, rich, error: Some(err_string(&e)) },

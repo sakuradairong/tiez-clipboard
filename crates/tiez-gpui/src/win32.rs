@@ -32,8 +32,7 @@ use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcess, Ge
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     MapVirtualKeyW, RegisterHotKey, UnregisterHotKey, SendInput, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD,
     KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
-    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL,
-    VK_RMENU, VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_V,
+    VK_MENU, VK_SHIFT, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     BringWindowToTop, GetCursorPos, GetForegroundWindow, GetMessageW, GetSystemMetrics,
@@ -399,25 +398,6 @@ pub fn hide_panel_window(hwnd: HWND) {
         let _ = ShowWindow(hwnd, SW_HIDE);
         // Re-arm NOACTIVATE so the next summon never steals focus.
         set_noactivate(hwnd, true);
-    }
-    release_modifier_keys();
-}
-
-/// Send key-up events for every modifier (TieZ `release_win_keys` analog):
-/// avoids a stuck Ctrl/Alt/Shift/Win after paste while the user still holds it.
-pub fn release_modifier_keys() {
-    unsafe {
-        let vks = [
-            VK_LCONTROL, VK_RCONTROL, VK_LMENU, VK_RMENU,
-            VK_LSHIFT, VK_RSHIFT, VK_LWIN, VK_RWIN,
-        ];
-        let inputs: Vec<INPUT> = vks
-            .iter()
-            .map(|vk| make_key_input(vk.0 as u16, 0, KEYEVENTF_KEYUP.0))
-            .collect();
-        if !inputs.is_empty() {
-            SendInput(&inputs, std::mem::size_of::<INPUT>() as i32);
-        }
     }
 }
 

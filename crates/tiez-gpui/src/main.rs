@@ -252,7 +252,7 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
                 appears_transparent: true,
                 traffic_light_position: None,
             }),
-            focus: true,
+            focus: false,
             show: false, // shown via show_panel near the cursor
             kind: WindowKind::PopUp,
             is_movable: true,

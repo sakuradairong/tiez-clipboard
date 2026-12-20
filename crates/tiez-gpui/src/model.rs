@@ -240,6 +240,8 @@ pub struct PanelModel {
     /// A `PasteEntry` op is in flight: blur-hide is deferred (see the
     /// activation observer) and re-pastes are single-flighted.
     pub pasting: bool,
+    paste_target: Option<tiez_core::infrastructure::windows_api::window_tracker::PasteTarget>,
+    paste_cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub light: bool,
     pub hotkey_label: String,
     pub data_dir: String,
@@ -358,8 +360,11 @@ impl PanelModel {
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.shared.focused.store(true, std::sync::atomic::Ordering::SeqCst);
-            } else if this.visible && !this.pinned_mode && !this.pasting {
-                this.hide_panel(cx);
+            } else {
+                this.shared.focused.store(false, std::sync::atomic::Ordering::SeqCst);
+                if this.visible && !this.pinned_mode && !this.pasting {
+                    this.hide_panel(cx);
+                }
             }
         });
 
@@ -384,6 +389,8 @@ impl PanelModel {
             visible: false,
             pinned_mode: config.pinned,
             pasting: false,
+            paste_target: None,
+            paste_cancelled: None,
             light: config.light,
             hotkey_label: config.hotkey_label,
             data_dir: config.data_dir,
@@ -555,7 +562,7 @@ impl PanelModel {
                 // Core-initiated hide (paste flow): mirror the state so the
                 // next hotkey toggle shows instead of hides.
                 self.visible = false;
-                self.pasting = false;
+                self.paste_target = None;
                 self.hover_preview_ended(cx);
                 if !self.desktop.can_hide_panel() { self.show_panel(window, cx); }
                 cx.notify();
@@ -1025,6 +1032,7 @@ impl PanelModel {
             }
             OpReply::PasteDone { entry_id, rich, error } => {
                 self.pasting = false;
+                self.paste_cancelled = None;
                 match error {
                     None => {
                         self.paste_status = Some(if rich {
@@ -1226,16 +1234,31 @@ impl PanelModel {
     pub fn paste_selected(&mut self, rich: bool, _window: &mut Window, cx: &mut Context<Self>) {
         if self.desktop.quitting || self.desktop.open || self.extensions.lane.is_some()
             || self.pin_drag_source.is_some() { return; }
-        let Some(entry) = self.selected_entry().cloned() else {
+        let Some(entry_id) = self.selected_entry_id() else {
             return;
         };
         // Single-flight: ignore re-trigger while a paste is in flight.
         if self.pasting {
             return;
         }
+        let panel = self.shared.hwnd();
+        let Some(target) = self.paste_target.filter(|target| target.allows_current_focus(panel)) else {
+            self.status_hint = Some("目标窗口或输入焦点已改变。请在目标窗口重新唤出面板后粘贴。".into());
+            cx.notify();
+            return;
+        };
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let destination = tiez_core::services::clipboard_ops::PanelPaste {
+            target, panel, cancelled: cancelled.clone(),
+        };
+        if self.ops_tx.send(OpRequest::PasteEntry { entry_id, rich, destination }).is_err() {
+            self.status_hint = Some("粘贴操作线程已停止。".into());
+            cx.notify();
+            return;
+        }
+        self.paste_cancelled = Some(cancelled);
         self.pasting = true;
         self.paste_status = Some("正在粘贴…".into());
-        let _ = self.ops_tx.send(OpRequest::PasteEntry { entry, rich });
         cx.notify();
     }
 
@@ -1331,14 +1354,10 @@ impl PanelModel {
         self.shared
             .pinned
             .store(self.pinned_mode, std::sync::atomic::Ordering::SeqCst);
-        #[cfg(windows)]
-        if self.visible {
-            win32::set_noactivate(win32::HWND(self.shared.hwnd() as *mut _), self.pinned_mode);
-        }
         self.status_hint = Some(if self.pinned_mode {
-            "钉住模式：呼出不抢焦点、不失焦隐藏；点击搜索框可临时激活输入".into()
+            "钉住模式：粘贴后保持面板可见；点击搜索框可使用键盘".into()
         } else {
-            "激活模式：呼出即聚焦，失焦自动隐藏".into()
+            "普通模式：单击条目直贴；点击搜索框可使用键盘".into()
         });
         cx.notify();
     }
@@ -1371,6 +1390,7 @@ impl PanelModel {
         self.action_menu = None;
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("新建标签，或选择标签重命名"));
         self.overlay = Overlay::TagManager { input: input.clone(), editing: None, deleting: None };
+        self.activate_for_input(cx);
         input.focus_handle(cx).focus(window, cx);
         let _ = self.ops_tx.send(OpRequest::TagsInfo);
         cx.notify();
@@ -1391,6 +1411,7 @@ impl PanelModel {
             tags: entry.tags.clone(),
             input: editor_input.clone(),
         };
+        self.activate_for_input(cx);
         editor_input.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
@@ -1637,6 +1658,7 @@ impl PanelModel {
             input.set_masked(masked, window, cx);
             input.set_value(value, window, cx);
         });
+        self.activate_for_input(cx);
         self.extensions.draft.focus_handle(cx).focus(window, cx);
         cx.notify();
     }
@@ -1701,6 +1723,7 @@ impl PanelModel {
             input.set_masked(false, window, cx);
             input.set_value(text, window, cx);
         });
+        self.activate_for_input(cx);
         self.extensions.draft.focus_handle(cx).focus(window, cx);
         self.status_hint = Some("已填入路径，按 Enter 才会读取或发送".into());
         cx.notify();
@@ -1768,29 +1791,21 @@ impl PanelModel {
         if hwnd == 0 {
             return;
         }
+        if !self.visible {
+            self.paste_target = tiez_core::infrastructure::windows_api::window_tracker::PasteTarget::capture();
+        }
         #[cfg(windows)]
         win32::show_panel_near_cursor(
             win32::HWND(hwnd as *mut _),
             self.width as i32,
             self.height as i32,
-            !self.pinned_mode,
+            false,
         );
         self.visible = true;
         // Fresh summon: reset the previous search (TieZ keeps the query only
         // while the panel stays open).
         if !self.query.is_empty() {
-            self.input.update(cx, |input, cx| {
-                input.set_value("", window, cx);
-            });
-        }
-        if !self.pinned_mode {
-            // A single SetForegroundWindow can be denied when our process
-            // does not own the foreground (e.g. summoned while another app's
-            // window holds it); retry until the panel actually owns it, or
-            // keyboard input would go to whatever window does.
-            #[cfg(windows)]
-            win32::ensure_panel_foreground(win32::HWND(hwnd as *mut _), 10);
-            self.input.focus_handle(cx).focus(window, cx);
+            self.clear_search(window, cx);
         }
         // Fresh summon: any stale compact preview goes away.
         self.hover_preview_ended(cx);
@@ -1808,21 +1823,27 @@ impl PanelModel {
         if hwnd == 0 {
             return;
         }
+        if let Some(cancelled) = &self.paste_cancelled {
+            cancelled.store(true, std::sync::atomic::Ordering::Release);
+        }
         #[cfg(windows)]
         win32::hide_panel_window(win32::HWND(hwnd as *mut _));
+        self.paste_target = None;
         self.shared.focused.store(false, std::sync::atomic::Ordering::SeqCst);
         self.visible = false;
         self.hover_preview_ended(cx);
         cx.notify();
     }
 
-    /// Pinned mode: clicking the search box temporarily activates the panel
-    /// so keyboard/IME input can reach it (single-focus model limitation).
+    /// Explicit editing temporarily takes focus for keyboard/IME input.
     pub fn activate_for_input(&mut self, cx: &mut Context<Self>) {
         #[cfg(windows)]
-        if self.pinned_mode {
+        if !self.pasting {
             let hwnd = self.shared.hwnd();
             if hwnd != 0 {
+                if self.paste_target.is_some_and(|target| !target.allows_current_focus(hwnd)) {
+                    self.paste_target = None;
+                }
                 win32::activate_panel(win32::HWND(hwnd as *mut _));
             }
         }
