@@ -2032,6 +2032,9 @@ impl PanelModel {
         -> Option<Option<Arc<gpui::RenderImage>>>
     {
         let entry = &self.entries[entry_index];
+        if entry.content.is_empty() || entry.content.starts_with("data:") {
+            return Some(None);
+        }
         let id = (entry.id, detail);
         let scale = window.scale_factor();
         let viewport = window.viewport_size();
