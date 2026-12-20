@@ -52,9 +52,12 @@ fn normalize_text(content: &str) -> String {
 pub fn calc_text_hash(content: &str) -> u64 {
     use std::collections::hash_map::DefaultHasher;
     use std::hash::{Hash, Hasher};
-    let normalized = normalize_text(content);
     let mut hasher = DefaultHasher::new();
-    normalized.hash(&mut hasher);
+    if content.as_bytes().contains(&b'\r') {
+        normalize_text(content).hash(&mut hasher);
+    } else {
+        content.hash(&mut hasher);
+    }
     hasher.finish()
 }
 

@@ -11,6 +11,7 @@ use std::sync::atomic::Ordering;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use utils::*;
+pub(super) use utils::truncate_entry_for_ui;
 
 pub use utils::is_animated_webp_payload;
 pub(crate) use utils::set_image_data_dir;
@@ -1392,11 +1393,11 @@ pub fn process_new_entry(
     source_snapshot: Option<crate::infrastructure::windows_api::window_tracker::ActiveAppInfo>,
 ) {
     let Some(_capture) = core.begin_capture() else { return; };
-    let mut ctx = PipelineContext::new(core.clone(), data, source_snapshot);
-    if let Some(source) = source_override {
-        ctx.source_app = source;
-        ctx.source_app_path = None;
-    }
+    let source = source_override.map(|app_name| crate::infrastructure::windows_api::window_tracker::ActiveAppInfo {
+        app_name,
+        process_path: None,
+    }).or(source_snapshot);
+    let mut ctx = PipelineContext::new(core.clone(), data, source);
 
     let pipeline = ClipboardPipeline::new();
     pipeline.execute(&mut ctx);
