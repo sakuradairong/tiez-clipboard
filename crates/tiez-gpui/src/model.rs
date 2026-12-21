@@ -164,17 +164,17 @@ impl Category {
     }
 }
 
-#[derive(Debug, Clone)]
+#[derive(Debug)]
 pub enum Overlay {
     None,
     /// Full-text / full-image preview for one entry.
-    Detail { entry_id: i64, target: ListTarget, token: u64, loading: bool, text: String, snapshot: Option<Arc<tiez_core::DetailSnapshot>> },
+    Detail { entry_id: i64, target: ListTarget, token: u64, loading: bool, text: String, snapshot: Option<Arc<tiez_core::DetailSnapshot>>, image: crate::thumbnails::DetailImage },
     /// Tag editor for one entry: toggled existing tags + a free-input field.
     TagEditorLoading { target: ListTarget, token: u64 },
     TagEditor { entry_id: i64, expected: tiez_core::services::entries::EntryTagRevision, tags: Vec<String>, input: Entity<InputState> },
     /// Clear-history confirmation (Enter = confirm, Esc = cancel).
     ConfirmClear,
-    ConfirmDelete { entry_id: i64 },
+    ConfirmDelete { target: ListTarget, token: u64, snapshot: Option<Arc<tiez_core::DetailSnapshot>> },
     TagManager { input: Entity<InputState>, editing: Option<String>, deleting: Option<String> },
 }
 
@@ -252,7 +252,8 @@ pub struct PanelModel {
     pub overlay: Overlay,
     pub tags_info: HashMap<String, i32>,
     pub tag_colors: HashMap<String, String>,
-    pub tag_operation_pending: bool,
+    global_tag_load: Option<u64>,
+    tag_save: Option<u64>,
     global_tag_edit: Option<tiez_core::services::history::GlobalTagEdit>,
     pub shared: Arc<HostShared>,
     pub visible: bool,
@@ -422,7 +423,8 @@ impl PanelModel {
             list_rows: Vec::new(), list_height: 0.0, row_positions: HashMap::new(), row_focus: HashMap::new(),
             overlay: Overlay::None,
             category_scroll: gpui::ScrollHandle::new(),
-            tag_operation_pending: false,
+            global_tag_load: None,
+            tag_save: None,
             global_tag_edit: None,
             tags_info: HashMap::new(),
             tag_colors: HashMap::new(),
@@ -702,7 +704,8 @@ impl PanelModel {
         self.requested_list = None;
         self.displayed_list = None;
         self.pin_reorder_pending = false;
-        self.tag_operation_pending = false;
+        self.global_tag_load = None;
+        self.tag_save = None;
         if matches!(self.overlay, Overlay::Detail { loading: true, .. }) {
             self.overlay = Overlay::None;
         }
@@ -765,7 +768,7 @@ impl PanelModel {
 
     fn invalidate_list_actions(&mut self) {
         self.action_menu = None;
-        if matches!(self.overlay, Overlay::Detail { .. }) {
+        if matches!(self.overlay, Overlay::Detail { .. } | Overlay::ConfirmDelete { .. }) {
             self.overlay = Overlay::None;
             if let Some(cancelled) = &self.paste_cancelled {
                 cancelled.store(true, std::sync::atomic::Ordering::Release);
@@ -784,6 +787,7 @@ impl PanelModel {
     }
 
     pub(crate) fn open_entry_menu(&mut self, id: i64, cx: &mut Context<Self>) {
+        if !matches!(self.overlay, Overlay::None) { return; }
         self.action_menu = self.list_target(id);
         self.tools_open = false;
         cx.notify();
@@ -796,6 +800,7 @@ impl PanelModel {
     fn invalidate_changed_target(&mut self, id: i64) {
         if self.action_menu.is_some_and(|target| target.id == id)
             || matches!(self.overlay, Overlay::Detail { entry_id, .. } if entry_id == id)
+            || matches!(self.overlay, Overlay::ConfirmDelete { target, .. } if target.id == id)
         {
             self.invalidate_list_actions();
         }
@@ -1109,9 +1114,10 @@ impl PanelModel {
                 cx.notify();
             }
             OpReply::GlobalTagEditLoaded { token, deleting: confirm_delete, expected } => {
+                if self.global_tag_load != Some(token) { return; }
+                self.global_tag_load = None;
                 if token != self.overlay_token { return; }
                 let Overlay::TagManager { input, editing, deleting } = &mut self.overlay else { return; };
-                self.tag_operation_pending = false;
                 match expected {
                     Ok(expected) => {
                         if confirm_delete {
@@ -1126,18 +1132,23 @@ impl PanelModel {
                 }
                 cx.notify();
             }
-            OpReply::TagManaged { session_conflict, error } => {
-                self.tag_operation_pending = false;
-                self.global_tag_edit = None;
-                if let Overlay::TagManager { input, editing, deleting } = &mut self.overlay {
-                    *editing = None;
-                    *deleting = None;
-                    if error.is_none() { input.update(cx, |s, cx| s.set_value("", window, cx)); }
+            OpReply::TagManaged { token, session_conflict, error } => {
+                let matched = self.tag_save == Some(token);
+                if matched { self.tag_save = None; }
+                if matched && token == self.overlay_token {
+                    if let Overlay::TagManager { input, editing, deleting } = &mut self.overlay {
+                        self.global_tag_edit = None;
+                        *editing = None;
+                        *deleting = None;
+                        if error.is_none() { input.update(cx, |s, cx| s.set_value("", window, cx)); }
+                        self.status_hint = error.as_ref().map(|e| format!("标签操作失败，{e}"));
+                        if session_conflict { self.status_hint = Some("数据库标签已更新，变更后的会话记录已保留".into()); }
+                    }
                 }
-                self.status_hint = error.map(|e| format!("标签操作失败: {e}"));
-                let _ = self.ops_tx.send(OpRequest::TagsInfo);
-                self.request_list();
-                if session_conflict { self.status_hint = Some("数据库标签已更新，变更后的会话记录已保留".into()); }
+                if error.is_none() {
+                    self.request_tags_info();
+                    self.request_list();
+                }
                 cx.notify();
             }
             OpReply::PreferencesReset { error } => {
@@ -1246,10 +1257,12 @@ impl PanelModel {
                         let entry = &snapshot.entry;
                         let text = if entry.content_type == "rich_text" {
                             tiez_core::services::clipboard::derive_rich_text_content(&entry.content, entry.html_content.as_deref())
+                        } else if entry.content_type == "image" {
+                            String::new()
                         } else {
                             entry.content.clone()
                         };
-                        self.overlay = Overlay::Detail { entry_id: target.id, target, token, loading: false, text, snapshot: Some(Arc::new(snapshot)) };
+                        self.overlay = Overlay::Detail { entry_id: target.id, target, token, loading: false, text, snapshot: Some(Arc::new(snapshot)), image: Default::default() };
                     }
                     _ => {
                         self.overlay = Overlay::None;
@@ -1285,13 +1298,17 @@ impl PanelModel {
                 }
                 self.request_list();
             }
-            OpReply::TagsDone { old_id, new_id, tags: _, session_conflict, error } => {
-                self.tag_operation_pending = false;
+            OpReply::TagsDone { token, old_id, new_id, tags: _, session_conflict, error } => {
+                let matched = self.tag_save == Some(token);
+                if matched { self.tag_save = None; }
+                let active = matched && token == self.overlay_token && matches!(self.overlay, Overlay::TagEditor { .. });
                 if let Some(e) = error {
-                    self.status_hint = Some(format!("保存标签失败，{e}"));
-                    self.overlay = Overlay::None;
-                    self.request_list();
-                    cx.notify();
+                    if active {
+                        self.status_hint = Some(format!("保存标签失败，{e}"));
+                        self.overlay = Overlay::None;
+                        self.request_list();
+                        cx.notify();
+                    }
                     return;
                 }
                 self.thumbnails.invalidate(old_id, None, cx);
@@ -1303,17 +1320,15 @@ impl PanelModel {
                         e.id = new_id;
                     }
                 }
-                if let Overlay::TagEditor { entry_id, .. } = &mut self.overlay {
-                    if *entry_id == old_id {
-                        *entry_id = new_id;
-                    }
+                if active {
+                    self.overlay = Overlay::None;
+                    self.status_hint = Some(if session_conflict {
+                        format!("会话条目已更改。已保存标签到条目 #{new_id}，会话条目已保留。")
+                    } else { "标签已保存".into() });
                 }
-                self.overlay = Overlay::None;
                 self.request_tags_info();
                 self.request_list();
-                self.status_hint = Some(if session_conflict {
-                    format!("会话条目已更改。已保存标签到条目 #{new_id}，会话条目已保留。")
-                } else { "标签已保存".into() });
+                cx.notify();
             }
             OpReply::ReorderDone { error } => {
                 self.pin_reorder_pending = false;
@@ -1322,6 +1337,20 @@ impl PanelModel {
                 }
                 // Reconcile from storage on both success and failure.
                 self.request_list();
+                cx.notify();
+            }
+            OpReply::DeleteLoaded { token, entry } => {
+                let Overlay::ConfirmDelete { target, token: waiting, .. } = self.overlay else { return; };
+                if token != waiting || !self.target_is_current(target) { return; }
+                match entry {
+                    Ok(snapshot) if snapshot.entry.id == target.id => {
+                        self.overlay = Overlay::ConfirmDelete { target, token, snapshot: Some(Arc::new(snapshot)) };
+                    }
+                    _ => {
+                        self.overlay = Overlay::None;
+                        self.status_hint = Some("无法读取待删除条目，请刷新后重试。".into());
+                    }
+                }
                 cx.notify();
             }
             OpReply::Deleted { id, error } => {
@@ -1617,23 +1646,20 @@ impl PanelModel {
             return;
         }
         match &self.overlay {
-            Overlay::ConfirmDelete { entry_id } => {
-                let _ = self.ops_tx.send(OpRequest::Delete { id: *entry_id });
-                self.overlay = Overlay::None;
-                cx.notify();
-            }
+            Overlay::ConfirmDelete { target, token, .. } => self.confirm_delete(*target, *token, cx),
             Overlay::TagManager { input, editing, deleting } => {
-                if self.tag_operation_pending { return; }
+                if self.tag_loading() || self.tag_saving() { return; }
+                let token = self.overlay_token;
                 let request = if let Some(name) = deleting {
                     let Some(expected) = self.global_tag_edit.clone().filter(|edit| edit.name == *name) else { return; };
-                    OpRequest::DeleteTag { expected }
+                    OpRequest::DeleteTag { token, expected }
                 } else {
                     let expected = self.global_tag_edit.clone().filter(|edit| editing.as_ref() == Some(&edit.name));
                     if editing.is_some() && expected.is_none() { return; }
-                    OpRequest::ManageTag { expected, name: input.read(cx).value().to_string() }
+                    OpRequest::ManageTag { token, expected, name: input.read(cx).value().to_string() }
                 };
-                self.tag_operation_pending = self.ops_tx.send(request).is_ok();
-                if !self.tag_operation_pending { self.status_hint = Some("标签操作失败：操作线程已停止".into()); }
+                self.tag_save = self.ops_tx.send(request).is_ok().then_some(token);
+                if self.tag_save.is_none() { self.status_hint = Some("标签操作失败，操作线程已停止。".into()); }
                 cx.notify();
             }
             Overlay::TagEditor { entry_id, expected, tags, input } => {
@@ -1643,9 +1669,11 @@ impl PanelModel {
                     tags.push(new_tag);
                 }
                 let entry_id = *entry_id;
-                if self.tag_operation_pending { return; }
-                self.tag_operation_pending = self.ops_tx.send(OpRequest::SetTags { id: entry_id, expected: expected.clone(), tags }).is_ok();
-                self.status_hint = Some(if self.tag_operation_pending { "正在保存标签…" } else { "保存标签失败，操作线程已停止。" }.into());
+                if self.tag_saving() { return; }
+                let token = self.overlay_token;
+                let request = OpRequest::SetTags { token, id: entry_id, expected: expected.clone(), tags };
+                self.tag_save = self.ops_tx.send(request).is_ok().then_some(token);
+                self.status_hint = Some(if self.tag_save.is_some() { "正在保存标签…" } else { "保存标签失败，操作线程已停止。" }.into());
                 cx.notify();
             }
             Overlay::ConfirmClear => {
@@ -1839,16 +1867,45 @@ impl PanelModel {
     }
 
     pub fn on_pin_selected(&mut self, _: &PinSelectedAct, _w: &mut Window, cx: &mut Context<Self>) {
+        if !self.list_shortcuts_enabled() { return; }
         let Some(entry) = self.selected_entry().cloned() else { return };
         let _ = self.ops_tx.send(OpRequest::Pin { id: entry.id, pinned: !entry.is_pinned });
         cx.notify();
     }
 
     pub fn on_delete_selected(&mut self, _: &DeleteSelectedAct, _w: &mut Window, cx: &mut Context<Self>) {
-        if let Some(id) = self.selected_entry_id() {
-            self.overlay = Overlay::ConfirmDelete { entry_id: id };
+        if !self.list_shortcuts_enabled() { return; }
+        if let Some(target) = self.selected_entry_id().and_then(|id| self.list_target(id)) {
+            self.open_delete_for(target, cx);
+        }
+    }
+
+    pub(crate) fn open_delete_for(&mut self, target: ListTarget, cx: &mut Context<Self>) {
+        if !self.target_is_current(target) { return; }
+        self.overlay_token = self.overlay_token.wrapping_add(1);
+        let token = self.overlay_token;
+        self.overlay = Overlay::ConfirmDelete { target, token, snapshot: None };
+        if self.ops_tx.send(OpRequest::LoadDelete { id: target.id, token }).is_err() {
+            self.overlay = Overlay::None;
+            self.status_hint = Some("无法读取待删除条目，操作线程已停止。".into());
         }
         cx.notify();
+    }
+
+    pub(crate) fn confirm_delete(&mut self, target: ListTarget, token: u64, cx: &mut Context<Self>) {
+        let Overlay::ConfirmDelete { target: active, token: current, snapshot: Some(expected) } = &self.overlay else { return; };
+        if *active != target || *current != token { return; }
+        if !self.target_is_current(target) || expected.entry.id != target.id {
+            self.status_hint = Some("待删除条目已变更，请刷新后重新确认。".into());
+        } else if self.ops_tx.send(OpRequest::DeleteConfirmed { expected: expected.clone() }).is_err() {
+            self.status_hint = Some("无法删除条目，操作线程已停止。".into());
+        }
+        self.overlay = Overlay::None;
+        cx.notify();
+    }
+
+    fn list_shortcuts_enabled(&self) -> bool {
+        matches!(self.overlay, Overlay::None) && self.action_menu.is_none() && !self.tools_open
     }
 
     pub fn open_tag_manager(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -1860,7 +1917,7 @@ impl PanelModel {
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("新建标签，或选择标签重命名"));
         self.overlay_token = self.overlay_token.wrapping_add(1);
         self.global_tag_edit = None;
-        self.tag_operation_pending = false;
+        self.global_tag_load = None;
         self.overlay = Overlay::TagManager { input: input.clone(), editing: None, deleting: None };
         self.activate_for_input(cx);
         input.focus_handle(cx).focus(window, cx);
@@ -1868,16 +1925,25 @@ impl PanelModel {
         cx.notify();
     }
 
+    pub(crate) fn tag_loading(&self) -> bool {
+        self.global_tag_load == Some(self.overlay_token) && matches!(self.overlay, Overlay::TagManager { .. })
+    }
+
+    pub(crate) fn tag_saving(&self) -> bool {
+        self.tag_save == Some(self.overlay_token)
+            && matches!(self.overlay, Overlay::TagManager { .. } | Overlay::TagEditor { .. })
+    }
+
     pub(crate) fn begin_global_tag_edit(&mut self, name: String, deleting: bool, cx: &mut Context<Self>) {
+        if self.tag_saving() { return; }
         let Overlay::TagManager { editing, deleting: pending_delete, .. } = &mut self.overlay else { return; };
         *editing = None;
         *pending_delete = None;
         self.global_tag_edit = None;
         self.overlay_token = self.overlay_token.wrapping_add(1);
-        self.tag_operation_pending = self.ops_tx.send(OpRequest::LoadGlobalTagEdit {
-            name, deleting, token: self.overlay_token,
-        }).is_ok();
-        if !self.tag_operation_pending { self.status_hint = Some("标签操作失败，操作线程已停止。".into()); }
+        let token = self.overlay_token;
+        self.global_tag_load = self.ops_tx.send(OpRequest::LoadGlobalTagEdit { name, deleting, token }).is_ok().then_some(token);
+        if self.global_tag_load.is_none() { self.status_hint = Some("标签操作失败，操作线程已停止。".into()); }
         cx.notify();
     }
 
@@ -1887,6 +1953,7 @@ impl PanelModel {
             cx.notify();
             return;
         }
+        if !self.list_shortcuts_enabled() { return; }
         if let Some(target) = self.selected_entry_id().and_then(|id| self.list_target(id)) {
             self.open_tag_editor_for(target, window, cx);
         }
@@ -1917,6 +1984,7 @@ impl PanelModel {
     }
 
     pub fn on_move_pinned(&mut self, up: bool, cx: &mut Context<Self>) {
+        if !self.list_shortcuts_enabled() { return; }
         let Some(id) = self.selected_entry_id() else { return; };
         self.move_pinned_entry(id, up, cx);
     }
@@ -2066,6 +2134,7 @@ impl PanelModel {
             cx.notify();
             return;
         }
+        if !self.list_shortcuts_enabled() { return; }
         let Some(target) = self.selected_entry_id().and_then(|id| self.list_target(id)) else { return; };
         self.open_detail_for(target, cx);
     }
@@ -2074,7 +2143,7 @@ impl PanelModel {
         if !self.target_is_current(target) { return; }
         self.overlay_token = self.overlay_token.wrapping_add(1);
         let token = self.overlay_token;
-        self.overlay = Overlay::Detail { entry_id: target.id, target, token, loading: true, text: String::new(), snapshot: None };
+        self.overlay = Overlay::Detail { entry_id: target.id, target, token, loading: true, text: String::new(), snapshot: None, image: Default::default() };
         if self.ops_tx.send(OpRequest::Detail { id: target.id, token }).is_err() {
             self.overlay = Overlay::None;
             self.status_hint = Some("无法打开详情，操作线程已停止。".into());
@@ -2408,25 +2477,61 @@ impl PanelModel {
         });
     }
 
-    pub(crate) fn thumbnail(&mut self, entry_index: usize, detail: bool, window: &Window, cx: &mut Context<Self>)
+    pub(crate) fn detail_thumbnail(&mut self, window: &Window, cx: &mut Context<Self>)
+        -> Option<Option<Arc<gpui::RenderImage>>>
+    {
+        let Overlay::Detail { token, image, snapshot: Some(snapshot), .. } = &mut self.overlay else { return None; };
+        match image {
+            crate::thumbnails::DetailImage::Ready(image) => return Some(image.clone()),
+            crate::thumbnails::DetailImage::Pending { .. } => return None,
+            crate::thumbnails::DetailImage::Idle => {}
+        }
+        let token = *token;
+        let snapshot = snapshot.clone();
+        let scale = window.scale_factor();
+        let size = window.viewport_size();
+        let bounds = ((f32::from(size.width) * scale).ceil() as u32,
+                      (f32::from(size.height) * scale).ceil() as u32);
+        let job = crate::thumbnails::DetailJob::default();
+        let cancelled = job.cancelled.clone();
+        *image = crate::thumbnails::DetailImage::Pending { _job: job };
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |this, cx| {
+            let image = executor.spawn(async move {
+                crate::thumbnails::decode_detail(&snapshot, bounds, &cancelled)
+            }).await;
+            let _ = this.update(cx, |this, cx| {
+                if let Overlay::Detail { token: active, image: slot, .. } = &mut this.overlay {
+                    if *active == token {
+                        *slot = crate::thumbnails::DetailImage::Ready(image);
+                        cx.notify();
+                    }
+                }
+            });
+        }).detach();
+        None
+    }
+
+    pub(crate) fn thumbnail(&mut self, entry_index: usize, window: &Window, cx: &mut Context<Self>)
         -> Option<Option<Arc<gpui::RenderImage>>>
     {
         let entry = &self.entries[entry_index];
-        if entry.content.is_empty() || entry.content.starts_with("data:") {
+        if entry.content.is_empty() || entry.content.starts_with("data:")
+            || (entry.is_external && entry.source_app == "云同步")
+        {
             return Some(None);
         }
-        let id = (entry.id, detail);
+        let id = (entry.id, false);
         let scale = window.scale_factor();
         let viewport = window.viewport_size();
         // Round width up so normal live resizing reuses the same image.
         let width = ((f32::from(viewport.width) * scale).ceil() as u32).max(1).next_power_of_two();
-        let height = if detail { f32::from(viewport.height) } else { crate::card_layout::IMAGE_HEIGHT };
-        let height = (height * scale).ceil().max(1.0) as u32;
+        let height = (crate::card_layout::IMAGE_HEIGHT * scale).ceil().max(1.0) as u32;
         if let Some(result) = self.thumbnails.get(id, &entry.content, width, height) {
             return Some(result);
         }
         let key = crate::thumbnails::Key { path: entry.content.clone(), width, height, external: entry.is_external };
-        let public_id = (!detail && entry.id > 0 && entry.is_external && !tiez_core::database::has_sensitive_tag(&entry.tags))
+        let public_id = (entry.id > 0 && entry.is_external && !tiez_core::database::has_sensitive_tag(&entry.tags))
             .then_some(entry.id);
         if self.visible {
             let cancelled = self.thumbnails.begin(id, &key)?;

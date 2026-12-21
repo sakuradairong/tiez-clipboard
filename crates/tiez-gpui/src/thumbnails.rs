@@ -20,6 +20,46 @@ pub(crate) struct Key {
     pub(crate) external: bool,
 }
 
+#[derive(Debug, Default)]
+pub enum DetailImage {
+    #[default]
+    Idle,
+    Pending { _job: DetailJob },
+    Ready(Option<Arc<RenderImage>>),
+}
+
+#[derive(Debug, Default)]
+pub struct DetailJob {
+    pub(crate) cancelled: Arc<AtomicBool>,
+}
+
+impl Drop for DetailJob {
+    fn drop(&mut self) {
+        self.cancelled.store(true, Ordering::Release);
+    }
+}
+
+pub(crate) fn decode_detail(
+    snapshot: &tiez_core::DetailSnapshot, (width, height): (u32, u32), cancelled: &AtomicBool,
+) -> Option<Arc<RenderImage>> {
+    let bounds = Some((width.clamp(1, 4096), height.clamp(1, 4096)));
+    if let Some(file) = snapshot.open_image().ok()? {
+        if file.metadata().ok()?.len() > tiez_core::database::MAX_ENCODED_IMAGE_BYTES as u64 {
+            return None;
+        }
+        return decode_file_with_cancel(file, bounds, cancelled);
+    }
+    let (header, payload) = snapshot.entry.content.split_once(',')?;
+    if !header.starts_with("data:image/") || !header.ends_with(";base64")
+        || payload.len() > tiez_core::database::MAX_ENCODED_IMAGE_BYTES.div_ceil(3) * 4
+    {
+        return None;
+    }
+    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, payload).ok()?;
+    if bytes.len() > tiez_core::database::MAX_ENCODED_IMAGE_BYTES { return None; }
+    decode_reader(std::io::Cursor::new(bytes), bounds, cancelled)
+}
+
 struct Entry {
     key: Key,
     image: Option<Arc<RenderImage>>,
@@ -254,9 +294,12 @@ fn decode_with_cancel(path: &str, bounds: Option<(u32, u32)>, cancelled: &Atomic
 }
 
 fn decode_file_with_cancel(file: std::fs::File, bounds: Option<(u32, u32)>, cancelled: &AtomicBool) -> Option<Arc<RenderImage>> {
+    decode_reader(BufReader::new(CancelReader { file, cancelled }), bounds, cancelled)
+}
+
+fn decode_reader(reader: impl io::BufRead + Seek, bounds: Option<(u32, u32)>, cancelled: &AtomicBool) -> Option<Arc<RenderImage>> {
     check_cancelled(cancelled).ok()?;
-    let reader = CancelReader { file, cancelled };
-    let mut decoder = image::ImageReader::new(BufReader::new(reader)).with_guessed_format().ok()?;
+    let mut decoder = image::ImageReader::new(reader).with_guessed_format().ok()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);

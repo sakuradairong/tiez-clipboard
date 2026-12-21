@@ -146,7 +146,7 @@ fn calc_visual_hash(img: &image::DynamicImage) -> i64 {
     hasher.finish() as i64
 }
 
-pub(crate) const MAX_ENCODED_IMAGE_BYTES: usize = 72 * 1024 * 1024;
+pub const MAX_ENCODED_IMAGE_BYTES: usize = 72 * 1024 * 1024;
 
 pub(crate) fn bounded_image_format(bytes: &[u8]) -> Option<image::ImageFormat> {
     if bytes.len() > MAX_ENCODED_IMAGE_BYTES { return None; }
