@@ -4,6 +4,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::Mutex;
 
 pub struct SettingsState {
+    pub(crate) capture_generation: std::sync::RwLock<u64>,
     pub deduplicate: AtomicBool,
     pub persistent: AtomicBool,
     pub file_server_auto_close: AtomicBool,

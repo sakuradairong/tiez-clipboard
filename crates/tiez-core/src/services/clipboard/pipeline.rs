@@ -21,14 +21,24 @@ pub enum ClipboardData {
 }
 
 pub(super) struct CapturePolicy {
+    pub(super) generation: u64,
+    pub(super) capture_files: bool,
+    pub(super) capture_rich_text: bool,
     persistent: bool,
+    cleanup: String,
+    app_policies: String,
     privacy: Option<(Vec<String>, Vec<String>)>,
 }
 
 impl CapturePolicy {
-    pub(super) fn read(core: &crate::Core) -> Self {
+    pub(super) fn read(core: &crate::Core, generation: u64) -> Self {
         let settings = &core.settings;
         Self {
+            generation,
+            capture_files: settings.capture_files.load(Ordering::Relaxed),
+            capture_rich_text: settings.capture_rich_text.load(Ordering::Relaxed),
+            cleanup: settings.cleanup_rules.lock().unwrap().clone(),
+            app_policies: settings.app_cleanup_policies.lock().unwrap().clone(),
             persistent: settings.persistent.load(Ordering::Relaxed),
             privacy: settings.privacy_protection.load(Ordering::Relaxed).then(|| {
                 let kinds = settings.privacy_protection_kinds.lock().unwrap().clone();
@@ -51,6 +61,9 @@ pub struct PipelineContext {
     pub reuse_session_id: Option<i64>,
     persistent: bool,
     captured_privacy: Option<(Vec<String>, Vec<String>)>,
+    captured_app_policies: Option<String>,
+    current_policy: CapturePolicy,
+    pub(super) stored: bool,
 }
 
 impl PipelineContext {
@@ -60,7 +73,9 @@ impl PipelineContext {
         source_snapshot: Option<ActiveAppInfo>,
     ) -> Self {
         let active_app = source_snapshot.unwrap_or_else(get_clipboard_source_app_info);
-        let persistent = core.settings.persistent.load(Ordering::Relaxed);
+        let generation = *core.settings.capture_generation.read().unwrap();
+        let current_policy = CapturePolicy::read(&core, generation);
+        let persistent = current_policy.persistent;
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -78,13 +93,22 @@ impl PipelineContext {
             reuse_session_id: None,
             persistent,
             captured_privacy: None,
+            captured_app_policies: None,
+            current_policy,
+            stored: false,
         }
+    }
+
+    pub(super) fn apply_current_policy(&mut self, policy: CapturePolicy) {
+        self.persistent = policy.persistent;
+        self.current_policy = policy;
     }
 
     pub(super) fn apply_captured_policy(&mut self, policy: CapturePolicy) {
         // A queued session-only snapshot cannot be promoted by a later toggle.
-        self.persistent &= policy.persistent;
+        self.persistent &= policy.persistent && self.current_policy.generation == policy.generation;
         self.captured_privacy = policy.privacy;
+        self.captured_app_policies = Some(policy.app_policies);
     }
 }
 
@@ -230,16 +254,15 @@ pub struct TransformationStage;
 impl PipelineStage for TransformationStage {
     fn process(&self, ctx: &mut PipelineContext) {
         let entry = ctx.entry.as_mut().unwrap();
-        let settings = &ctx.core.settings;
-
         // Normalize line endings, but preserve meaningful leading/trailing whitespace.
         if entry.content.as_bytes().contains(&b'\r') {
             entry.content = normalize_text_preserving_edge_whitespace(&entry.content);
         }
 
-        let app_cleanup_policies_raw = settings.app_cleanup_policies.lock().unwrap().clone();
-        if !app_cleanup_policies_raw.trim().is_empty() {
-            let app_cleanup_policies = parse_app_cleanup_policies(&app_cleanup_policies_raw);
+        let current = &ctx.current_policy.app_policies;
+        let previous = ctx.captured_app_policies.as_deref().filter(|raw| *raw != current.as_str());
+        for app_policies in previous.into_iter().chain(std::iter::once(current.as_str())) {
+            let app_cleanup_policies = parse_app_cleanup_policies(app_policies);
             for policy in app_cleanup_policies {
                 if !app_cleanup_policy_matches(
                     &policy,
@@ -272,9 +295,9 @@ impl PipelineStage for TransformationStage {
         }
 
         if is_text_type(&entry.content_type) {
-            let cleanup_rules_raw = settings.cleanup_rules.lock().unwrap().clone();
+            let cleanup_rules_raw = &ctx.current_policy.cleanup;
             if !cleanup_rules_raw.trim().is_empty() {
-                let cleanup_rules = parse_cleanup_rules(&cleanup_rules_raw);
+                let cleanup_rules = parse_cleanup_rules(cleanup_rules_raw);
                 if !cleanup_rules.is_empty() {
                     let cleaned = apply_cleanup_rules(&entry.content, &cleanup_rules);
                     if cleaned.trim().is_empty() || cleaned == "__IGNORE_CAPTURE__" {
@@ -287,14 +310,19 @@ impl PipelineStage for TransformationStage {
             }
         }
 
-        // Sensitive Info
         if is_text_type(&entry.content_type) {
-            let current = CapturePolicy::read(&ctx.core).privacy;
+            let current = &ctx.current_policy.privacy;
             let captured = ctx.captured_privacy.as_ref().filter(|old| current.as_ref() != Some(*old));
-            if current.iter().chain(captured).any(|(kinds, rules)| {
-                contains_sensitive_info(&entry.content, kinds, rules)
-            }) {
-                entry.tags.push("sensitive".to_string());
+            if current.is_some() || captured.is_some() {
+                let fields = std::iter::once(entry.content.as_str()).chain(entry.html_content.as_deref());
+                if fields.clone().any(|text| !privacy_scan_complete(text)) {
+                    ctx.persistent = false;
+                }
+                if current.iter().chain(captured).any(|(kinds, rules)| {
+                    fields.clone().any(|text| contains_sensitive_info(text, kinds, rules))
+                }) {
+                    entry.tags.push("sensitive".to_string());
+                }
             }
         }
 
@@ -523,6 +551,7 @@ impl PipelineStage for PersistenceStage {
             let needs_stored_metadata = entry.id > 0 || entry.content_type == "image";
             if let Ok(id) = db_state.repo.save_with_conn(&conn, entry, Some(&data_dir)) {
                 entry.id = id;
+                ctx.stored = true;
                 if needs_stored_metadata && db_state.repo.read_capture_metadata(&conn, entry).is_err() {
                     ctx.core.host.publish(crate::Event::ClipboardChanged);
                 }
@@ -531,6 +560,7 @@ impl PipelineStage for PersistenceStage {
                     .enforce_limit_with_conn(&conn, Some(&data_dir))
                 {
                     for rid in deleted_ids {
+                        crate::services::clipboard::invalidate_capture_dedup();
                         ctx.core.host.publish(crate::Event::ClipboardRemoved(rid));
                         if rid == id { ctx.should_stop = true; }
                     }
@@ -542,6 +572,7 @@ impl PipelineStage for PersistenceStage {
                 // Deduplication can assign an existing positive ID before SQL
                 // fails. Do not publish the rejected update or drop a session copy.
                 ctx.should_stop = true;
+                ctx.core.host.publish(crate::Event::CaptureStatus(Some("剪贴板采集写入失败，当前内容未保存。".into())));
                 eprintln!("[ERROR] Could not store clipboard capture");
             }
         } else {
@@ -581,6 +612,7 @@ impl PipelineStage for PersistenceStage {
 
                 if let Some(updated) = updated_entry {
                     *entry = updated;
+                    ctx.stored = true;
                     return;
                 }
             }
@@ -593,6 +625,7 @@ impl PipelineStage for PersistenceStage {
             let session_history = &ctx.core.session;
             let mut session = session_history.0.lock().unwrap();
             session.push_back(entry.clone());
+            ctx.stored = true;
             if session.len() > 500 {
                 if let Some(removed) = session.pop_front() {
                     ctx.core.host.publish(crate::Event::ClipboardRemoved(removed.id));

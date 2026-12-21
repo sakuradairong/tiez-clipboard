@@ -210,6 +210,7 @@ pub fn delete_clipboard_entry(
     }
     core.host.publish(crate::Event::ClipboardChanged);
     core.host.publish(crate::Event::SyncRequested);
+    crate::services::clipboard::invalidate_capture_dedup();
     Ok(())
 }
 
@@ -225,6 +226,7 @@ pub fn clear_clipboard_history(
     }
     let data_dir = app_data.0.lock().unwrap();
     state.repo.clear(Some(&data_dir)).map_err(AppError::from)?;
+    crate::services::clipboard::invalidate_capture_dedup();
     core.host.publish(crate::Event::ClipboardChanged);
     core.host.publish(crate::Event::SyncRequested);
     Ok(())
