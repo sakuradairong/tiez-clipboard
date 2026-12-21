@@ -32,9 +32,11 @@ pub enum OpRequest {
     Detail { id: i64, token: u64 },
     Pin { id: i64, pinned: bool },
     LoadTagEdit { id: i64, token: u64 },
-    SetTags { id: i64, expected: tiez_core::services::entries::EntryTagRevision, tags: Vec<String> },
+    SetTags { token: u64, id: i64, expected: tiez_core::services::entries::EntryTagRevision, tags: Vec<String> },
     ReorderPins { orders: Vec<(i64, i64)> },
     Delete { id: i64 },
+    LoadDelete { id: i64, token: u64 },
+    DeleteConfirmed { expected: std::sync::Arc<tiez_core::DetailSnapshot> },
     ClearHistory,
     CardThumbnail(crate::thumbnails::DiskRequest),
     /// `get_all_tags_info` + `TagRepository::get_colors` in one reply.
@@ -53,8 +55,8 @@ pub enum OpRequest {
     /// Must run on the Tokio runtime (core sleeps with tokio::time).
     PasteEntry { entry_id: i64, rich: bool, expected: Option<tiez_core::DetailSnapshot>, destination: tiez_core::services::clipboard_ops::PanelPaste },
     LoadGlobalTagEdit { name: String, deleting: bool, token: u64 },
-    ManageTag { expected: Option<tiez_core::services::history::GlobalTagEdit>, name: String },
-    DeleteTag { expected: tiez_core::services::history::GlobalTagEdit },
+    ManageTag { token: u64, expected: Option<tiez_core::services::history::GlobalTagEdit>, name: String },
+    DeleteTag { token: u64, expected: tiez_core::services::history::GlobalTagEdit },
     ResetPreferences,
     Backup { path: String, action: BackupAction },
     /// Stage 3C extension work. UI requests still serialize on this thread.
@@ -90,8 +92,9 @@ pub enum OpReply {
     PinDone { old_id: i64, new_id: i64, pinned: bool, session_conflict: bool, error: Option<String> },
     TagEditLoaded { token: u64, expected: Result<tiez_core::services::entries::EntryTagRevision, String> },
     GlobalTagEditLoaded { token: u64, deleting: bool, expected: Result<tiez_core::services::history::GlobalTagEdit, String> },
-    TagsDone { old_id: i64, new_id: i64, tags: Vec<String>, session_conflict: bool, error: Option<String> },
+    TagsDone { token: u64, old_id: i64, new_id: i64, tags: Vec<String>, session_conflict: bool, error: Option<String> },
     ReorderDone { error: Option<String> },
+    DeleteLoaded { token: u64, entry: Result<tiez_core::DetailSnapshot, String> },
     Deleted { id: i64, error: Option<String> },
     Cleared { error: Option<String> },
     TagsInfoDone {
@@ -104,20 +107,20 @@ pub enum OpReply {
     AppearanceSaved { error: Option<String> },
     Injected { kind: &'static str, error: Option<String> },
     PasteDone { entry_id: i64, rich: bool, error: Option<String> },
-    TagManaged { session_conflict: bool, error: Option<String> },
+    TagManaged { token: u64, session_conflict: bool, error: Option<String> },
     PreferencesReset { error: Option<String> },
     BackupDone { action: BackupAction, result: Result<tiez_core::services::backup::BackupInfo, String> },
     Ext(crate::extensions::Reply),
 }
 
-fn tag_managed(core: &Core, result: Result<bool, String>) -> OpReply {
+fn tag_managed(core: &Core, token: u64, result: Result<bool, String>) -> OpReply {
     match result {
         Ok(session_conflict) => {
             core.host.publish(tiez_core::Event::ClipboardChanged);
             core.host.publish(tiez_core::Event::SyncRequested);
-            OpReply::TagManaged { session_conflict, error: None }
+            OpReply::TagManaged { token, session_conflict, error: None }
         }
-        Err(error) => OpReply::TagManaged { session_conflict: false, error: Some(error) },
+        Err(error) => OpReply::TagManaged { token, session_conflict: false, error: Some(error) },
     }
 }
 
@@ -197,7 +200,7 @@ fn handle(
         OpRequest::LoadGlobalTagEdit { name, deleting, token } => OpReply::GlobalTagEditLoaded {
             token, deleting, expected: tiez_core::services::history::global_tag_edit(&core.db, &core.session, &name).map_err(|err| err.to_string()),
         },
-        OpRequest::ManageTag { expected, name } => {
+        OpRequest::ManageTag { token, expected, name } => {
             let name = name.trim();
             let result = if name.is_empty() || name.chars().any(char::is_control) {
                 Err("标签名不能为空或包含控制字符".into())
@@ -206,9 +209,9 @@ fn handle(
             } else {
                 tiez_core::services::history::create_new_tag(&core.db, name.to_owned()).map(|()| false).map_err(|err| err.to_string())
             };
-            tag_managed(core, result)
+            tag_managed(core, token, result)
         }
-        OpRequest::DeleteTag { expected } => tag_managed(core,
+        OpRequest::DeleteTag { token, expected } => tag_managed(core, token,
             tiez_core::services::history::apply_global_tag_edit(core, &expected, None).map_err(|err| err.to_string())),
         OpRequest::ResetPreferences => {
             // Deliberate allowlist: never clear the settings table, credentials,
@@ -316,13 +319,19 @@ fn handle(
         OpRequest::LoadTagEdit { id, token } => OpReply::TagEditLoaded {
             token, expected: core.entry_tag_revision(id).map_err(|err| err.to_string()),
         },
-        OpRequest::SetTags { id, expected, tags } => match core.set_tags(&expected, tags.clone()) {
-            Ok(result) => OpReply::TagsDone { old_id: id, new_id: result.id, tags, session_conflict: result.session_conflict, error: None },
-            Err(e) => OpReply::TagsDone { old_id: id, new_id: id, tags, session_conflict: false, error: Some(e.to_string()) },
+        OpRequest::SetTags { token, id, expected, tags } => match core.set_tags(&expected, tags.clone()) {
+            Ok(result) => OpReply::TagsDone { token, old_id: id, new_id: result.id, tags, session_conflict: result.session_conflict, error: None },
+            Err(e) => OpReply::TagsDone { token, old_id: id, new_id: id, tags, session_conflict: false, error: Some(e.to_string()) },
         },
         OpRequest::ReorderPins { orders } => match core.reorder_pins(orders) {
             Ok(()) => OpReply::ReorderDone { error: None },
             Err(e) => OpReply::ReorderDone { error: Some(e.to_string()) },
+        },
+        OpRequest::LoadDelete { id, token } => OpReply::DeleteLoaded {
+            token, entry: core.delete_snapshot(id).map_err(|err| err.to_string()),
+        },
+        OpRequest::DeleteConfirmed { expected } => OpReply::Deleted {
+            id: expected.entry.id, error: core.delete_confirmed(&expected).err().map(|err| err.to_string()),
         },
         OpRequest::Delete { id } => match core.delete(id) {
             Ok(()) => OpReply::Deleted { id, error: None },

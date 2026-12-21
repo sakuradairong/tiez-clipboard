@@ -374,7 +374,7 @@ fn render_list(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> impl Int
 fn render_card(model: &mut PanelModel, row: usize, window: &Window, cx: &mut Context<PanelModel>) -> AnyElement {
     let Some(&index) = model.filtered.get(row) else { return div().into_any_element(); };
     let is_image = model.entries[index].content_type == "image";
-    let thumbnail = if is_image { model.thumbnail(index, false, window, cx) } else { None };
+    let thumbnail = if is_image { model.thumbnail(index, window, cx) } else { None };
     let entry = &model.entries[index];
     let theme = cx.theme().clone();
     let selected = row == model.selected && model.selection_ready();
@@ -515,7 +515,7 @@ fn render_menu(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEleme
                 if m.take_menu_target(target) { m.recognize_entry(target.id, cx); } cx.notify();
             })))
             .child(menu_item("menu-delete", "删除条目             Alt+X", theme.accent, cx.listener(move |m, _, _, cx| {
-                if m.take_menu_target(target) { m.overlay = Overlay::ConfirmDelete { entry_id: target.id }; } cx.notify();
+                if m.take_menu_target(target) { m.open_delete_for(target, cx); } cx.notify();
             })));
     }
     div().absolute().inset_0().occlude().bg(theme.background.opacity(0.35))
@@ -583,13 +583,21 @@ fn overlay_backdrop(cx: &Context<PanelModel>) -> Div {
 }
 
 fn render_confirm_delete(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElement {
-    let Overlay::ConfirmDelete { entry_id } = model.overlay else { return div().into_any_element(); };
-    let protected = model.entries.iter().find(|e| e.id == entry_id).is_some_and(|e| e.is_pinned || !e.tags.is_empty());
-    overlay_backdrop(cx).justify_center().p_4().gap_3()
-        .child(div().text_size(px(14.)).child("删除这条记录？"))
+    let Overlay::ConfirmDelete { target, token, snapshot } = &model.overlay else { return div().into_any_element(); };
+    let (target, token) = (*target, *token);
+    let root = overlay_backdrop(cx).justify_center().p_4().gap_3()
+        .child(div().text_size(px(14.)).child(SharedString::from(format!("删除条目 #{}？", target.id))))
+        .child(menu_item("delete-cancel", "取消 · Esc", cx.theme().accent, cx.listener(|m, _, _, cx| { m.overlay = Overlay::None; cx.notify(); })));
+    let Some(snapshot) = snapshot else {
+        return root.child(div().text_size(px(12.)).child("正在核对待删除条目…")).into_any_element();
+    };
+    let entry = &snapshot.entry;
+    let preview: String = entry.preview.chars().take(100).collect();
+    let summary = if preview.trim().is_empty() { type_name(&entry.content_type).to_string() } else { preview };
+    let protected = entry.is_pinned || !entry.tags.is_empty();
+    root.child(div().text_size(px(12.)).truncate().child(SharedString::from(summary)))
         .child(div().text_size(px(12.)).child(if protected { "这条记录已置顶或带标签。确认后将删除记录及其托管附件，无法撤销。" } else { "确认后将删除记录及其托管附件，无法撤销。" }))
-        .child(menu_item("delete-cancel", "取消 · Esc", cx.theme().accent, cx.listener(|m, _, _, cx| { m.overlay = Overlay::None; cx.notify(); })))
-        .child(menu_item("delete-confirm", "确认删除 · Enter", cx.theme().accent, cx.listener(|m, _, w, cx| m.on_paste_selected(&crate::model::PasteSelected, w, cx))))
+        .child(menu_item("delete-confirm", "确认删除 · Enter", cx.theme().accent, cx.listener(move |m, _, _, cx| m.confirm_delete(target, token, cx))))
         .into_any_element()
 }
 
@@ -604,7 +612,8 @@ fn render_tag_manager(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> A
             .child(div().id("tag-manager-title").flex_1().window_control_area(gpui::WindowControlArea::Drag).child("标签管理"))
             .child(icon_button("tag-manager-close", "close", "返回 · Esc", accent, cx.listener(|m, _, _, cx| { m.overlay = Overlay::None; cx.notify(); }))));
     if let Some(hint) = model.status_hint.as_ref().filter(|s| s.contains("失败")) { root = root.child(div().text_size(px(12.)).child(SharedString::from(hint.clone()))); }
-    if model.tag_operation_pending { return root.child(div().text_size(px(12.)).child("正在保存标签…")).into_any_element(); }
+    if model.tag_loading() { return root.child(div().text_size(px(12.)).child("正在读取标签版本…")).into_any_element(); }
+    if model.tag_saving() { return root.child(div().text_size(px(12.)).child("正在保存标签…")).into_any_element(); }
     if let Some(name) = deleting {
         return root.child(div().text_size(px(12.)).child(SharedString::from(format!("删除标签“{name}”也会删除带此标签的全部记录（含置顶记录）及托管附件，无法撤销。"))))
             .child(menu_item("tag-delete-cancel", "取消删除", accent, cx.listener(|m, _, _, cx| { if let Overlay::TagManager { deleting, .. } = &mut m.overlay { *deleting = None; } cx.notify(); })))
@@ -638,18 +647,16 @@ fn render_tag_manager(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> A
 
 fn render_detail_overlay(model: &mut PanelModel, window: &Window, cx: &mut Context<PanelModel>) -> AnyElement {
     let theme = cx.theme().clone();
-    let Overlay::Detail { entry_id, loading, text, snapshot, .. } = &model.overlay else {
+    let Overlay::Detail { loading, text, snapshot, .. } = &model.overlay else {
         return div().into_any_element();
     };
-    let entry_id = *entry_id;
     let loading = *loading;
     let text = SharedString::from(text.clone());
-    let entry_index = model.row_for_entry(entry_id).and_then(|row| model.filtered.get(row).copied());
     let snapshot = snapshot.clone();
     let entry = snapshot.as_ref().map(|snapshot| &snapshot.entry);
     let is_image = entry.as_ref().is_some_and(|e| e.content_type == "image");
     let image_thumb = if is_image {
-        entry_index.and_then(|index| model.thumbnail(index, true, window, cx))
+        model.detail_thumbnail(window, cx)
     } else {
         None
     };

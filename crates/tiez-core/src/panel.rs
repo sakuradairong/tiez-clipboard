@@ -13,10 +13,15 @@ pub struct DetailSnapshot {
     image_identity: Option<u128>,
     // On Windows this read handle excludes replacement and in-place writes
     // for the life of the displayed image and its queued paste action.
-    _image_handle: Option<std::sync::Arc<std::fs::File>>,
+    image_handle: Option<std::sync::Arc<std::fs::File>>,
 }
 
 impl DetailSnapshot {
+    /// Clone the verified source handle; the pathname may now name another file.
+    pub fn open_image(&self) -> std::io::Result<Option<std::fs::File>> {
+        self.image_handle.as_ref().map(|file| file.try_clone()).transpose()
+    }
+
     pub(crate) fn same_revision(&self, other: &Self) -> bool {
         self.entry == other.entry && self.revision == other.revision && self.image_identity == other.image_identity
     }
@@ -74,16 +79,13 @@ impl Core {
             (entries::session_snapshot(&self.session, id)?, None)
         } else {
             let conn = self.db.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
-            let revision = crate::infrastructure::repository::tag_repo::SqliteTagRepository::current_tags(&conn, id)?;
-            let mut entry = self.db.repo.get_entry_by_id_with_conn(&conn, id)?
-                .ok_or_else(|| AppError::Validation("原条目已移除，请刷新历史".into()))?;
-            let (content, _, html) = self.db.repo.get_entry_content_with_html_with_conn(&conn, id)?
-                .ok_or_else(|| AppError::Validation("原条目已移除，请刷新历史".into()))?;
-            entry.content = content;
-            entry.html_content = html;
+            let (entry, revision) = self.persistent_snapshot(&conn, id)?;
             (entry, Some(revision))
         };
         let (image_identity, image_handle) = if entry.is_external && entry.content_type == "image" {
+            if entry.source_app == "云同步" {
+                return Err(AppError::Validation("旧同步图片的文件来源无法确认。".into()));
+            }
             let mut options = std::fs::OpenOptions::new();
             options.read(true);
             #[cfg(windows)]
@@ -101,7 +103,62 @@ impl Core {
         } else {
             (None, None)
         };
-        Ok(DetailSnapshot { entry, revision, image_identity, _image_handle: image_handle })
+        Ok(DetailSnapshot { entry, revision, image_identity, image_handle: image_handle })
+    }
+
+    fn persistent_snapshot(&self, conn: &rusqlite::Connection, id: i64) -> AppResult<(ClipboardEntry, crate::infrastructure::repository::tag_repo::TagRevision)> {
+        use crate::error::AppError;
+        let revision = crate::infrastructure::repository::tag_repo::SqliteTagRepository::current_tags(conn, id)?;
+        let mut entry = self.db.repo.get_entry_by_id_with_conn(conn, id)?
+            .ok_or_else(|| AppError::Validation("原条目已移除，请刷新历史".into()))?;
+        let (content, _, html) = self.db.repo.get_entry_content_with_html_with_conn(conn, id)?
+            .ok_or_else(|| AppError::Validation("原条目已移除，请刷新历史".into()))?;
+        entry.content = content;
+        entry.html_content = html;
+        Ok((entry, revision))
+    }
+
+    /// Delete confirmation needs the row revision without pinning an image file.
+    pub fn delete_snapshot(&self, id: i64) -> AppResult<DetailSnapshot> {
+        use crate::error::AppError;
+        let (entry, revision) = if id < 0 {
+            (entries::session_snapshot(&self.session, id)?, None)
+        } else {
+            let conn = self.db.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
+            let (entry, revision) = self.persistent_snapshot(&conn, id)?;
+            (entry, Some(revision))
+        };
+        Ok(DetailSnapshot { entry, revision, image_identity: None, image_handle: None })
+    }
+
+    pub fn delete_confirmed(&self, expected: &DetailSnapshot) -> AppResult<()> {
+        use crate::error::AppError;
+        let id = expected.entry.id;
+        let changed = || AppError::Validation("待删除条目已变更，请刷新后重新确认。".into());
+        if id < 0 {
+            let mut session = self.session.0.lock().map_err(|err| AppError::Internal(err.to_string()))?;
+            let index = session.iter().position(|entry| entry.id == id && entry == &expected.entry)
+                .ok_or_else(changed)?;
+            session.remove(index);
+        } else {
+            let root = self.data_dir.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.join("attachments");
+            let mut conn = self.db.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let (entry, revision) = self.persistent_snapshot(&tx, id)?;
+            if entry != expected.entry || Some(revision) != expected.revision {
+                return Err(changed());
+            }
+            let paths = self.db.repo.collect_attachment_paths_for_cleanup(
+                &entry.content, entry.html_content.as_deref(), entry.is_external, &root,
+            );
+            self.db.repo.delete_with_conn(&tx, id, None)?;
+            tx.commit()?;
+            self.db.repo.cleanup_unreferenced_attachment_paths_with_conn(&conn, paths, &root);
+        }
+        crate::services::clipboard::invalidate_capture_dedup();
+        self.host.publish(crate::Event::ClipboardRemoved(id));
+        if id > 0 { self.host.publish(crate::Event::SyncRequested); }
+        Ok(())
     }
 
     /// Use the returned ID: pinning or tagging can persist a session-only entry.
