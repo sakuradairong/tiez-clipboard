@@ -33,7 +33,14 @@ pub fn is_sensitive_key(key: &str) -> bool {
 
 pub fn has_sensitive_tag(tags: &[String]) -> bool {
     tags.iter()
-        .any(|t| SENSITIVE_TAGS.iter().any(|s| s.eq_ignore_ascii_case(t)))
+        .any(|tag| SENSITIVE_TAGS.iter().any(|s| s.eq_ignore_ascii_case(tag.trim())))
+}
+
+pub(crate) fn clean_tags(tags: &[String]) -> Vec<String> {
+    let mut seen = std::collections::HashSet::new();
+    tags.iter().map(|tag| tag.trim())
+        .filter(|tag| !tag.is_empty() && seen.insert(tag.to_ascii_lowercase()))
+        .map(str::to_owned).collect()
 }
 
 pub(crate) fn sensitive_tags_sql() -> &'static str {
@@ -42,26 +49,57 @@ pub(crate) fn sensitive_tags_sql() -> &'static str {
         .collect::<Vec<_>>().join(", "))
 }
 
-/// SQL gate for derived caches. `ch` is a raw clipboard_history row.
-/// A malformed tag list fails closed, as does either ciphertext prefix.
-pub(crate) fn public_history_payload_sql() -> &'static str {
-    static PUBLIC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    PUBLIC.get_or_init(|| {
-        let protected = ["content", "preview", "html_content"].map(|column| {
-            format!("COALESCE(ch.{column}, '') NOT LIKE '{ENCRYPT_PREFIX}%' AND COALESCE(ch.{column}, '') NOT LIKE 'enc:%'")
-        }).join(" AND ");
-        let tags = sensitive_tags_sql();
-        let valid_tags = "CASE WHEN json_valid(ch.tags) THEN ch.tags ELSE 'null' END";
-        format!("({protected} AND json_type({valid_tags}) = 'array'
-                  AND NOT EXISTS (
-                      SELECT 1 FROM json_each({valid_tags})
-                      WHERE type != 'text' OR value COLLATE NOCASE IN ({tags})
-                  )
-                  AND NOT EXISTS (
-                      SELECT 1 FROM main.entry_tags WHERE entry_id = ch.id AND tag COLLATE NOCASE IN ({tags})
-                  ))")
+// SQLite's default trim ignores tabs and Unicode whitespace.
+pub(crate) const TAG_WHITESPACE: &str =
+    "char(9,10,11,12,13,32,133,160,5760,8192,8193,8194,8195,8196,8197,8198,8199,8200,8201,8202,8232,8233,8239,8287,12288)";
+const VALID_TAGS: &str = "CASE WHEN json_valid(ch.tags) THEN ch.tags ELSE 'null' END";
+
+/// SQL gates use the alias `ch`. Unreadable or disagreeing copies are protected.
+pub(crate) fn known_history_tags_sql() -> &'static str {
+    static KNOWN: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    KNOWN.get_or_init(|| format!("(json_type({VALID_TAGS}) = 'array'
+        AND NOT EXISTS (
+            SELECT 1 FROM json_each({VALID_TAGS}) AS j
+            WHERE j.type != 'text' OR trim(j.value, {TAG_WHITESPACE}) = ''
+                OR NOT EXISTS (SELECT 1 FROM main.entry_tags AS t WHERE t.entry_id = ch.id
+                    AND trim(t.tag, {TAG_WHITESPACE}) = trim(j.value, {TAG_WHITESPACE}) COLLATE NOCASE)
+        )
+        AND NOT EXISTS (SELECT 1 FROM main.entry_tags AS t WHERE t.entry_id = ch.id
+            AND (typeof(t.tag) != 'text' OR trim(t.tag, {TAG_WHITESPACE}) = '' OR NOT EXISTS (
+                SELECT 1 FROM json_each({VALID_TAGS}) AS j WHERE j.type = 'text'
+                    AND trim(t.tag, {TAG_WHITESPACE}) = trim(j.value, {TAG_WHITESPACE}) COLLATE NOCASE
+            ))
+        ))"))
+}
+
+pub(crate) fn sensitive_history_tags_sql() -> &'static str {
+    static SENSITIVE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    SENSITIVE.get_or_init(|| {
+        let sensitive = sensitive_tags_sql();
+        format!("(EXISTS (SELECT 1 FROM json_each({VALID_TAGS})
+                               WHERE trim(value, {TAG_WHITESPACE}) COLLATE NOCASE IN ({sensitive}))
+             OR EXISTS (SELECT 1 FROM main.entry_tags WHERE entry_id = ch.id
+                               AND trim(tag, {TAG_WHITESPACE}) COLLATE NOCASE IN ({sensitive})))")
     })
 }
+
+pub(crate) const ENCRYPTED_PAYLOAD_SQL: &str =
+    "COALESCE(ch.content LIKE 'dpapi:%' OR ch.content LIKE 'enc:%'
+          OR ch.preview LIKE 'dpapi:%' OR ch.preview LIKE 'enc:%'
+          OR ch.html_content LIKE 'dpapi:%' OR ch.html_content LIKE 'enc:%', 0)";
+
+pub(crate) fn public_history_payload_sql() -> &'static str {
+    static PUBLIC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PUBLIC.get_or_init(|| format!("(NOT {ENCRYPTED_PAYLOAD_SQL} AND COALESCE({}, 0) AND NOT {})",
+        known_history_tags_sql(), sensitive_history_tags_sql()))
+}
+
+/// Retention and clear both preserve any tagged, uncertain or encrypted row.
+pub(crate) const CLEARABLE_HISTORY_SQL: &str = "ch.is_pinned = 0
+    AND ch.tags = '[]' AND NOT EXISTS (SELECT 1 FROM main.entry_tags WHERE entry_id = ch.id)
+    AND NOT COALESCE(ch.content LIKE 'dpapi:%' OR ch.content LIKE 'enc:%'
+          OR ch.preview LIKE 'dpapi:%' OR ch.preview LIKE 'enc:%'
+          OR ch.html_content LIKE 'dpapi:%' OR ch.html_content LIKE 'enc:%', 0)";
 
 pub fn is_text_type(content_type: &str) -> bool {
     matches!(content_type, "text" | "code" | "url" | "rich_text")

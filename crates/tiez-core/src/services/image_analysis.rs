@@ -1,4 +1,4 @@
-use crate::database::{has_sensitive_tag, DbState};
+use crate::database::{public_history_payload_sql, DbState};
 use crate::error::{AppError, AppResult};
 use crate::infrastructure::repository::clipboard_repo::ClipboardRepository;
 use base64::Engine;
@@ -189,9 +189,10 @@ fn read_cached_analysis(
         .map_err(|err| AppError::Database(err.to_string()))?;
     let row = conn
         .query_row(
-            "SELECT ocr_text, qr_codes, language, analyzed_at
-             FROM clipboard_image_analysis
-             WHERE entry_id = ?1 AND content_hash = ?2",
+            &format!("SELECT ia.ocr_text, ia.qr_codes, ia.language, ia.analyzed_at
+             FROM clipboard_image_analysis ia JOIN clipboard_history ch ON ch.id = ia.entry_id
+             WHERE ia.entry_id = ?1 AND ia.content_hash = ?2 AND ch.content_hash = ia.content_hash
+                AND {}", public_history_payload_sql()),
             params![entry_id, content_hash],
             |row| {
                 let qr_json: String = row.get(1)?;
@@ -248,19 +249,14 @@ pub async fn analyze_image_entry(
         return Err(AppError::Validation("只有图片条目可以执行 OCR".to_string()));
     }
 
-    let content_hash = {
-        let conn = state
-            .conn
-            .lock()
-            .map_err(|err| AppError::Database(err.to_string()))?;
+    let (content_hash, public): (i64, bool) = {
+        let conn = state.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
         conn.query_row(
-            "SELECT content_hash FROM clipboard_history WHERE id = ?1",
-            params![id],
-            |row| row.get(0),
+            &format!("SELECT ch.content_hash, {} FROM clipboard_history ch WHERE ch.id = ?1", public_history_payload_sql()),
+            [id], |row| Ok((row.get(0)?, row.get(1)?)),
         )?
     };
-
-    let sensitive = has_sensitive_tag(&entry.tags);
+    let sensitive = !public;
     if !force.unwrap_or(false) && !sensitive {
         if let Some(cached) = read_cached_analysis(&state, id, content_hash)? {
             return Ok(cached);
@@ -309,21 +305,13 @@ fn persist_current_image_analysis(
 ) -> AppResult<bool> {
     // The caller holds the shared connection lock throughout this check and write.
     // A tag edit, deletion or replacement during OCR must not resurrect its index.
-    let current: Option<(String, i64, String)> = conn
-        .query_row(
-            "SELECT content_type, content_hash, tags FROM clipboard_history WHERE id = ?1",
-            [id],
-            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-        )
-        .optional()?;
-    let Some((content_type, current_hash, tags)) = current else {
-        return Ok(false);
-    };
-    let tags: Vec<String> = serde_json::from_str(&tags)
-        .map_err(|err| AppError::Validation(format!("图片标签无效: {err}")))?;
-    if content_type != "image" || current_hash != content_hash || has_sensitive_tag(&tags) {
-        return Ok(false);
-    }
+    let may_persist: bool = conn.query_row(
+        &format!("SELECT EXISTS(SELECT 1 FROM clipboard_history ch
+            WHERE ch.id = ?1 AND ch.content_type = 'image' AND ch.content_hash = ?2
+                AND {})", public_history_payload_sql()),
+        params![id, content_hash], |row| row.get(0),
+    )?;
+    if !may_persist { return Ok(false); }
     conn.execute(
         "INSERT INTO clipboard_image_analysis
                 (entry_id, content_hash, ocr_text, qr_codes, language, analyzed_at)

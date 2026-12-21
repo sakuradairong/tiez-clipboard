@@ -1,4 +1,4 @@
-use crate::database::{has_sensitive_tag, ENCRYPT_PREFIX};
+use crate::database::{clean_tags, has_sensitive_tag, known_history_tags_sql, ENCRYPTED_PAYLOAD_SQL, ENCRYPT_PREFIX};
 use crate::domain::models::ClipboardEntry;
 use crate::infrastructure::encryption;
 use crate::infrastructure::repository::clipboard_repo::SqliteClipboardRepository;
@@ -43,35 +43,52 @@ impl SqliteTagRepository {
         }
     }
 
-    fn refresh_entry_tags_json(conn: &Connection, entry_id: i64) -> Result<(), String> {
-        let mut stmt = conn
-            .prepare("SELECT tag FROM entry_tags WHERE entry_id = ? ORDER BY tag")
-            .map_err(|e| e.to_string())?;
-        let rows = stmt
-            .query_map(params![entry_id], |row| row.get::<_, String>(0))
-            .map_err(|e| e.to_string())?;
+    fn current_tags(conn: &Connection, id: i64) -> Result<(Vec<String>, i64, String, bool), String> {
+        let (tags, updated_at, updated_by, encrypted, known): (Option<String>, i64, String, bool, bool) =
+            conn.query_row(
+                &format!("SELECT ch.tags, ch.sync_updated_at, ch.sync_updated_by, {ENCRYPTED_PAYLOAD_SQL},
+                                 COALESCE({}, 0) FROM clipboard_history ch WHERE ch.id = ?1", known_history_tags_sql()),
+                [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            ).map_err(|err| err.to_string())?;
+        if !known { return Err("Clipboard tag copies disagree or are unreadable".into()); }
+        let tags = serde_json::from_str(tags.as_deref().unwrap_or_default()).map_err(|err| err.to_string())?;
+        Ok((tags, updated_at, updated_by, encrypted))
+    }
 
-        let mut tags: Vec<String> = Vec::new();
-        for row in rows {
-            if let Ok(tag) = row {
-                if !tag.trim().is_empty() {
-                    tags.push(tag);
-                }
-            }
+    fn write_entry_tags(&self, tx: &Connection, id: i64, tags: Vec<String>) -> Result<(), String> {
+        let (old_tags, version, author, encrypted) = Self::current_tags(tx, id)?;
+        let tags = clean_tags(&tags);
+        let sensitive = has_sensitive_tag(&tags);
+        let repo = SqliteClipboardRepository::new(self.conn.clone());
+        if sensitive || encrypted || has_sensitive_tag(&old_tags) {
+            tx.execute("DELETE FROM clipboard_image_analysis WHERE entry_id = ?1", [id])
+                .map_err(|err| err.to_string())?;
+        }
+        if sensitive {
+            repo.encrypt_entry_with_conn(tx, id)?;
+        } else if has_sensitive_tag(&old_tags) {
+            repo.decrypt_entry_with_conn(tx, id)?;
         }
 
-        let tags_json = serde_json::to_string(&tags).unwrap_or_else(|_| "[]".to_string());
-        conn.execute(
-            "UPDATE clipboard_history
-             SET tags = ?1,
-                 sync_updated_at = ?3,
-                 sync_updated_by = COALESCE((SELECT value FROM settings WHERE key = 'app.anon_id'), '')
-             WHERE id = ?2",
-            params![tags_json, entry_id, now_ms()],
-        )
-        .map_err(|e| e.to_string())?;
+        tx.execute("DELETE FROM entry_tags WHERE entry_id = ?1", [id])
+            .map_err(|err| err.to_string())?;
+        let mut insert = tx.prepare_cached("INSERT INTO entry_tags (entry_id, tag) VALUES (?1, ?2)")
+            .map_err(|err| err.to_string())?;
+        for tag in &tags {
+            insert.execute(params![id, tag]).map_err(|err| err.to_string())?;
+        }
+        let json = serde_json::to_string(&tags).map_err(|err| err.to_string())?;
+        let next_version = now_ms().max(version.checked_add(1).ok_or("Clipboard tag version overflow")?);
+        let changed = tx.execute(
+            "UPDATE clipboard_history SET tags = ?1, sync_updated_at = ?3,
+                sync_updated_by = COALESCE((SELECT value FROM settings WHERE key = 'app.anon_id'), '')
+             WHERE id = ?2 AND sync_updated_at = ?4 AND sync_updated_by = ?5",
+            params![json, id, next_version, version, author],
+        ).map_err(|err| err.to_string())?;
+        if changed != 1 { return Err("Clipboard entry changed during the tag edit".into()); }
         Ok(())
     }
+
 }
 
 impl TagRepository for SqliteTagRepository {
@@ -198,66 +215,14 @@ impl TagRepository for SqliteTagRepository {
                 .map_err(|e| e.to_string())?;
             rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
         };
-        let clipboard_repo = SqliteClipboardRepository::new(self.conn.clone());
-
         for id in ids {
-            let old_tags: String = tx
-                .query_row(
-                    "SELECT tags FROM clipboard_history WHERE id = ?",
-                    [id],
-                    |row| row.get(0),
-                )
-                .map_err(|e| e.to_string())?;
-            let old_tags: Vec<String> =
-                serde_json::from_str(&old_tags).map_err(|e| e.to_string())?;
-            tx.execute(
-                "INSERT OR IGNORE INTO entry_tags (entry_id, tag) VALUES (?1, ?2)",
-                params![id, new_name],
-            )
-            .map_err(|e| e.to_string())?;
-            tx.execute(
-                "DELETE FROM entry_tags WHERE entry_id = ? AND tag = ?",
-                params![id, old_name],
-            )
-            .map_err(|e| e.to_string())?;
-            Self::refresh_entry_tags_json(&tx, id)?;
-            let new_tags: String = tx
-                .query_row(
-                    "SELECT tags FROM clipboard_history WHERE id = ?",
-                    [id],
-                    |row| row.get(0),
-                )
-                .map_err(|e| e.to_string())?;
-            let new_tags: Vec<String> =
-                serde_json::from_str(&new_tags).map_err(|e| e.to_string())?;
-            let new_sensitive = has_sensitive_tag(&new_tags);
-            if new_sensitive || has_sensitive_tag(&old_tags) {
-                if new_sensitive {
-                    tx.execute(
-                        "DELETE FROM clipboard_image_analysis WHERE entry_id = ?",
-                        [id],
-                    )
-                    .map_err(|e| e.to_string())?;
-                    clipboard_repo.encrypt_entry_with_conn(&tx, id)?;
-                    #[cfg(all(windows, not(feature = "portable")))]
-                    {
-                        let protected: bool = tx
-                            .query_row(
-                                "SELECT content LIKE 'dpapi:%' AND preview LIKE 'dpapi:%'
-                                    AND (html_content IS NULL OR html_content LIKE 'dpapi:%')
-                             FROM clipboard_history WHERE id = ?",
-                                [id],
-                                |row| row.get(0),
-                            )
-                            .map_err(|e| e.to_string())?;
-                        if !protected {
-                            return Err("Failed to encrypt renamed sensitive entry".to_string());
-                        }
-                    }
-                } else {
-                    clipboard_repo.decrypt_entry_with_conn(&tx, id)?;
+            let (mut tags, _, _, _) = Self::current_tags(&tx, id)?;
+            for tag in &mut tags {
+                if tag.trim().eq_ignore_ascii_case(old_name) {
+                    *tag = new_name.to_owned();
                 }
             }
+            self.write_entry_tags(&tx, id, tags)?;
         }
         tx.commit().map_err(|e| e.to_string())
     }
@@ -314,6 +279,7 @@ impl TagRepository for SqliteTagRepository {
         // are one database unit. Filesystem cleanup is deliberately deferred until
         // after commit so a database rollback never leaves retained rows without files.
         for (id, _, _, _) in &entries {
+            Self::current_tags(&tx, *id)?;
             clipboard_repo.delete_with_conn(&tx, *id, None)?;
         }
         tx.execute("DELETE FROM saved_tags WHERE name = ?", params![name])
@@ -380,42 +346,13 @@ impl TagRepository for SqliteTagRepository {
     }
 
     fn update_entry_tags(&self, id: i64, tags: Vec<String>) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let mut seen: HashSet<String> = HashSet::new();
-        let mut cleaned: Vec<String> = Vec::new();
-        for tag in tags {
-            let t = tag.trim();
-            if t.is_empty() {
-                continue;
-            }
-            let t_owned = t.to_string();
-            if seen.insert(t_owned.clone()) {
-                cleaned.push(t_owned);
-            }
-        }
-
-        conn.execute("DELETE FROM entry_tags WHERE entry_id = ?", params![id])
-            .map_err(|e| e.to_string())?;
-        for tag in &cleaned {
-            conn.execute(
-                "INSERT OR IGNORE INTO entry_tags (entry_id, tag) VALUES (?1, ?2)",
-                params![id, tag],
-            )
-            .map_err(|e| e.to_string())?;
-        }
-
-        let tags_json = serde_json::to_string(&cleaned).unwrap_or_else(|_| "[]".to_string());
-        conn.execute(
-            "UPDATE clipboard_history
-             SET tags = ?1,
-                 sync_updated_at = ?3,
-                 sync_updated_by = COALESCE((SELECT value FROM settings WHERE key = 'app.anon_id'), '')
-             WHERE id = ?2",
-            params![tags_json, id, now_ms()],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
+        let mut conn = self.conn.lock().map_err(|err| err.to_string())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| err.to_string())?;
+        self.write_entry_tags(&tx, id, tags)?;
+        tx.commit().map_err(|err| err.to_string())
     }
+
 }
 
 #[cfg(test)]

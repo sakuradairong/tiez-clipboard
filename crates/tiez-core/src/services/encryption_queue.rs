@@ -1,9 +1,10 @@
+use std::collections::HashMap;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
 
-use crate::database::{has_sensitive_tag, DbState};
+use crate::database::{known_history_tags_sql, sensitive_history_tags_sql, DbState};
 use crate::infrastructure::repository::clipboard_repo::SqliteClipboardRepository;
 use rusqlite::{Connection, OptionalExtension};
 
@@ -30,8 +31,8 @@ enum QueueMessage {
 }
 
 impl EncryptionQueue {
-    pub fn enqueue(&self, job: EncryptionJob) {
-        let _ = self.sender.send(QueueMessage::Job(job));
+    pub fn enqueue(&self, job: EncryptionJob) -> Result<(), String> {
+        self.sender.send(QueueMessage::Job(job)).map_err(|_| "Encryption queue stopped".to_owned())
     }
 
     /// Wait only for jobs enqueued before this FIFO barrier. Never block forever.
@@ -49,31 +50,25 @@ pub fn init_encryption_queue(db_state: Arc<DbState>) -> EncryptionQueue {
 }
 
 fn worker(db_state: Arc<DbState>, rx: Receiver<QueueMessage>) {
-    let mut failure = None;
+    let mut pending = HashMap::<i64, EncryptionJob>::new();
+    let run = |job| {
+        let conn = db_state.conn.lock().map_err(|err| err.to_string())?;
+        apply_current_encryption_job(&db_state.repo, &conn, job)
+    };
     while let Ok(message) = rx.recv() {
         match message {
-            QueueMessage::Barrier(reply) => {
-                // An earlier failed privacy write is never reported as flushed.
-                let _ = reply.send(failure.clone().map_or(Ok(()), Err));
-            }
             QueueMessage::Job(job) => {
-                let conn = match db_state.conn.lock() {
-                    Ok(c) => c,
-                    Err(_) => {
-                        failure = Some("加密队列数据库锁已损坏".into());
-                        continue;
-                    }
-                };
-
-                let result = apply_current_encryption_job(&db_state.repo, &conn, job);
-
-                if let Err(err) = result {
-                    eprintln!("encryption queue job failed (id={}): {}", job.id, err);
-                    failure = Some(err);
+                if run(job).is_err() {
+                    pending.insert(job.id, job);
+                } else {
+                    pending.remove(&job.id);
                 }
-
-                drop(conn);
-                thread::sleep(Duration::from_millis(30));
+            }
+            QueueMessage::Barrier(reply) => {
+                pending.retain(|_, job| run(*job).is_err());
+                let result = if pending.is_empty() { Ok(()) }
+                    else { Err("Unresolved sensitive clipboard writes remain".into()) };
+                let _ = reply.send(result);
             }
         }
     }
@@ -84,25 +79,20 @@ fn apply_current_encryption_job(
     conn: &Connection,
     job: EncryptionJob,
 ) -> Result<(), String> {
-    let tags: Option<String> = conn
-        .query_row(
-            "SELECT tags FROM clipboard_history WHERE id = ?",
-            [job.id],
-            |row| row.get(0),
-        )
-        .optional()
-        .map_err(|err| err.to_string())?;
-    let Some(tags) = tags else {
-        return Ok(());
-    };
-    let tags: Vec<String> = serde_json::from_str(&tags).map_err(|err| err.to_string())?;
-    let sensitive = has_sensitive_tag(&tags);
-    match job.action {
-        EncryptionAction::Encrypt if sensitive => repo.encrypt_entry_with_conn(conn, job.id),
-        EncryptionAction::Decrypt if !sensitive => repo.decrypt_entry_with_conn(conn, job.id),
-        // A later tag edit or global rename has superseded this queued action.
-        _ => Ok(()),
+    // Unprotecting is only permitted by an explicit, versioned tag edit.
+    if matches!(job.action, EncryptionAction::Decrypt) { return Ok(()); }
+    let tx = conn.unchecked_transaction().map_err(|err| err.to_string())?;
+    let state: Option<bool> = tx.query_row(
+        &format!("SELECT NOT COALESCE({}, 0) OR {} FROM clipboard_history ch WHERE ch.id = ?1",
+                 known_history_tags_sql(), sensitive_history_tags_sql()),
+        [job.id], |row| row.get(0),
+    ).optional().map_err(|err| err.to_string())?;
+    if state == Some(true) {
+        tx.execute("DELETE FROM clipboard_image_analysis WHERE entry_id = ?1", [job.id])
+            .map_err(|err| err.to_string())?;
+        repo.encrypt_entry_with_conn(&tx, job.id)?;
     }
+    tx.commit().map_err(|err| err.to_string())
 }
 
 #[cfg(test)]
