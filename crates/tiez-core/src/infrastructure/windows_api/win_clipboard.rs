@@ -502,12 +502,23 @@ unsafe fn write_clipboard<T>(
         }
         write()
     })();
-    if let Some(guard) = guard.filter(|_| result.is_ok()) {
-        guard.written(get_clipboard_sequence_number());
-    }
     let closed = CloseClipboard().map_err(|e| e.to_string());
     let result = result?;
     closed?;
+    if let Some(guard) = guard {
+        use windows::Win32::System::DataExchange::GetClipboardOwner;
+
+        // Closing can publish synthesized formats (for example, text variants).
+        // Use the committed sequence, but reject a clipboard replaced after close.
+        let sequence = get_clipboard_sequence_number();
+        if sequence == 0
+            || GetClipboardOwner().ok() != Some(guard.owner())
+            || get_clipboard_sequence_number() != sequence
+        {
+            return Err("系统剪贴板已变化，未继续粘贴。".into());
+        }
+        guard.written(sequence);
+    }
     Ok(result)
 }
 
