@@ -244,6 +244,7 @@ pub struct PanelModel {
     /// activation observer) and re-pastes are single-flighted.
     pub pasting: bool,
     paste_target: Option<PasteTarget>,
+    editing_panel: bool,
     paste_cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub light: bool,
     pub hotkey_label: String,
@@ -372,8 +373,12 @@ impl PanelModel {
             if window.is_window_active() {
                 this.shared.focused.store(true, std::sync::atomic::Ordering::SeqCst);
             } else {
-                this.shared.focused.store(false, std::sync::atomic::Ordering::SeqCst);
-                if this.visible && !this.pinned_mode && !this.pasting {
+                let was_active = this.shared.focused.swap(false, std::sync::atomic::Ordering::SeqCst);
+                let was_editing = std::mem::take(&mut this.editing_panel);
+                if was_editing && !this.pasting {
+                    this.paste_target = None;
+                }
+                if was_active && this.visible && !this.pinned_mode && !this.pasting {
                     this.hide_panel(cx);
                 }
             }
@@ -401,6 +406,7 @@ impl PanelModel {
             pinned_mode: config.pinned,
             pasting: false,
             paste_target: None,
+            editing_panel: false,
             paste_cancelled: None,
             light: config.light,
             hotkey_label: config.hotkey_label,
@@ -1178,9 +1184,15 @@ impl PanelModel {
             }
             OpReply::PasteDone { entry_id, rich, error } => {
                 self.pasting = false;
-                self.paste_cancelled = None;
+                let dismissed = self.paste_cancelled.take()
+                    .is_some_and(|cancelled| cancelled.load(std::sync::atomic::Ordering::Acquire));
                 match error {
                     None => {
+                        if !dismissed && !self.pinned_mode {
+                            self.hide_panel(cx);
+                            self.selected = 0;
+                            self.scroll.scroll_to(ListOffset::default());
+                        }
                         self.paste_status = Some(if rich {
                             format!("已粘贴富文本条目 #{entry_id}")
                         } else {
@@ -1388,7 +1400,7 @@ impl PanelModel {
     }
 
     pub fn paste_selected(&mut self, rich: bool, _window: &mut Window, cx: &mut Context<Self>) {
-        if self.desktop.quitting || self.desktop.open || self.extensions.lane.is_some()
+        if !self.visible || self.desktop.quitting || self.desktop.open || self.extensions.lane.is_some()
             || self.pin_drag_source.is_some() { return; }
         let Some(entry_id) = self.selected_entry_id() else {
             return;
@@ -1398,22 +1410,29 @@ impl PanelModel {
             return;
         }
         let panel = self.shared.hwnd();
-        let Some(target) = self.paste_target.filter(|target| target.allows_current_focus(panel)) else {
+        let sequence = tiez_core::infrastructure::windows_api::win_clipboard::get_clipboard_sequence_number();
+        self.pasting = true;
+        let Some(target) = self.paste_target.filter(|target| {
+            target.is_foreground() || (self.editing_panel && target.restore_from_panel(panel))
+        }) else {
+            self.pasting = false;
+            self.paste_target = None;
             self.status_hint = Some("目标窗口或输入焦点已改变。请在目标窗口重新唤出面板后粘贴。".into());
             cx.notify();
             return;
         };
+        self.editing_panel = false;
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let destination = tiez_core::services::clipboard_ops::PanelPaste {
-            target, panel, cancelled: cancelled.clone(),
-        };
+        let destination = tiez_core::services::clipboard_ops::PanelPaste::new(
+            target, panel, sequence, cancelled.clone(),
+        );
         if self.ops_tx.send(OpRequest::PasteEntry { entry_id, rich, destination }).is_err() {
+            self.pasting = false;
             self.status_hint = Some("粘贴操作线程已停止。".into());
             cx.notify();
             return;
         }
         self.paste_cancelled = Some(cancelled);
-        self.pasting = true;
         self.paste_status = Some("正在粘贴…".into());
         cx.notify();
     }
@@ -2003,6 +2022,7 @@ impl PanelModel {
         #[cfg(windows)]
         win32::hide_panel_window(win32::HWND(hwnd as *mut _));
         self.paste_target = None;
+        self.editing_panel = false;
         self.shared.focused.store(false, std::sync::atomic::Ordering::SeqCst);
         self.visible = false;
         self.hover_preview_ended(cx);
@@ -2015,10 +2035,12 @@ impl PanelModel {
         if !self.pasting {
             let hwnd = self.shared.hwnd();
             if hwnd != 0 {
-                if self.paste_target.is_some_and(|target| !target.allows_current_focus(hwnd)) {
+                let panel = win32::HWND(hwnd as *mut _);
+                let already_editing = self.editing_panel && win32::panel_is_foreground(panel);
+                if !already_editing && self.paste_target.is_some_and(|target| !target.is_foreground()) {
                     self.paste_target = None;
                 }
-                win32::activate_panel(win32::HWND(hwnd as *mut _));
+                self.editing_panel = win32::activate_panel(panel);
             }
         }
         let _ = cx;

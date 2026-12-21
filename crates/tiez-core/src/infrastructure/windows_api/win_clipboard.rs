@@ -1,4 +1,4 @@
-use windows::Win32::Foundation::HGLOBAL;
+use windows::Win32::Foundation::{GlobalFree, HGLOBAL, HWND};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EmptyClipboard, EnumClipboardFormats, GetClipboardData,
     GetClipboardFormatNameW, OpenClipboard, SetClipboardData,
@@ -471,12 +471,36 @@ pub unsafe fn get_clipboard_files() -> Option<Vec<String>> {
     result
 }
 
-/// Set files to Windows clipboard (CF_HDROP)
-pub unsafe fn set_clipboard_files(paths: Vec<String>) -> Result<(), String> {
-    if OpenClipboard(None).is_err() {
-        return Err("Cannot open clipboard".into());
-    }
+pub(crate) trait ClipboardWrite: Sync {
+    fn owner(&self) -> HWND;
+    fn check(&self) -> Result<(), String>;
+    fn written(&self, sequence: u32);
+}
 
+unsafe fn write_clipboard<T>(
+    guard: Option<&dyn ClipboardWrite>,
+    write: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    OpenClipboard(guard.map(ClipboardWrite::owner)).map_err(|e| e.to_string())?;
+    let result = (|| {
+        if let Some(guard) = guard {
+            guard.check()?;
+        }
+        write()
+    })();
+    if let Some(guard) = guard.filter(|_| result.is_ok()) {
+        guard.written(get_clipboard_sequence_number());
+    }
+    let closed = CloseClipboard().map_err(|e| e.to_string());
+    let result = result?;
+    closed?;
+    Ok(result)
+}
+
+/// Set files to Windows clipboard (CF_HDROP).
+pub(crate) unsafe fn set_clipboard_files(
+    paths: Vec<String>, guard: Option<&dyn ClipboardWrite>,
+) -> Result<(), String> {
     // Prepare payload (Double null terminated list of wide strings)
     let mut buffer: Vec<u16> = Vec::new();
     for path in paths {
@@ -492,11 +516,12 @@ pub unsafe fn set_clipboard_files(paths: Vec<String>) -> Result<(), String> {
     let buffer_size = buffer.len() * 2;
     let total_size = dropfiles_size + buffer_size;
 
+    write_clipboard(guard, || {
     let h_global = GlobalAlloc(GHND, total_size).map_err(|e| e.to_string())?;
 
     let p_mem = GlobalLock(h_global);
     if p_mem.is_null() {
-        let _ = CloseClipboard();
+        let _ = GlobalFree(Some(h_global));
         return Err("GlobalLock failed".into());
     }
 
@@ -513,19 +538,24 @@ pub unsafe fn set_clipboard_files(paths: Vec<String>) -> Result<(), String> {
 
     let _ = GlobalUnlock(h_global);
 
-    let _ = EmptyClipboard();
+    if let Err(error) = guard.map_or(Ok(()), ClipboardWrite::check)
+        .and_then(|_| EmptyClipboard().map_err(|e| e.to_string()))
+    {
+        let _ = GlobalFree(Some(h_global));
+        return Err(error);
+    }
     if SetClipboardData(
         CF_HDROP,
         Some(windows::Win32::Foundation::HANDLE(h_global.0 as _)),
     )
     .is_err()
     {
-        let _ = CloseClipboard();
+        let _ = GlobalFree(Some(h_global));
         return Err("SetClipboardData failed".into());
     }
 
-    let _ = CloseClipboard();
     Ok(())
+    })
 }
 
 pub fn get_clipboard_sequence_number() -> u32 {
@@ -630,18 +660,15 @@ pub unsafe fn get_named_clipboard_formats(
 
 unsafe fn set_clipboard_text_and_html_inner(
     text: &str,
-    cf_html: &str,
+    cf_html: Option<&str>,
     clear_existing: bool,
+    guard: Option<&dyn ClipboardWrite>,
 ) -> Result<(), String> {
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 
-    if OpenClipboard(None).is_err() {
-        return Err("Cannot open clipboard".into());
-    }
-
-    let result = (|| {
+    write_clipboard(guard, || {
         if clear_existing {
-            let _ = EmptyClipboard();
+            EmptyClipboard().map_err(|e| e.to_string())?;
         }
 
         // 1) Set CF_UNICODETEXT
@@ -651,6 +678,7 @@ unsafe fn set_clipboard_text_and_html_inner(
         let h_text = GlobalAlloc(GHND, byte_len).map_err(|e| e.to_string())?;
         let p_text = GlobalLock(h_text);
         if p_text.is_null() {
+            let _ = GlobalFree(Some(h_text));
             return Err("GlobalLock failed".to_string());
         }
         std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, p_text as *mut u8, byte_len);
@@ -661,10 +689,12 @@ unsafe fn set_clipboard_text_and_html_inner(
         )
         .is_err()
         {
+            let _ = GlobalFree(Some(h_text));
             return Err("SetClipboardData (CF_UNICODETEXT) failed".to_string());
         }
 
         // 2) Set CF_HTML
+        let Some(cf_html) = cf_html else { return Ok(()); };
         let format_name = "HTML Format";
         let name_w: Vec<u16> = format_name
             .encode_utf16()
@@ -679,36 +709,46 @@ unsafe fn set_clipboard_text_and_html_inner(
         let h_html = GlobalAlloc(GHND, html_bytes.len() + 1).map_err(|e| e.to_string())?;
         let p_html = GlobalLock(h_html);
         if p_html.is_null() {
+            let _ = GlobalFree(Some(h_html));
             return Err("GlobalLock failed".to_string());
         }
         std::ptr::copy_nonoverlapping(html_bytes.as_ptr(), p_html as *mut u8, html_bytes.len());
         *(p_html.add(html_bytes.len()) as *mut u8) = 0;
         let _ = GlobalUnlock(h_html);
-        let _ = SetClipboardData(
+        if let Err(error) = SetClipboardData(
             format_id,
             Some(windows::Win32::Foundation::HANDLE(h_html.0 as _)),
-        );
+        ) {
+            let _ = GlobalFree(Some(h_html));
+            return Err(error.to_string());
+        }
 
         Ok(())
-    })();
+    })
+}
 
-    let _ = CloseClipboard();
-    result
+pub(crate) unsafe fn set_clipboard_text(text: &str, guard: &dyn ClipboardWrite) -> Result<(), String> {
+    set_clipboard_text_and_html_inner(text, None, true, Some(guard))
 }
 
 /// Set Unicode text and CF_HTML, replacing existing clipboard formats.
-pub unsafe fn set_clipboard_text_and_html(text: &str, cf_html: &str) -> Result<(), String> {
-    set_clipboard_text_and_html_inner(text, cf_html, true)
+pub(crate) unsafe fn set_clipboard_text_and_html(
+    text: &str, cf_html: &str, guard: Option<&dyn ClipboardWrite>,
+) -> Result<(), String> {
+    set_clipboard_text_and_html_inner(text, Some(cf_html), true, guard)
 }
 
 /// Append/override Unicode text and CF_HTML while keeping existing non-text formats (e.g. image/DIB).
-pub unsafe fn append_clipboard_text_and_html(text: &str, cf_html: &str) -> Result<(), String> {
-    set_clipboard_text_and_html_inner(text, cf_html, false)
+pub(crate) unsafe fn append_clipboard_text_and_html(
+    text: &str, cf_html: &str, guard: Option<&dyn ClipboardWrite>,
+) -> Result<(), String> {
+    set_clipboard_text_and_html_inner(text, Some(cf_html), false, guard)
 }
 
 /// Append registered clipboard formats while keeping existing data intact.
-pub unsafe fn append_named_clipboard_formats(
+pub(crate) unsafe fn append_named_clipboard_formats(
     formats: &[NamedClipboardFormat],
+    guard: Option<&dyn ClipboardWrite>,
 ) -> Result<(), String> {
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 
@@ -716,11 +756,7 @@ pub unsafe fn append_named_clipboard_formats(
         return Ok(());
     }
 
-    if OpenClipboard(None).is_err() {
-        return Err("Cannot open clipboard".into());
-    }
-
-    let result = (|| {
+    write_clipboard(guard, || {
         for format in formats {
             if format.name.trim().is_empty() {
                 continue;
@@ -740,10 +776,7 @@ pub unsafe fn append_named_clipboard_formats(
         }
 
         Ok(())
-    })();
-
-    let _ = CloseClipboard();
-    result
+    })
 }
 
 /// Set image (DIB) and optionally a raw format (like GIF) to clipboard in one go
@@ -903,10 +936,11 @@ fn is_animated_webp_clipboard_bytes(data: &[u8]) -> bool {
 /// For animated images: Also sets CF_HDROP with a temp file path (WeChat/QQ need this).
 /// Callers should omit `png_data` when animated bytes are set — many apps prefer PNG and
 /// would otherwise paste a static frame instead of the animation.
-pub unsafe fn set_clipboard_image_with_formats(
+pub(crate) unsafe fn set_clipboard_image_with_formats(
     image: ImageData,
     gif_data: Option<&[u8]>,
     png_data: Option<&[u8]>,
+    guard: Option<&dyn ClipboardWrite>,
 ) -> Result<Option<String>, String> {
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 
@@ -943,12 +977,8 @@ pub unsafe fn set_clipboard_image_with_formats(
         None
     };
 
-    if OpenClipboard(None).is_err() {
-        return Err("Cannot open clipboard".into());
-    }
-
-    let result = (|| {
-        let _ = EmptyClipboard();
+    write_clipboard(guard, || {
+        EmptyClipboard().map_err(|e| e.to_string())?;
 
         // 1. Set CF_HDROP for animated GIF/WebP (WeChat/QQ need a file path)
         if let Some(ref path) = gif_temp_path {
@@ -1103,8 +1133,5 @@ pub unsafe fn set_clipboard_image_with_formats(
         }
 
         Ok(gif_temp_path.clone())
-    })();
-
-    let _ = CloseClipboard();
-    result
+    })
 }

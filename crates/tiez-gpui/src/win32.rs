@@ -767,8 +767,15 @@ pub fn set_click_through(hwnd: HWND, on: bool) {
 
 /// Force-activate the panel window (keyboard/IME can then reach it). Used by
 /// pinned mode when the user clicks the search box.
-pub fn activate_panel(hwnd: HWND) {
-    restore_hwnd_focus(hwnd, false);
+pub fn panel_is_foreground(hwnd: HWND) -> bool {
+    unsafe { GetForegroundWindow() == hwnd }
+}
+
+pub fn activate_panel(hwnd: HWND) -> bool {
+    if !panel_is_foreground(hwnd) {
+        let _ = unsafe { SetForegroundWindow(hwnd) };
+    }
+    panel_is_foreground(hwnd)
 }
 
 /// Used by `Host::disable_panel_focus`: give focus back to the last external
