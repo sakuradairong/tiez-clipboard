@@ -1,10 +1,8 @@
 use crate::app_state::{AppDataDir, SessionHistory};
-use crate::database::{self, has_sensitive_tag, DbState};
+use crate::database::{self, clean_tags, DbState};
 use crate::error::{AppError, AppResult};
 use crate::infrastructure::repository::clipboard_repo::ClipboardRepository;
 use crate::infrastructure::repository::tag_repo::TagRepository;
-use crate::services::encryption_queue::{EncryptionAction, EncryptionJob};
-use serde_json;
 
 fn truncate_chars_with_suffix(text: &str, max_chars: usize, suffix: &str) -> String {
     if text.chars().count() <= max_chars {
@@ -29,50 +27,58 @@ pub fn toggle_clipboard_pin(
     id: i64,
     is_pinned: bool,
 ) -> AppResult<i64> {
-    let mut real_id = id;
-    let mut entry_to_save = None;
-
-    {
-        let mut session_items = session.0.lock().unwrap();
-        if let Some(item) = session_items.iter_mut().find(|i| i.id == id) {
-            item.is_pinned = is_pinned;
-            if id < 0 && is_pinned {
-                entry_to_save = Some(item.clone());
-            }
-        }
+    if id > 0 {
+        let conn = state.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
+        state.repo.toggle_pin_with_conn(&conn, id, is_pinned)?;
+        drop(conn);
+        core.host.publish(crate::Event::ClipboardChanged);
+        core.host.publish(crate::Event::SyncRequested);
+        return Ok(id);
     }
 
-    let conn = state.conn.lock().unwrap();
-
-    if let Some(entry) = entry_to_save {
-        let data_dir = app_data_dir.0.lock().unwrap().clone();
-        if let Ok(new_id) = state.repo.save_with_conn(&conn, &entry, Some(&data_dir)) {
-            real_id = new_id;
-            if let Ok(deleted_ids) = state.repo.enforce_limit_with_conn(&conn, Some(&data_dir)) {
-                for deleted_id in deleted_ids {
-                    core.host
-                        .publish(crate::Event::ClipboardRemoved(deleted_id));
-                }
-            }
-            {
-                let mut session_items = session.0.lock().unwrap();
-                if let Some(item) = session_items.iter_mut().find(|i| i.id == id) {
-                    item.id = new_id;
-                }
-            }
-        }
+    if !is_pinned {
+        let mut items = session.0.lock().map_err(|err| AppError::Internal(err.to_string()))?;
+        let item = items.iter_mut().find(|item| item.id == id)
+            .ok_or_else(|| AppError::Validation("Session clipboard entry is missing".into()))?;
+        item.is_pinned = false;
+        drop(items);
+        core.host.publish(crate::Event::ClipboardChanged);
+        return Ok(id);
     }
 
-    if real_id > 0 {
-        state
-            .repo
-            .toggle_pin_with_conn(&conn, real_id, is_pinned)
-            .map_err(AppError::from)?;
+    let original = session_snapshot(session, id)?;
+    let data_dir = app_data_dir.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.clone();
+    let new_id = {
+        let mut conn = state.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+        let new_id = state.repo.save_with_conn(&tx, &original, Some(&data_dir))?;
+        state.repo.toggle_pin_with_conn(&tx, new_id, true)?;
+        tx.commit()?;
+        new_id
+    };
+    let replaced = remove_confirmed_session_copy(session, &original)?;
+    if replaced {
+        core.host.publish(crate::Event::ClipboardRemoved(id));
     }
-    drop(conn);
     core.host.publish(crate::Event::ClipboardChanged);
     core.host.publish(crate::Event::SyncRequested);
-    Ok(real_id)
+    Ok(if replaced { new_id } else { id })
+}
+
+fn session_snapshot(session: &SessionHistory, id: i64) -> AppResult<database::ClipboardEntry> {
+    session.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.iter()
+        .find(|item| item.id == id).cloned()
+        .ok_or_else(|| AppError::Validation("Session clipboard entry is missing".into()))
+}
+
+fn remove_confirmed_session_copy(session: &SessionHistory, original: &database::ClipboardEntry) -> AppResult<bool> {
+    let mut items = session.0.lock().map_err(|err| AppError::Internal(err.to_string()))?;
+    if let Some(index) = items.iter().position(|item| item.id == original.id && item == original) {
+        items.remove(index);
+        Ok(true)
+    } else {
+        Ok(false)
+    }
 }
 
 pub fn update_tags(
@@ -83,65 +89,22 @@ pub fn update_tags(
     id: i64,
     tags: Vec<String>,
 ) -> AppResult<i64> {
+    let tags = clean_tags(&tags);
     if id < 0 {
-        let mut session_items = session.0.lock().unwrap();
-        if let Some(index) = session_items.iter().position(|item| item.id == id) {
-            let mut item = session_items[index].clone();
-            item.tags = tags.clone();
-
-            let data_dir = app_data_dir.0.lock().unwrap().clone();
-            let new_id = state.repo.save(&item, Some(&data_dir))?;
-
-            session_items[index].id = new_id;
-            session_items[index].tags = tags;
-            core.host.publish(crate::Event::SyncRequested);
-            return Ok(new_id);
+        let original = session_snapshot(session, id)?;
+        let mut item = original.clone();
+        item.tags = tags;
+        let data_dir = app_data_dir.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.clone();
+        let new_id = state.repo.save(&item, Some(&data_dir))?;
+        let replaced = remove_confirmed_session_copy(session, &original)?;
+        if replaced {
+            core.host.publish(crate::Event::ClipboardRemoved(id));
         }
-        return Err(AppError::Validation("Item not found".to_string()));
+        core.host.publish(crate::Event::ClipboardChanged);
+        core.host.publish(crate::Event::SyncRequested);
+        return Ok(if replaced { new_id } else { id });
     }
-
-    let old_sensitive = {
-        let conn = state.conn.lock().unwrap();
-        let tags_json: Option<String> = conn
-            .query_row(
-                "SELECT tags FROM clipboard_history WHERE id = ?",
-                [id],
-                |row| row.get(0),
-            )
-            .ok();
-        let prev_tags: Vec<String> = tags_json
-            .as_deref()
-            .and_then(|s| serde_json::from_str::<Vec<String>>(s).ok())
-            .unwrap_or_default();
-        has_sensitive_tag(&prev_tags)
-    };
-
-    let new_sensitive = has_sensitive_tag(&tags);
-    state
-        .tag_repo
-        .update_entry_tags(id, tags)
-        .map_err(AppError::from)?;
-    if old_sensitive != new_sensitive {
-        if new_sensitive {
-            // OCR text is intentionally stored as plaintext for fast local search.
-            // Remove any existing index before the entry becomes sensitive.
-            let conn = state
-                .conn
-                .lock()
-                .map_err(|err| AppError::Database(err.to_string()))?;
-            conn.execute(
-                "DELETE FROM clipboard_image_analysis WHERE entry_id = ?1",
-                [id],
-            )?;
-        }
-        let queue = &core.encryption;
-        let action = if new_sensitive {
-            EncryptionAction::Encrypt
-        } else {
-            EncryptionAction::Decrypt
-        };
-        queue.enqueue(EncryptionJob { id, action });
-    }
+    state.tag_repo.update_entry_tags(id, tags).map_err(AppError::from)?;
     core.host.publish(crate::Event::SyncRequested);
     Ok(id)
 }

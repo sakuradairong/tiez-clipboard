@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-#[derive(Debug, Serialize, Deserialize, Clone)]
+#[derive(Debug, Serialize, Deserialize, Clone, PartialEq, Eq)]
 pub struct ClipboardEntry {
     pub id: i64,
     pub content_type: String, // 'text', 'image', 'code', 'file', 'video'
