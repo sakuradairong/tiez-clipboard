@@ -71,6 +71,12 @@ foreach ($variant in @('baseline', 'optimized')) {
     $desktop = Join-Path $src 'desktop/mod.rs'
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'harness.rs') -Destination (Join-Path $src 'performance_harness.rs')
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'isolated-desktop.rs') -Destination (Join-Path $src 'desktop/isolated_performance.rs')
+    if ([IO.File]::ReadAllText($desktop).Contains('recovering: Option<u64>')) {
+        Replace-Source (Join-Path $src 'desktop/isolated_performance.rs') 'previously_paused: false,' @'
+previously_paused: false,
+        recovering: None,
+'@
+    }
     $core = Join-Path $checkout 'crates/tiez-core/src'
     Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'capture-timing.rs') -Destination (Join-Path $core 'performance_capture_timing.rs')
     [IO.File]::AppendAllText((Join-Path $core 'lib.rs'), "`npub mod performance_capture_timing;`n")
