@@ -3,6 +3,10 @@ use crate::database::{calc_text_hash, uses_text_content_hash, ENCRYPT_PREFIX};
 use crate::infrastructure::encryption;
 use rusqlite::{params, Connection, Result};
 
+pub(super) const ENCRYPTED_HISTORY_CANDIDATE: &str =
+    "(content LIKE 'dpapi:%' OR preview LIKE 'dpapi:%' OR html_content LIKE 'dpapi:%')";
+pub(super) const PRUNABLE_HISTORY: &str = "is_pinned = 0 AND (tags = '[]' OR tags IS NULL)";
+
 pub fn run_migrations(conn: &Connection) -> Result<()> {
     conn.execute(
         "CREATE TABLE IF NOT EXISTS schema_migrations (
@@ -407,6 +411,18 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
                 ON clipboard_relay_receipts (expires_at);",
         )?;
         conn.execute("INSERT INTO schema_migrations (version) VALUES (15)", [])?;
+    }
+
+    // Store only sort keys. The predicates also cover legacy ciphertext
+    // without a normalized sensitive tag and legacy NULL tag lists.
+    if current_version < 16 {
+        conn.execute_batch(&format!(
+            "CREATE INDEX IF NOT EXISTS idx_clipboard_history_encrypted
+                ON clipboard_history (timestamp DESC, id DESC) WHERE {ENCRYPTED_HISTORY_CANDIDATE};
+             CREATE INDEX IF NOT EXISTS idx_clipboard_history_prunable
+                ON clipboard_history (timestamp ASC, id ASC) WHERE {PRUNABLE_HISTORY};"
+        ))?;
+        conn.execute("INSERT INTO schema_migrations (version) VALUES (16)", [])?;
     }
 
     Ok(())

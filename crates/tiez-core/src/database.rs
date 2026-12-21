@@ -141,6 +141,11 @@ pub fn init_db(path: &str) -> Result<Connection> {
         PRAGMA auto_vacuum = FULL;
     ",
     )?;
+    if path != ":memory:" {
+        // History scans and exact-match compatibility probes can reuse
+        // database pages without rereading them through the Windows VFS.
+        conn.pragma_update(None, "cache_size", -12_288)?;
+    }
 
     // Run migrations
     crate::infrastructure::repository::migrations::run_migrations(&conn)?;

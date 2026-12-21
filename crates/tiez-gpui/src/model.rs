@@ -654,12 +654,13 @@ impl PanelModel {
             OpRequest::TagItems { tag: tag.clone(), epoch }
         } else if self.category == Category::Pinned {
             // Pinned rows are few; load a generous prefix and filter locally.
-            OpRequest::LoadHistory { limit: 1000, offset: 0, content_type: None, epoch }
+            OpRequest::LoadHistory { limit: 1000, offset: 0, content_type: None, anchor: None, epoch }
         } else {
             OpRequest::LoadHistory {
                 limit: self.loaded_db_rows.max(self.page_size).saturating_add(1),
                 offset: 0,
                 content_type: self.category.content_type(),
+                anchor: None,
                 epoch,
             }
         };
@@ -787,15 +788,17 @@ impl PanelModel {
             && row.saturating_add(5) >= self.filtered.len() {
             let offset = self.loaded_db_rows;
             self.loaded_db_rows = offset.saturating_add(self.page_size);
-            self.history_anchor = self.entries.iter().rfind(|entry| entry.id > 0).map(|entry| entry.id);
-            if self.history_prefix_clean && offset > 1 && self.history_anchor.is_some() {
+            let anchor = self.entries.iter().rfind(|entry| entry.id > 0)
+                .map(|entry| (i32::from(entry.is_pinned), entry.pinned_order, entry.timestamp, entry.id));
+            self.history_anchor = anchor.map(|(_, _, _, id)| id);
+            if self.history_prefix_clean && offset > 1 && anchor.is_some() {
                 self.loading = true;
                 self.requested_category = self.category.clone();
                 self.history_changed_during_load = false;
                 self.request_epoch += 1;
                 let _ = self.ops_tx.send(OpRequest::LoadHistory {
                     limit: self.page_size.saturating_add(2), offset: offset - 1,
-                    content_type: self.category.content_type(), epoch: self.request_epoch,
+                    content_type: self.category.content_type(), anchor, epoch: self.request_epoch,
                 });
             } else {
                 self.request_list();
