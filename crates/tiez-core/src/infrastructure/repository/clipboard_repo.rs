@@ -866,15 +866,25 @@ impl SqliteClipboardRepository {
         entry: &ClipboardEntry,
         data_dir: Option<&std::path::Path>,
     ) -> Result<i64, String> {
-        use std::borrow::Cow;
-        let mut final_content = Cow::Borrowed(entry.content.as_str());
-        let mut final_is_external = entry.is_external;
-
         let calculated_hash = if entry.content_type == "image" {
             calc_image_hash(&entry.content).unwrap_or(0)
         } else {
             calc_text_hash(&entry.content) as i64
         };
+
+        self.save_with_verified_hash(conn, entry, data_dir, calculated_hash)
+    }
+
+    pub(crate) fn save_with_verified_hash(
+        &self,
+        conn: &Connection,
+        entry: &ClipboardEntry,
+        data_dir: Option<&std::path::Path>,
+        calculated_hash: i64,
+    ) -> Result<i64, String> {
+        use std::borrow::Cow;
+        let mut final_content = Cow::Borrowed(entry.content.as_str());
+        let mut final_is_external = entry.is_external;
 
         let mut cleaned_tags = clean_tags(&entry.tags);
         let mut was_protected = false;

@@ -136,7 +136,14 @@ pub fn encode_for_sync(core: &Core) -> Option<String> {
     let paths = list_favorites(&data_dir, &parse_paths(&raw));
     let encoded = paths
         .iter()
-        .filter_map(|path| file_to_data_url(Path::new(path)).ok())
+        .filter_map(|path| {
+            let root = data_dir.join("emoji_favorites");
+            let resource = tiez_core::services::local_image_resource::read_managed_image(
+                Path::new(path), &[root], MAX_FAVORITE_BYTES,
+            )?;
+            let payload = base64::engine::general_purpose::STANDARD.encode(resource.bytes);
+            Some(format!("data:{};base64,{payload}", resource.mime))
+        })
         .collect::<Vec<_>>();
     if encoded.is_empty() {
         None
@@ -152,6 +159,7 @@ pub fn payload_hash(payload: &str) -> i64 {
 }
 
 pub fn merge_remote(core: &Core, raw: &str) -> Result<(), String> {
+    if raw.len() > 24 * 1024 * 1024 { return Err("表情同步数据超过大小限制。".into()); }
     let items: Vec<String> = serde_json::from_str(raw).map_err(|e| format!("表情同步数据无效: {e}"))?;
     let data_dir = data_dir(core);
     let mut paths = current_paths(core, &data_dir);
@@ -172,15 +180,18 @@ pub fn merge_remote(core: &Core, raw: &str) -> Result<(), String> {
 }
 
 fn materialize_one(data_dir: &Path, item: &str) -> Result<Option<String>, String> {
-    if !item.starts_with("data:") {
-        let path = Path::new(item);
-        return Ok(path.is_file().then(|| item.to_string()));
-    }
-    let (mime, bytes) = decode_data_url(item)?;
-    if bytes.is_empty() || bytes.len() > MAX_FAVORITE_BYTES {
+    let Some((header, payload)) = item.split_once(',') else { return Ok(None); };
+    let Some(mime) = header.strip_prefix("data:").and_then(|header| header.strip_suffix(";base64")) else {
+        return Ok(None);
+    };
+    let Some(ext) = mime_ext(mime) else { return Ok(None); };
+    if payload.len() > MAX_FAVORITE_BYTES.div_ceil(3) * 4
+        || tiez_core::database::sync_inline_image_hash(item).is_none()
+    {
         return Ok(None);
     }
-    let ext = mime_ext(mime).ok_or_else(|| format!("不支持的表情类型: {mime}"))?;
+    let (_, bytes) = decode_data_url(item)?;
+    if bytes.len() > MAX_FAVORITE_BYTES { return Ok(None); }
     Ok(Some(save_bytes(data_dir, &bytes, ext)?))
 }
 

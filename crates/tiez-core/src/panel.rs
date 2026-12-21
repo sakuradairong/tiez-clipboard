@@ -189,6 +189,11 @@ impl Core {
         history::delete_clipboard_entry(self, &self.db, &self.session, &self.data_dir, id)
     }
 
+    /// Returns the canonical hash and whether a new row was inserted.
+    pub fn import_sync_entry(&self, kind: &str, content: &str, html: Option<&str>, tags: &[String]) -> AppResult<Option<(i64, bool)>> {
+        crate::services::clipboard::import_sync_entry(self, kind, content, html, tags)
+    }
+
     pub fn delete_from_sync(&self, kind: &str, hash: i64, deleted_at: i64) -> AppResult<bool> {
         let directory = self.data_dir.0.lock().map_err(|err| crate::error::AppError::Internal(err.to_string()))?.clone();
         let removed = self.db.repo.delete_for_sync(kind, hash, deleted_at, &directory)?;

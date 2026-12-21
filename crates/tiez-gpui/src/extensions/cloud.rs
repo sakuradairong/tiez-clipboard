@@ -6,11 +6,8 @@
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
-use tiez_core::database::has_sensitive_tag;
 use tiez_core::infrastructure::repository::settings_repo::SettingsRepository;
-use tiez_core::services::clipboard::ClipboardData;
 use tiez_core::Core;
 
 use super::cloud_protocol::{self, Item};
@@ -300,9 +297,9 @@ fn normalize_base(raw: &str) -> String {
     if trimmed.is_empty() { DEFAULT_BASE.into() } else { trimmed.into() }
 }
 
-pub fn apply_items(core: &Core, items: &[Item], prefs: &Prefs) -> (usize, u64) {
+pub fn apply_items(core: &Core, items: &mut [Item], prefs: &Prefs) -> Result<(usize, u64), String> {
     if items.is_empty() {
-        return (0, 0);
+        return Ok((0, 0));
     }
     let generation = APPLY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     APPLYING.store(true, Ordering::SeqCst);
@@ -328,57 +325,13 @@ pub fn apply_items(core: &Core, items: &[Item], prefs: &Prefs) -> (usize, u64) {
             }
             continue;
         }
-        if item.content.trim().is_empty() {
-            continue;
-        }
-        let tags = item.tags.clone();
-        if has_sensitive_tag(&tags) {
-            continue;
-        }
-        if item.content_hash != 0 && find_id(core, &item.content_type, item.content_hash).is_some() {
-            cloud_protocol::record_digest(core, item);
-            continue;
-        }
-        if tiez_core::infrastructure::repository::clipboard_repo::ClipboardRepository::get_entry_by_content(
-            &core.db.repo,
-            &item.content,
-            Some(&item.content_type),
-        )
-        .ok()
-        .flatten()
-        .is_some()
-        {
-            cloud_protocol::record_digest(core, item);
-            continue;
-        }
-        let data = match item.content_type.as_str() {
-            "rich_text" => ClipboardData::RichText {
-                text: item.content.clone(),
-                html: item.html_content.clone().unwrap_or_default(),
-            },
-            "image" if item.content.starts_with("data:image/") => ClipboardData::Image { data_url: item.content.clone() },
-            "file" | "video" => ClipboardData::Files(item.content.lines().map(str::to_string).filter(|line| !line.trim().is_empty()).collect()),
-            "image" => ClipboardData::Files(vec![item.content.clone()]),
-            _ => ClipboardData::Text(item.content.clone()),
-        };
-        tiez_core::services::clipboard::process_new_entry(core, data, Some("云同步".into()), None);
+        let Some((hash, inserted)) = core.import_sync_entry(
+            &item.content_type, &item.content, item.html_content.as_deref(), &item.tags,
+        ).map_err(|err| err.to_string())? else { continue; };
+        item.content_hash = hash;
+        item.hash_version = 2;
         cloud_protocol::record_digest(core, item);
-        applied += 1;
+        applied += usize::from(inserted);
     }
-    (applied, generation)
-}
-
-fn find_id(core: &Core, content_type: &str, hash: i64) -> Option<i64> {
-    if hash == 0 {
-        return None;
-    }
-    let conn = core.db.conn.lock().ok()?;
-    conn.query_row(
-        "SELECT id FROM clipboard_history WHERE content_type = ?1 AND content_hash = ?2 ORDER BY id DESC LIMIT 1",
-        rusqlite::params![content_type, hash],
-        |row| row.get(0),
-    )
-    .optional()
-    .ok()
-    .flatten()
+    Ok((applied, generation))
 }

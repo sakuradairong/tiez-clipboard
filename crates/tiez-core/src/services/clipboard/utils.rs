@@ -931,6 +931,25 @@ pub fn attach_rich_image_fallback(html: &str, payload: &str) -> String {
     out
 }
 
+/// Private clipboard markers can contain machine-local paths or opaque formats.
+pub(crate) fn strip_sync_rich_markers(mut html: &str) -> String {
+    let mut clean = String::with_capacity(html.len());
+    while let Some(start) = html.find("<!--") {
+        clean.push_str(&html[..start]);
+        let comment = &html[start..];
+        let private = comment.starts_with(RICH_IMAGE_FALLBACK_PREFIX)
+            || comment.starts_with(RICH_NAMED_FORMATS_PREFIX);
+        let Some(end) = comment.find("-->") else {
+            if !private { clean.push_str(comment); }
+            return clean;
+        };
+        if !private { clean.push_str(&comment[..end + 3]); }
+        html = &comment[end + 3..];
+    }
+    clean.push_str(html);
+    clean
+}
+
 pub fn split_rich_html_and_image_fallback(html: &str) -> (String, Option<String>) {
     if let Some(start) = html.rfind(RICH_IMAGE_FALLBACK_PREFIX) {
         let marker_start = start + RICH_IMAGE_FALLBACK_PREFIX.len();

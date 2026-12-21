@@ -178,6 +178,23 @@ pub(crate) fn decode_image_payload(encoded: &str) -> Option<Vec<u8>> {
     (bytes.len() <= MAX_ENCODED_IMAGE_BYTES).then_some(bytes)
 }
 
+/// Validate protocol image bytes without interpreting the payload as a path.
+pub fn sync_inline_image_hash(data_url: &str) -> Option<i64> {
+    let (header, _) = data_url.split_once(',')?;
+    let mime = header.strip_prefix("data:")?.strip_suffix(";base64")?;
+    let expected = match mime {
+        "image/png" => image::ImageFormat::Png,
+        "image/jpeg" => image::ImageFormat::Jpeg,
+        "image/gif" => image::ImageFormat::Gif,
+        "image/webp" => image::ImageFormat::WebP,
+        "image/bmp" => image::ImageFormat::Bmp,
+        _ => return None,
+    };
+    let bytes = decode_image_payload(data_url)?;
+    if image::guess_format(&bytes).ok()? != expected { return None; }
+    Some(calc_visual_hash(&decode_bounded_image(&bytes)?))
+}
+
 pub fn calc_image_hash_from_bytes(bytes: &[u8]) -> Option<i64> {
     if let Some(img) = decode_bounded_image(bytes) {
         return Some(calc_visual_hash(&img));
