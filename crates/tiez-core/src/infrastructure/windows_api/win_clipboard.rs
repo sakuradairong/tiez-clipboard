@@ -156,14 +156,13 @@ impl Drop for LockedClipboardBuffer {
 }
 
 pub(crate) fn read_bounded_text() -> Result<Option<String>, ()> {
-    unsafe { read_text_locked(&OpenClipboardGuard::read().ok_or(())?) }
+    unsafe { read_text_locked(&OpenClipboardGuard::read().ok_or(())?, 4 * 1024 * 1024) }
 }
 
-unsafe fn read_text_locked(clipboard: &OpenClipboardGuard) -> Result<Option<String>, ()> {
+unsafe fn read_text_locked(clipboard: &OpenClipboardGuard, max_bytes: usize) -> Result<Option<String>, ()> {
     use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
-    const MAX_UTF16_BYTES: usize = 4 * 1024 * 1024;
     if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() { return Ok(None); }
-    let memory = LockedClipboardBuffer::read(CF_UNICODETEXT, MAX_UTF16_BYTES, clipboard).ok_or(())?;
+    let memory = LockedClipboardBuffer::read(CF_UNICODETEXT, max_bytes, clipboard).ok_or(())?;
     let bytes = memory.bytes();
     let end = bytes.chunks_exact(2).position(|unit| unit == [0, 0]).ok_or(())?;
     let units: Vec<_> = bytes[..end * 2].chunks_exact(2)
@@ -362,14 +361,12 @@ const CF_HDROP: u32 = 15;
 
 /// Read a bounded DROPFILES list. Reject an incomplete double terminator.
 pub unsafe fn get_clipboard_files() -> Option<Vec<String>> {
-    get_files_locked(&OpenClipboardGuard::read()?)
+    get_files_locked(&OpenClipboardGuard::read()?, 512, 1024 * 1024)
 }
 
-unsafe fn get_files_locked(clipboard: &OpenClipboardGuard) -> Option<Vec<String>> {
-    const MAX_FILES: usize = 512;
+unsafe fn get_files_locked(clipboard: &OpenClipboardGuard, max_files: usize, max_bytes: usize) -> Option<Vec<String>> {
     const MAX_PATH_UNITS: usize = 32_767;
-    const MAX_LIST_BYTES: usize = 1024 * 1024;
-    let locked = LockedClipboardBuffer::read(CF_HDROP, MAX_LIST_BYTES, clipboard)?;
+    let locked = LockedClipboardBuffer::read(CF_HDROP, max_bytes, clipboard)?;
     let bytes = locked.bytes();
     let offset = read_u32_le(bytes, 0)? as usize;
     let wide = read_u32_le(bytes, 16)? != 0;
@@ -380,7 +377,7 @@ unsafe fn get_files_locked(clipboard: &OpenClipboardGuard) -> Option<Vec<String>
         let path = if wide {
             let end = remaining.chunks_exact(2).position(|unit| unit == [0, 0])?;
             if end == 0 { break; }
-            if end > MAX_PATH_UNITS || files.len() == MAX_FILES { return None; }
+            if end > MAX_PATH_UNITS || files.len() == max_files { return None; }
             let units: Vec<_> = remaining[..end * 2].chunks_exact(2)
                 .map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect();
             remaining = &remaining[(end + 1) * 2..];
@@ -388,7 +385,7 @@ unsafe fn get_files_locked(clipboard: &OpenClipboardGuard) -> Option<Vec<String>
         } else {
             let end = remaining.iter().position(|&byte| byte == 0)?;
             if end == 0 { break; }
-            if end > MAX_PATH_UNITS || files.len() == MAX_FILES { return None; }
+            if end > MAX_PATH_UNITS || files.len() == max_files { return None; }
             use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MB_ERR_INVALID_CHARS};
             let ansi = &remaining[..end];
             let count = usize::try_from(MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, ansi, None)).ok()?;
@@ -632,10 +629,9 @@ pub(crate) fn start_animation_cleanup() {
     });
 }
 
-fn reap_animations(unreferenced: &mut std::collections::HashMap<std::path::PathBuf, std::time::Instant>) {
+fn reap_animations(unreferenced: &mut std::collections::HashMap<std::path::PathBuf, (u32, std::time::Instant)>) {
     use std::collections::HashSet;
     use std::path::Path;
-    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
     let Ok(root) = animation_directory().and_then(|path| crate::managed_file::directory(&path)) else { return; };
     let Ok(entries) = std::fs::read_dir(&root) else { return; };
     let markers: Vec<_> = entries.filter_map(Result::ok).filter_map(|entry| {
@@ -651,54 +647,88 @@ fn reap_animations(unreferenced: &mut std::collections::HashMap<std::path::PathB
         unreferenced.clear();
         return;
     }
-    unsafe {
-        let Some(clipboard) = OpenClipboardGuard::read() else { unreferenced.clear(); return; };
-        let paths: Option<HashSet<_>> = if IsClipboardFormatAvailable(CF_HDROP).is_ok() {
-            get_files_locked(&clipboard).and_then(|files| files.into_iter()
-                .map(|file| Path::new(&file).canonicalize().ok()).collect())
+    let Some(snapshot) = animation_clipboard_snapshot() else { unreferenced.clear(); return; };
+    let (sequence, files, text, named) = snapshot;
+    let basenames: HashSet<_> = files.iter().filter_map(|file| {
+        Path::new(file).file_name()?.to_str().map(str::to_ascii_lowercase)
+    }).collect();
+    let paths = files.iter().map(|file| {
+        let path = Path::new(file);
+        if path.parent() == Some(root.as_path()) {
+            Some(path.to_owned())
         } else {
-            Some(HashSet::new())
+            let handle = crate::services::clipboard::open_local_capture_file(path)?;
+            crate::managed_file::opened_path(&handle).ok()
+        }
+    }).collect::<Option<HashSet<_>>>();
+    let Some(paths) = paths else { unreferenced.clear(); return; };
+    let text = text.map(|text| text.to_ascii_lowercase());
+    let now = std::time::Instant::now();
+    let mut removals = 0;
+    for (path, marker) in markers {
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue; };
+        let utf16: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+        let mentioned = text.as_ref().is_some_and(|text| text.contains(name))
+            || named.iter().any(|format| {
+                format.windows(name.len()).any(|part| part.eq_ignore_ascii_case(name.as_bytes()))
+                    || format.windows(utf16.len()).any(|part| part.eq_ignore_ascii_case(&utf16))
+            });
+        if mentioned || basenames.contains(name) || paths.contains(&path) {
+            unreferenced.remove(&path);
+            continue;
+        }
+        let sample = unreferenced.entry(path.clone()).or_insert((sequence, now));
+        if sample.0 != sequence { *sample = (sequence, now); }
+        if removals >= 8 || now.duration_since(sample.1) < std::time::Duration::from_secs(120) { continue; }
+        if get_clipboard_sequence_number() != sequence {
+            unreferenced.clear();
+            return;
+        }
+        removals += 1;
+        let removed = match crate::managed_file::remove(&root, &path) {
+            Ok(()) => true,
+            Err(err) => err.kind() == std::io::ErrorKind::NotFound,
         };
-        let (Some(paths), Ok(text)) = (paths, read_text_locked(&clipboard)) else { unreferenced.clear(); return; };
-        let text = text.map(|text| text.to_ascii_lowercase());
-        use windows::core::w;
-        use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+        if removed && crate::managed_file::remove(&root, &marker).is_ok() {
+            unreferenced.remove(&path);
+        }
+    }
+}
+
+type AnimationClipboardSnapshot = (u32, Vec<String>, Option<String>, Vec<Vec<u8>>);
+
+fn animation_clipboard_snapshot() -> Option<AnimationClipboardSnapshot> {
+    use windows::core::w;
+    use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
+    const MAX_PATHS: usize = 64;
+    const MAX_FILE_LIST: usize = 128 * 1024;
+    const MAX_TEXT: usize = 256 * 1024;
+    const MAX_NAMED_TOTAL: usize = 512 * 1024;
+    unsafe {
+        // Register the four known reference formats before taking the lock.
+        let formats = [w!("HTML Format"), w!("Rich Text Format"), w!("FileName"), w!("FileNameW")]
+            .map(|name| RegisterClipboardFormatW(name));
+        if formats.contains(&0) { return None; }
+        let clipboard = OpenClipboardGuard::read()?;
+        let before = get_clipboard_sequence_number();
+        if before == 0 { return None; }
+        let files = if IsClipboardFormatAvailable(CF_HDROP).is_ok() {
+            get_files_locked(&clipboard, MAX_PATHS, MAX_FILE_LIST)?
+        } else {
+            Vec::new()
+        };
+        let text = read_text_locked(&clipboard, MAX_TEXT).ok()?;
         let mut named = Vec::new();
-        for name in [w!("HTML Format"), w!("Rich Text Format"), w!("FileName"), w!("FileNameW")] {
-            let format = RegisterClipboardFormatW(name);
-            if format == 0 { unreferenced.clear(); return; }
+        let mut remaining = MAX_NAMED_TOTAL;
+        for format in formats {
             if IsClipboardFormatAvailable(format).is_ok() {
-                let Some(locked) = LockedClipboardBuffer::read(format, MAX_NAMED_BYTES, &clipboard)
-                    else { unreferenced.clear(); return; };
-                named.push(locked);
+                let locked = LockedClipboardBuffer::read(format, remaining, &clipboard)?;
+                let bytes = locked.bytes().to_vec();
+                remaining -= bytes.len();
+                named.push(bytes);
             }
         }
-        let now = std::time::Instant::now();
-        // Work on a small number of owned files while holding the clipboard.
-        let mut removals = 0;
-        for (path, marker) in markers {
-            let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue; };
-            let utf16: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
-            let mentioned = text.as_ref().is_some_and(|text| text.contains(name))
-                || named.iter().any(|format| {
-                    format.bytes().windows(name.len()).any(|part| part.eq_ignore_ascii_case(name.as_bytes()))
-                        || format.bytes().windows(utf16.len()).any(|part| part.eq_ignore_ascii_case(&utf16))
-                });
-            if mentioned || paths.contains(&path) {
-                unreferenced.remove(&path);
-                continue;
-            }
-            let since = *unreferenced.entry(path.clone()).or_insert(now);
-            if removals >= 8 || now.duration_since(since) < std::time::Duration::from_secs(120) { continue; }
-            removals += 1;
-            let removed = match crate::managed_file::remove(&root, &path) {
-                Ok(()) => true,
-                Err(err) => err.kind() == std::io::ErrorKind::NotFound,
-            };
-            if removed && crate::managed_file::remove(&root, &marker).is_ok() {
-                unreferenced.remove(&path);
-            }
-        }
+        (get_clipboard_sequence_number() == before).then_some((before, files, text, named))
     }
 }
 
