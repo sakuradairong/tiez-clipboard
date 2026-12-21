@@ -291,6 +291,10 @@ unsafe fn integration_thread(
         }
     }
     if ok { let _ = UnregisterHotKey(None, HOTKEY_ID_TOGGLE); }
+    let _ = tx.try_send(crate::UiMsg::Win(crate::WinEvent::HotkeyReady {
+        label: REGISTERED_LABEL.get().cloned().unwrap_or_else(|| FALLBACK_HOTKEY_STR.to_owned()),
+        ok: false,
+    }));
 }
 
 // ---------------------------------------------------------------------------
@@ -452,6 +456,8 @@ pub fn drag_input_held() -> bool {
 pub const PANEL_RESIZE_BORDER: f32 = 4.;
 pub const PANEL_MIN_WIDTH: f32 = 320.;
 pub const PANEL_MIN_HEIGHT: f32 = 360.;
+pub const PANEL_MAX_WIDTH: f32 = 900.;
+pub const PANEL_MAX_HEIGHT: f32 = 1200.;
 
 #[derive(Clone, Copy)]
 enum PanelDrag {
@@ -552,19 +558,21 @@ fn passive_resize_rect(hwnd: HWND, hit: u32, start: POINT,
     use windows::Win32::UI::WindowsAndMessaging::*;
     let min_width = panel_dpi_pixels(hwnd, PANEL_MIN_WIDTH);
     let min_height = panel_dpi_pixels(hwnd, PANEL_MIN_HEIGHT);
+    let max_width = panel_dpi_pixels(hwnd, PANEL_MAX_WIDTH);
+    let max_height = panel_dpi_pixels(hwnd, PANEL_MAX_HEIGHT);
     let dx = cursor.x - start.x;
     let dy = cursor.y - start.y;
     if matches!(hit, HTLEFT | HTTOPLEFT | HTBOTTOMLEFT) {
-        rect.left = (rect.left + dx).min(rect.right - min_width);
+        rect.left = (rect.left + dx).clamp(rect.right - max_width, rect.right - min_width);
     }
     if matches!(hit, HTRIGHT | HTTOPRIGHT | HTBOTTOMRIGHT) {
-        rect.right = (rect.right + dx).max(rect.left + min_width);
+        rect.right = (rect.right + dx).clamp(rect.left + min_width, rect.left + max_width);
     }
     if matches!(hit, HTTOP | HTTOPLEFT | HTTOPRIGHT) {
-        rect.top = (rect.top + dy).min(rect.bottom - min_height);
+        rect.top = (rect.top + dy).clamp(rect.bottom - max_height, rect.bottom - min_height);
     }
     if matches!(hit, HTBOTTOM | HTBOTTOMLEFT | HTBOTTOMRIGHT) {
-        rect.bottom = (rect.bottom + dy).max(rect.top + min_height);
+        rect.bottom = (rect.bottom + dy).clamp(rect.top + min_height, rect.top + max_height);
     }
     rect
 }
@@ -665,6 +673,8 @@ unsafe extern "system" fn panel_frame_proc(
                 let info = &mut *(lparam.0 as *mut MINMAXINFO);
                 info.ptMinTrackSize.x = panel_dpi_pixels(hwnd, PANEL_MIN_WIDTH);
                 info.ptMinTrackSize.y = panel_dpi_pixels(hwnd, PANEL_MIN_HEIGHT);
+                info.ptMaxTrackSize.x = panel_dpi_pixels(hwnd, PANEL_MAX_WIDTH);
+                info.ptMaxTrackSize.y = panel_dpi_pixels(hwnd, PANEL_MAX_HEIGHT);
                 return result;
             }
             WM_NCHITTEST => {

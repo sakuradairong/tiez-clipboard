@@ -168,9 +168,10 @@ impl Category {
 pub enum Overlay {
     None,
     /// Full-text / full-image preview for one entry.
-    Detail { entry_id: i64, loading: bool, text: String },
+    Detail { entry_id: i64, target: ListTarget, token: u64, loading: bool, text: String, snapshot: Option<Arc<tiez_core::DetailSnapshot>> },
     /// Tag editor for one entry: toggled existing tags + a free-input field.
-    TagEditor { entry_id: i64, tags: Vec<String>, input: Entity<InputState> },
+    TagEditorLoading { target: ListTarget, token: u64 },
+    TagEditor { entry_id: i64, expected: tiez_core::services::entries::EntryTagRevision, tags: Vec<String>, input: Entity<InputState> },
     /// Clear-history confirmation (Enter = confirm, Esc = cancel).
     ConfirmClear,
     ConfirmDelete { entry_id: i64 },
@@ -226,6 +227,12 @@ struct ListRevision {
     selected_id: Option<i64>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ListTarget {
+    pub id: i64,
+    epoch: u64,
+}
+
 pub struct PanelModel {
     pub desktop: crate::desktop::State,
     pub entries: Vec<ClipboardEntry>,
@@ -246,6 +253,7 @@ pub struct PanelModel {
     pub tags_info: HashMap<String, i32>,
     pub tag_colors: HashMap<String, String>,
     pub tag_operation_pending: bool,
+    global_tag_edit: Option<tiez_core::services::history::GlobalTagEdit>,
     pub shared: Arc<HostShared>,
     pub visible: bool,
     pub pinned_mode: bool,
@@ -260,6 +268,8 @@ pub struct PanelModel {
     pub data_dir: String,
     pub paste_status: Option<String>,
     pub status_hint: Option<String>,
+    pub capture_status: Option<String>,
+    pub search_incomplete: bool,
     pub width: f32,
     pub height: f32,
     pub page_size: i32,
@@ -305,7 +315,8 @@ pub struct PanelModel {
     pub settings_page: Option<Entity<settings::SettingsModel>>,
     pub settings_open: bool,
     pub tools_open: bool,
-    pub action_menu: Option<i64>,
+    pub action_menu: Option<ListTarget>,
+    overlay_token: u64,
     pub pinned_collapsed: bool,
     pub extensions_from_settings: bool,
     pub pin_drag_source: Option<i64>,
@@ -412,6 +423,7 @@ impl PanelModel {
             overlay: Overlay::None,
             category_scroll: gpui::ScrollHandle::new(),
             tag_operation_pending: false,
+            global_tag_edit: None,
             tags_info: HashMap::new(),
             tag_colors: HashMap::new(),
             shared,
@@ -426,6 +438,8 @@ impl PanelModel {
             data_dir: config.data_dir,
             paste_status: None,
             status_hint: desktop_startup_hint,
+            capture_status: None,
+            search_incomplete: false,
             width: config.width,
             height: config.height,
             page_size: 100,
@@ -459,6 +473,7 @@ impl PanelModel {
             settings_open: false,
             tools_open: false,
             action_menu: None,
+            overlay_token: 0,
             pinned_collapsed: false,
             extensions_from_settings: false,
             pin_drag_source: None, pin_drop_target: None,
@@ -538,10 +553,12 @@ impl PanelModel {
         match event {
             E::ClipboardUpdated(entry) => {
                 self.counters.clipboard_updated += 1;
+                self.invalidate_changed_target(entry.id);
                 self.upsert_entry(entry, cx);
             }
             E::ClipboardRemoved(id) => {
                 self.counters.clipboard_removed += 1;
+                self.invalidate_changed_target(id);
                 self.remove_entry(id, cx);
             }
             E::ClipboardChanged => {
@@ -552,7 +569,7 @@ impl PanelModel {
                 self.request_list();
             }
             E::CaptureStatus(status) => {
-                if status.is_some() { self.status_hint = status; }
+                self.capture_status = status;
                 cx.notify();
             }
             E::SettingsChanged { appearance } => {
@@ -572,6 +589,7 @@ impl PanelModel {
                 self.counters.queue_item_pasted = Some(id);
             }
             E::PlaySound(_) => {}
+            E::PasteNotice(message) => { self.status_hint = Some(message); cx.notify(); }
             E::SyncRequested => {
                 // Remote apply publishes this too. The guard stays set until the
                 // UI applies the sync reply, which is queued after those events.
@@ -631,6 +649,7 @@ impl PanelModel {
                 }
             }
             WinEvent::PanelHidden => {
+                self.invalidate_list_actions();
                 // Core-initiated hide (paste flow): mirror the state so the
                 // next hotkey toggle shows instead of hides.
                 self.visible = false;
@@ -691,6 +710,8 @@ impl PanelModel {
 
     /// Request the view's data source from the ops worker.
     pub fn request_list(&mut self) {
+        self.search_incomplete = false;
+        self.invalidate_list_actions();
         self.history_prefix_clean = false;
         let displayed = self.displayed_list.take();
         if self.loading {
@@ -739,6 +760,44 @@ impl PanelModel {
             self.loading = false;
             self.requested_list = None;
             self.status_hint = Some("列表加载失败，操作线程已停止。".into());
+        }
+    }
+
+    fn invalidate_list_actions(&mut self) {
+        self.action_menu = None;
+        if matches!(self.overlay, Overlay::Detail { .. }) {
+            self.overlay = Overlay::None;
+            if let Some(cancelled) = &self.paste_cancelled {
+                cancelled.store(true, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    pub(crate) fn list_target(&self, id: i64) -> Option<ListTarget> {
+        let list = self.displayed_list.as_ref().filter(|list| self.list_matches(list))?;
+        self.row_for_entry(id)?;
+        Some(ListTarget { id, epoch: list.epoch })
+    }
+
+    pub(crate) fn target_is_current(&self, target: ListTarget) -> bool {
+        self.list_target(target.id) == Some(target)
+    }
+
+    pub(crate) fn open_entry_menu(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.action_menu = self.list_target(id);
+        self.tools_open = false;
+        cx.notify();
+    }
+
+    pub(crate) fn take_menu_target(&mut self, action: ListTarget) -> bool {
+        self.action_menu.take() == Some(action) && self.target_is_current(action)
+    }
+
+    fn invalidate_changed_target(&mut self, id: i64) {
+        if self.action_menu.is_some_and(|target| target.id == id)
+            || matches!(self.overlay, Overlay::Detail { entry_id, .. } if entry_id == id)
+        {
+            self.invalidate_list_actions();
         }
     }
 
@@ -890,10 +949,16 @@ impl PanelModel {
                 self.loading = true;
                 self.history_changed_during_load = false;
                 self.request_epoch += 1;
-                let _ = self.ops_tx.send(OpRequest::LoadHistory {
+                if self.ops_tx.send(OpRequest::LoadHistory {
                     limit: self.page_size.saturating_add(2), offset: offset - 1,
                     content_type: self.category.content_type(), anchor, epoch: self.request_epoch,
-                });
+                }).is_err() {
+                    self.loading = false;
+                    self.loaded_db_rows = offset;
+                    self.history_anchor = None;
+                    self.has_more = false;
+                    self.status_hint = Some("无法加载下一页，操作线程已停止。".into());
+                }
             } else {
                 self.request_list();
             }
@@ -1025,17 +1090,54 @@ impl PanelModel {
         // snapshots, saves, content fetches) from the same single bridge.
         self.forward_op_reply(&reply, cx);
         match reply {
-            OpReply::TagManaged { error } => {
-                self.tag_operation_pending = false;
-                if error.is_none() {
-                    if let Overlay::TagManager { input, editing, deleting } = &mut self.overlay {
-                        *editing = None; *deleting = None;
-                        input.update(cx, |s, cx| s.set_value("", window, cx));
+            OpReply::TagEditLoaded { token, expected } => {
+                let Overlay::TagEditorLoading { target, token: waiting } = self.overlay else { return; };
+                if token != waiting { return; }
+                self.overlay = Overlay::None;
+                if !self.target_is_current(target) { cx.notify(); return; }
+                match expected {
+                    Ok(expected) => {
+                        let input = cx.new(|cx| InputState::new(window, cx).placeholder("新标签名，回车应用"));
+                        self.overlay = Overlay::TagEditor {
+                            entry_id: target.id, tags: expected.tags().to_vec(), expected, input: input.clone(),
+                        };
+                        self.activate_for_input(cx);
+                        input.focus_handle(cx).focus(window, cx);
                     }
+                    Err(error) => self.status_hint = Some(format!("无法打开标签编辑器，{error}")),
+                }
+                cx.notify();
+            }
+            OpReply::GlobalTagEditLoaded { token, deleting: confirm_delete, expected } => {
+                if token != self.overlay_token { return; }
+                let Overlay::TagManager { input, editing, deleting } = &mut self.overlay else { return; };
+                self.tag_operation_pending = false;
+                match expected {
+                    Ok(expected) => {
+                        if confirm_delete {
+                            *deleting = Some(expected.name.clone());
+                        } else {
+                            *editing = Some(expected.name.clone());
+                            input.update(cx, |state, cx| state.set_value(expected.name.clone(), window, cx));
+                        }
+                        self.global_tag_edit = Some(expected);
+                    }
+                    Err(error) => self.status_hint = Some(format!("读取全局标签失败，{error}")),
+                }
+                cx.notify();
+            }
+            OpReply::TagManaged { session_conflict, error } => {
+                self.tag_operation_pending = false;
+                self.global_tag_edit = None;
+                if let Overlay::TagManager { input, editing, deleting } = &mut self.overlay {
+                    *editing = None;
+                    *deleting = None;
+                    if error.is_none() { input.update(cx, |s, cx| s.set_value("", window, cx)); }
                 }
                 self.status_hint = error.map(|e| format!("标签操作失败: {e}"));
                 let _ = self.ops_tx.send(OpRequest::TagsInfo);
                 self.request_list();
+                if session_conflict { self.status_hint = Some("数据库标签已更新，变更后的会话记录已保留".into()); }
                 cx.notify();
             }
             OpReply::PreferencesReset { error } => {
@@ -1095,7 +1197,7 @@ impl PanelModel {
                     self.append_history(entries, keep, cx);
                 }
             }
-            OpReply::SearchDone { entries, term, tag_only, epoch, error } => {
+            OpReply::SearchDone { entries, term, tag_only, epoch, error, incomplete } => {
                 if epoch != self.request_epoch {
                     return; // stale
                 }
@@ -1110,6 +1212,7 @@ impl PanelModel {
                     return; // stale (category changed mid-flight)
                 }
                 let keep = self.displayed_list.as_ref().and_then(|list| list.selected_id);
+                self.search_incomplete = incomplete;
                 self.entries_ordered = false;
                 self.apply_entries(entries, keep, cx);
             }
@@ -1133,27 +1236,40 @@ impl PanelModel {
                 self.entries_ordered = false;
                 self.apply_entries(entries, keep, cx);
             }
-            OpReply::ContentDone { id, text, error } => {
-                if let Overlay::Detail { entry_id, .. } = &self.overlay {
-                    if *entry_id == id {
-                        let text = if let Some(e) = error {
-                            format!("读取全文失败: {e}")
+            OpReply::ContentDone { .. } => {}
+            OpReply::DetailDone { token, entry } => {
+                let Overlay::Detail { token: expected, target, .. } = &self.overlay else { return; };
+                if token != *expected || !self.target_is_current(*target) { return; }
+                let target = *target;
+                match entry {
+                    Ok(snapshot) if snapshot.entry.id == target.id => {
+                        let entry = &snapshot.entry;
+                        let text = if entry.content_type == "rich_text" {
+                            tiez_core::services::clipboard::derive_rich_text_content(&entry.content, entry.html_content.as_deref())
                         } else {
-                            text
+                            entry.content.clone()
                         };
-                        self.overlay = Overlay::Detail { entry_id: id, loading: false, text };
-                        cx.notify();
+                        self.overlay = Overlay::Detail { entry_id: target.id, target, token, loading: false, text, snapshot: Some(Arc::new(snapshot)) };
+                    }
+                    _ => {
+                        self.overlay = Overlay::None;
+                        self.status_hint = Some("无法读取详情，请刷新后重试。".into());
                     }
                 }
+                cx.notify();
             }
-            OpReply::PinDone { old_id, new_id, pinned: _, error } => {
+            OpReply::PinDone { old_id, new_id, pinned: _, session_conflict, error } => {
                 if let Some(e) = error {
                     self.status_hint = Some(format!("置顶失败: {e}"));
                     cx.notify();
                     return;
                 }
+                if session_conflict {
+                    self.status_hint = Some(format!("会话条目已更改。已保存置顶条目 #{new_id}，会话条目已保留。"));
+                    cx.notify();
+                }
                 // Session rows persist to a new positive ID: track it.
-                if new_id != old_id {
+                if new_id != old_id && !session_conflict {
                     if let Some(row) = self.row_positions.remove(&old_id) { self.row_positions.insert(new_id, row); }
                     for row in &mut self.list_rows { if row.id == old_id { row.id = new_id; } }
                     if let Some(focus) = self.row_focus.remove(&old_id) { self.row_focus.insert(new_id, focus); }
@@ -1165,22 +1281,21 @@ impl PanelModel {
                             *entry_id = new_id;
                         }
                     }
-                    if let Overlay::Detail { entry_id, .. } = &mut self.overlay {
-                        if *entry_id == old_id {
-                            *entry_id = new_id;
-                        }
-                    }
+
                 }
                 self.request_list();
             }
-            OpReply::TagsDone { old_id, new_id, tags: _, error } => {
+            OpReply::TagsDone { old_id, new_id, tags: _, session_conflict, error } => {
+                self.tag_operation_pending = false;
                 if let Some(e) = error {
-                    self.status_hint = Some(format!("保存标签失败: {e}"));
+                    self.status_hint = Some(format!("保存标签失败，{e}"));
+                    self.overlay = Overlay::None;
+                    self.request_list();
                     cx.notify();
                     return;
                 }
                 self.thumbnails.invalidate(old_id, None, cx);
-                if new_id != old_id {
+                if new_id != old_id && !session_conflict {
                     if let Some(row) = self.row_positions.remove(&old_id) { self.row_positions.insert(new_id, row); }
                     for row in &mut self.list_rows { if row.id == old_id { row.id = new_id; } }
                     if let Some(focus) = self.row_focus.remove(&old_id) { self.row_focus.insert(new_id, focus); }
@@ -1196,7 +1311,9 @@ impl PanelModel {
                 self.overlay = Overlay::None;
                 self.request_tags_info();
                 self.request_list();
-                self.status_hint = Some("标签已保存".into());
+                self.status_hint = Some(if session_conflict {
+                    format!("会话条目已更改。已保存标签到条目 #{new_id}，会话条目已保留。")
+                } else { "标签已保存".into() });
             }
             OpReply::ReorderDone { error } => {
                 self.pin_reorder_pending = false;
@@ -1308,9 +1425,9 @@ impl PanelModel {
                             self.scroll.scroll_to(ListOffset::default());
                         }
                         self.paste_status = Some(if rich {
-                            format!("已粘贴富文本条目 #{entry_id}")
+                            format!("已发送富文本粘贴按键，条目 #{entry_id}")
                         } else {
-                            format!("已粘贴纯文本条目 #{entry_id}")
+                            format!("已发送纯文本粘贴按键，条目 #{entry_id}")
                         });
                     }
                     Some(e) => { self.status_hint = Some(format!("粘贴失败: {e}")); self.paste_status = self.status_hint.clone(); }
@@ -1476,6 +1593,7 @@ impl PanelModel {
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
+        if !matches!(self.overlay, Overlay::None) || self.action_menu.is_some() { return; }
         self.action_menu = None; self.tools_open = false;
         if !self.selection_ready() || self.filtered.is_empty() {
             return;
@@ -1507,23 +1625,27 @@ impl PanelModel {
             Overlay::TagManager { input, editing, deleting } => {
                 if self.tag_operation_pending { return; }
                 let request = if let Some(name) = deleting {
-                    OpRequest::DeleteTag { name: name.clone() }
+                    let Some(expected) = self.global_tag_edit.clone().filter(|edit| edit.name == *name) else { return; };
+                    OpRequest::DeleteTag { expected }
                 } else {
-                    OpRequest::ManageTag { old: editing.clone(), name: input.read(cx).value().to_string() }
+                    let expected = self.global_tag_edit.clone().filter(|edit| editing.as_ref() == Some(&edit.name));
+                    if editing.is_some() && expected.is_none() { return; }
+                    OpRequest::ManageTag { expected, name: input.read(cx).value().to_string() }
                 };
                 self.tag_operation_pending = self.ops_tx.send(request).is_ok();
                 if !self.tag_operation_pending { self.status_hint = Some("标签操作失败：操作线程已停止".into()); }
                 cx.notify();
             }
-            Overlay::TagEditor { entry_id, tags, input } => {
+            Overlay::TagEditor { entry_id, expected, tags, input } => {
                 let mut tags = tags.clone();
                 let new_tag = input.read(cx).value().trim().to_string();
                 if !new_tag.is_empty() && !tags.contains(&new_tag) {
                     tags.push(new_tag);
                 }
                 let entry_id = *entry_id;
-                let _ = self.ops_tx.send(OpRequest::SetTags { id: entry_id, tags });
-                self.status_hint = Some("正在保存标签…".into());
+                if self.tag_operation_pending { return; }
+                self.tag_operation_pending = self.ops_tx.send(OpRequest::SetTags { id: entry_id, expected: expected.clone(), tags }).is_ok();
+                self.status_hint = Some(if self.tag_operation_pending { "正在保存标签…" } else { "保存标签失败，操作线程已停止。" }.into());
                 cx.notify();
             }
             Overlay::ConfirmClear => {
@@ -1532,6 +1654,7 @@ impl PanelModel {
                 self.status_hint = Some("正在清空历史…".into());
                 cx.notify();
             }
+            Overlay::TagEditorLoading { .. } => {}
             Overlay::Detail { .. } | Overlay::None => self.paste_selected(true, window, cx),
         }
     }
@@ -1545,7 +1668,7 @@ impl PanelModel {
         if self.extensions.lane.is_some() {
             return;
         }
-        if matches!(self.overlay, Overlay::None) {
+        if matches!(self.overlay, Overlay::None | Overlay::Detail { .. }) {
             self.paste_selected(false, window, cx);
         }
     }
@@ -1554,9 +1677,24 @@ impl PanelModel {
         if !self.visible || self.desktop.quitting || self.desktop.open || self.extensions.lane.is_some()
             || self.pin_drag_source.is_some() { return; }
         if self.input.read(cx).value().as_ref() != self.query.as_str() { return; }
-        let Some(entry_id) = self.selected_entry_id() else {
-            return;
-        };
+        match &self.overlay {
+            Overlay::Detail { target, snapshot: Some(snapshot), .. } if self.target_is_current(*target) => {
+                self.paste_target_entry(*target, rich, Some((**snapshot).clone()), cx);
+            }
+            Overlay::None if self.action_menu.is_none() && !self.tools_open => {
+                if let Some(target) = self.selected_entry_id().and_then(|id| self.list_target(id)) {
+                    self.paste_target_entry(target, rich, None, cx);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    pub(crate) fn paste_target_entry(&mut self, action: ListTarget, rich: bool, expected: Option<tiez_core::DetailSnapshot>, cx: &mut Context<Self>) {
+        if !self.visible || self.desktop.quitting || self.desktop.open || self.extensions.lane.is_some()
+            || self.pin_drag_source.is_some() || self.input.read(cx).value().as_ref() != self.query.as_str()
+            || !self.target_is_current(action) { return; }
+        let entry_id = action.id;
         // Single-flight: ignore re-trigger while a paste is in flight.
         if self.pasting {
             return;
@@ -1578,7 +1716,7 @@ impl PanelModel {
         let destination = tiez_core::services::clipboard_ops::PanelPaste::new(
             target, panel, sequence, cancelled.clone(),
         );
-        if self.ops_tx.send(OpRequest::PasteEntry { entry_id, rich, destination }).is_err() {
+        if self.ops_tx.send(OpRequest::PasteEntry { entry_id, rich, expected, destination }).is_err() {
             self.pasting = false;
             self.status_hint = Some("无法粘贴，操作线程已停止。".into());
             cx.notify();
@@ -1720,6 +1858,9 @@ impl PanelModel {
         self.tools_open = false;
         self.action_menu = None;
         let input = cx.new(|cx| InputState::new(window, cx).placeholder("新建标签，或选择标签重命名"));
+        self.overlay_token = self.overlay_token.wrapping_add(1);
+        self.global_tag_edit = None;
+        self.tag_operation_pending = false;
         self.overlay = Overlay::TagManager { input: input.clone(), editing: None, deleting: None };
         self.activate_for_input(cx);
         input.focus_handle(cx).focus(window, cx);
@@ -1727,23 +1868,39 @@ impl PanelModel {
         cx.notify();
     }
 
+    pub(crate) fn begin_global_tag_edit(&mut self, name: String, deleting: bool, cx: &mut Context<Self>) {
+        let Overlay::TagManager { editing, deleting: pending_delete, .. } = &mut self.overlay else { return; };
+        *editing = None;
+        *pending_delete = None;
+        self.global_tag_edit = None;
+        self.overlay_token = self.overlay_token.wrapping_add(1);
+        self.tag_operation_pending = self.ops_tx.send(OpRequest::LoadGlobalTagEdit {
+            name, deleting, token: self.overlay_token,
+        }).is_ok();
+        if !self.tag_operation_pending { self.status_hint = Some("标签操作失败，操作线程已停止。".into()); }
+        cx.notify();
+    }
+
     pub fn on_tag_editor(&mut self, _: &TagEditorAct, window: &mut Window, cx: &mut Context<Self>) {
-        if let Overlay::TagEditor { .. } = &self.overlay {
+        if matches!(self.overlay, Overlay::TagEditor { .. } | Overlay::TagEditorLoading { .. }) {
             self.overlay = Overlay::None;
             cx.notify();
             return;
         }
-        let Some(entry) = self.selected_entry().cloned() else { return };
-        let editor_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("新标签名，回车应用 / new tag…")
-        });
-        self.overlay = Overlay::TagEditor {
-            entry_id: entry.id,
-            tags: entry.tags.clone(),
-            input: editor_input.clone(),
-        };
-        self.activate_for_input(cx);
-        editor_input.focus_handle(cx).focus(window, cx);
+        if let Some(target) = self.selected_entry_id().and_then(|id| self.list_target(id)) {
+            self.open_tag_editor_for(target, window, cx);
+        }
+    }
+
+    pub(crate) fn open_tag_editor_for(&mut self, target: ListTarget, _window: &mut Window, cx: &mut Context<Self>) {
+        if !self.target_is_current(target) { return; }
+        self.overlay_token = self.overlay_token.wrapping_add(1);
+        let token = self.overlay_token;
+        self.overlay = Overlay::TagEditorLoading { target, token };
+        if self.ops_tx.send(OpRequest::LoadTagEdit { id: target.id, token }).is_err() {
+            self.overlay = Overlay::None;
+            self.status_hint = Some("标签操作失败，操作线程已停止。".into());
+        }
         cx.notify();
     }
 
@@ -1760,8 +1917,13 @@ impl PanelModel {
     }
 
     pub fn on_move_pinned(&mut self, up: bool, cx: &mut Context<Self>) {
+        let Some(id) = self.selected_entry_id() else { return; };
+        self.move_pinned_entry(id, up, cx);
+    }
+
+    pub(crate) fn move_pinned_entry(&mut self, id: i64, up: bool, cx: &mut Context<Self>) {
         if self.pin_reorder_pending || self.desktop.quitting { return; }
-        let Some(entry) = self.selected_entry().cloned() else { return };
+        let Some(entry) = self.row_for_entry(id).and_then(|row| self.filtered.get(row)).map(|&index| &self.entries[index]) else { return; };
         if !entry.is_pinned {
             self.status_hint = Some("仅置顶条目可排序（先按 Alt+P 置顶）".into());
             cx.notify();
@@ -1904,10 +2066,18 @@ impl PanelModel {
             cx.notify();
             return;
         }
-        let Some(entry) = self.selected_entry().cloned() else { return };
-        self.overlay = Overlay::Detail { entry_id: entry.id, loading: true, text: String::new() };
-        if entry.content_type != "image" {
-            let _ = self.ops_tx.send(OpRequest::Content { id: entry.id });
+        let Some(target) = self.selected_entry_id().and_then(|id| self.list_target(id)) else { return; };
+        self.open_detail_for(target, cx);
+    }
+
+    pub(crate) fn open_detail_for(&mut self, target: ListTarget, cx: &mut Context<Self>) {
+        if !self.target_is_current(target) { return; }
+        self.overlay_token = self.overlay_token.wrapping_add(1);
+        let token = self.overlay_token;
+        self.overlay = Overlay::Detail { entry_id: target.id, target, token, loading: true, text: String::new(), snapshot: None };
+        if self.ops_tx.send(OpRequest::Detail { id: target.id, token }).is_err() {
+            self.overlay = Overlay::None;
+            self.status_hint = Some("无法打开详情，操作线程已停止。".into());
         }
         cx.notify();
     }
@@ -2090,11 +2260,16 @@ impl PanelModel {
     }
 
     pub fn recognize_selected(&mut self, cx: &mut Context<Self>) {
-        let Some(entry) = self.selected_entry() else {
+        let Some(id) = self.selected_entry_id() else {
             self.status_hint = Some("请选择图片".into());
             cx.notify();
             return;
         };
+        self.recognize_entry(id, cx);
+    }
+
+    pub(crate) fn recognize_entry(&mut self, id: i64, cx: &mut Context<Self>) {
+        let Some(entry) = self.row_for_entry(id).and_then(|row| self.filtered.get(row)).map(|&index| &self.entries[index]) else { return; };
         if entry.content_type != "image" {
             self.status_hint = Some("请选择图片".into());
             cx.notify();
@@ -2138,6 +2313,7 @@ impl PanelModel {
         if hwnd == 0 {
             return;
         }
+        self.invalidate_list_actions();
         if !self.visible {
             self.paste_target = target;
             self.thumbnails.on_summon(cx);
@@ -2166,6 +2342,7 @@ impl PanelModel {
     }
 
     pub fn hide_panel(&mut self, cx: &mut Context<Self>) {
+        self.invalidate_list_actions();
         if !self.desktop.can_hide_panel() && !self.desktop.quitting {
             self.status_hint = Some("托盘和全局热键均不可用，面板将保持可见；可从桌面设置退出".into());
             cx.notify();

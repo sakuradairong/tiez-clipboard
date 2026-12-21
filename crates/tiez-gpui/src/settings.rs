@@ -165,7 +165,7 @@ fn parse_hex_color(text: &str) -> Option<u32> {
 const TOGGLES_GENERAL: [(&str, &str); 7] = [
     ("app.persistent", "保存剪贴板历史"),
     ("app.deduplicate", "剪贴板去重"),
-    ("app.delete_after_paste", "粘贴后删除条目"),
+    ("app.delete_after_paste", "粘贴后提示确认并手动删除"),
     ("app.move_to_top_after_paste", "粘贴后移动到顶部"),
     ("app.capture_files", "捕获文件"),
     ("app.capture_rich_text", "捕获富文本"),

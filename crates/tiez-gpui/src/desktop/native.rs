@@ -175,7 +175,10 @@ impl State {
         self.refresh_autostart();
         if let Err(e) = self.refresh_icon(hwnd) {
             self.emit(UiEvent::Status(e));
-            SetTimer(Some(hwnd), TRAY_RETRY, 5_000, None);
+            if SetTimer(Some(hwnd), TRAY_RETRY, 5_000, None) == 0 {
+                self.emit(UiEvent::Status("无法安排托盘重试，面板将保持可达。".into()));
+                self.emit(UiEvent::Show);
+            }
         }
         Ok(hwnd)
     }
@@ -237,7 +240,10 @@ impl State {
             if self.added { let _ = Shell_NotifyIconW(NIM_DELETE, &data); }
             self.added = false;
             self.tray_changed();
-            SetTimer(Some(hwnd), TRAY_RETRY, 5_000, None);
+            if SetTimer(Some(hwnd), TRAY_RETRY, 5_000, None) == 0 {
+                self.emit(UiEvent::Status("无法安排托盘重试，面板将保持可达。".into()));
+                self.emit(UiEvent::Show);
+            }
             return Err("无法显示系统托盘图标".into());
         }
         self.added = true;

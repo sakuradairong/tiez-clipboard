@@ -357,10 +357,22 @@ pub async fn run(handle: WindowHandle<PanelModel>, cx: &mut AsyncApp) {
     .unwrap_or(None);
     let mut tags_ok = false;
     if let Some(id) = marker_id {
-        let _ = ops_tx.send(OpRequest::SetTags {
-            id,
-            tags: vec![TAG_A.to_string(), TAG_B.to_string()],
+        let _ = handle.update(cx, |model, window, cx| {
+            if model.select_entry(id) {
+                model.on_tag_editor(&crate::model::TagEditorAct, window, cx);
+            }
         });
+        let editor_opened = poll_until(cx, &handle, |model, _cx| {
+            let ready = matches!(model.overlay, crate::model::Overlay::TagEditor { .. });
+            (ready, ready)
+        }).await.unwrap_or(false);
+        if editor_opened {
+            let _ = handle.update(cx, |model, window, cx| {
+                model.toggle_entry_tag(TAG_A, cx);
+                model.toggle_entry_tag(TAG_B, cx);
+                model.on_paste_selected(&crate::model::PasteSelected, window, cx);
+            });
+        }
         tags_ok = poll_until(
             cx,
             &handle,

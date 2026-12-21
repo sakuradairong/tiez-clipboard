@@ -216,12 +216,12 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
     let width = settings
         .get("app.window_width")
         .and_then(|v| v.parse::<u32>().ok())
-        .map(|v| (v as f32).clamp(360., 900.))
+        .map(|v| (v as f32).clamp(win32::PANEL_MIN_WIDTH, win32::PANEL_MAX_WIDTH))
         .unwrap_or(362.);
     let height = settings
         .get("app.window_height")
         .and_then(|v| v.parse::<u32>().ok())
-        .map(|v| (v as f32).clamp(480., 1200.))
+        .map(|v| (v as f32).clamp(win32::PANEL_MIN_HEIGHT, win32::PANEL_MAX_HEIGHT))
         .unwrap_or(752.);
 
     // Hotkey: CLI > app.hotkey setting > Alt+Shift+V fallback. Smoke forces
