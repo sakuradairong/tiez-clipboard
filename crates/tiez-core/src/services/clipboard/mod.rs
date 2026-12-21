@@ -634,12 +634,13 @@ pub fn start_clipboard_monitor(core: crate::Core) {
         Bitmap(ImageData),
     }
     let (send, receive) = std::sync::mpsc::sync_channel::<(
-        crate::shutdown::CaptureGuard, Snapshot, ActiveAppInfo, i64, Option<String>,
+        crate::shutdown::CaptureGuard, Snapshot, ActiveAppInfo, i64, pipeline::CapturePolicy,
+        Option<String>,
     )>(8);
     let writer = core.clone();
     std::thread::spawn(move || {
         let mut last_timestamp: i64 = 0;
-        while let Ok((_permit, data, source, timestamp, repeated_file)) = receive.recv() {
+        while let Ok((_permit, data, source, timestamp, policy, repeated_file)) = receive.recv() {
             if let Some(content) = repeated_file {
                 let db = &writer.db;
                 let is_missing = db.conn.lock().ok().is_some_and(|conn| {
@@ -663,7 +664,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                 }
             };
             last_timestamp = timestamp.max(last_timestamp.saturating_add(1));
-            run_capture(&writer, data, Some(source), Some(last_timestamp));
+            run_capture(&writer, data, Some(source), Some((last_timestamp, policy)));
         }
     });
 
@@ -687,6 +688,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
             return;
         }
         let Some(permit) = app.begin_capture() else { return; };
+        let policy = pipeline::CapturePolicy::read(app);
         let still_current = || get_clipboard_sequence_number() == current_seq;
         let mut monitor_state = previous.clone();
         let mut snapshot = None;
@@ -1160,7 +1162,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
         }
         if snapshot_verified || still_current() {
             if let Some(data) = snapshot {
-                if send.send((permit, data, source_snapshot, now as i64, repeated_file)).is_err() {
+                if send.send((permit, data, source_snapshot, now as i64, policy, repeated_file)).is_err() {
                     eprintln!("[ERROR] Clipboard snapshot writer stopped");
                     return;
                 }
@@ -1396,11 +1398,12 @@ fn run_capture(
     core: &crate::Core,
     data: ClipboardData,
     source: Option<crate::infrastructure::windows_api::window_tracker::ActiveAppInfo>,
-    timestamp: Option<i64>,
+    admitted: Option<(i64, pipeline::CapturePolicy)>,
 ) {
     let mut ctx = PipelineContext::new(core.clone(), data, source);
-    if let Some(timestamp) = timestamp {
+    if let Some((timestamp, policy)) = admitted {
         ctx.timestamp = timestamp;
+        ctx.apply_captured_policy(policy);
     }
 
     let pipeline = ClipboardPipeline::new();

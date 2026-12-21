@@ -20,6 +20,25 @@ pub enum ClipboardData {
     Files(Vec<String>),
 }
 
+pub(super) struct CapturePolicy {
+    persistent: bool,
+    privacy: Option<(Vec<String>, Vec<String>)>,
+}
+
+impl CapturePolicy {
+    pub(super) fn read(core: &crate::Core) -> Self {
+        let settings = &core.settings;
+        Self {
+            persistent: settings.persistent.load(Ordering::Relaxed),
+            privacy: settings.privacy_protection.load(Ordering::Relaxed).then(|| {
+                let kinds = settings.privacy_protection_kinds.lock().unwrap().clone();
+                let rules = settings.privacy_protection_custom_rules.lock().unwrap().clone();
+                (kinds, rules)
+            }),
+        }
+    }
+}
+
 pub struct PipelineContext {
     pub data: ClipboardData,
     pub core: crate::Core,
@@ -30,6 +49,8 @@ pub struct PipelineContext {
     pub should_stop: bool,
     pub pending_removals: Vec<i64>,
     pub reuse_session_id: Option<i64>,
+    persistent: bool,
+    captured_privacy: Option<(Vec<String>, Vec<String>)>,
 }
 
 impl PipelineContext {
@@ -39,6 +60,7 @@ impl PipelineContext {
         source_snapshot: Option<ActiveAppInfo>,
     ) -> Self {
         let active_app = source_snapshot.unwrap_or_else(get_clipboard_source_app_info);
+        let persistent = core.settings.persistent.load(Ordering::Relaxed);
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
@@ -54,7 +76,15 @@ impl PipelineContext {
             should_stop: false,
             pending_removals: Vec::new(),
             reuse_session_id: None,
+            persistent,
+            captured_privacy: None,
         }
+    }
+
+    pub(super) fn apply_captured_policy(&mut self, policy: CapturePolicy) {
+        // A queued session-only snapshot cannot be promoted by a later toggle.
+        self.persistent &= policy.persistent;
+        self.captured_privacy = policy.privacy;
     }
 }
 
@@ -258,11 +288,12 @@ impl PipelineStage for TransformationStage {
         }
 
         // Sensitive Info
-        if settings.privacy_protection.load(Ordering::Relaxed) && is_text_type(&entry.content_type)
-        {
-            let protect_kinds = settings.privacy_protection_kinds.lock().unwrap().clone();
-            let custom_rules = settings.privacy_protection_custom_rules.lock().unwrap().clone();
-            if contains_sensitive_info(&entry.content, &protect_kinds, &custom_rules) {
+        if is_text_type(&entry.content_type) {
+            let current = CapturePolicy::read(&ctx.core).privacy;
+            let captured = ctx.captured_privacy.as_ref().filter(|old| current.as_ref() != Some(*old));
+            if current.iter().chain(captured).any(|(kinds, rules)| {
+                contains_sensitive_info(&entry.content, kinds, rules)
+            }) {
                 entry.tags.push("sensitive".to_string());
             }
         }
@@ -272,7 +303,7 @@ impl PipelineStage for TransformationStage {
             let app_data_dir = &ctx.core.data_dir;
             let data_dir = app_data_dir.0.lock().unwrap().clone();
 
-            entry.html_content = if settings.persistent.load(Ordering::Relaxed) {
+            entry.html_content = if ctx.persistent {
                 let html_with_local_assets = process_local_images_in_html(html, &data_dir);
                 Some(externalize_rich_image_fallback(
                     &html_with_local_assets,
@@ -327,7 +358,7 @@ impl PipelineStage for ValidationStage {
 
         // Deduplication
         if settings.deduplicate.load(Ordering::Relaxed) {
-            let persistent_enabled = settings.persistent.load(Ordering::Relaxed);
+            let persistent_enabled = ctx.persistent;
             let db_state = &ctx.core.db;
             let conn = db_state.conn.lock().unwrap();
 
@@ -482,10 +513,9 @@ pub struct PersistenceStage;
 impl PipelineStage for PersistenceStage {
     fn process(&self, ctx: &mut PipelineContext) {
         let entry = ctx.entry.as_mut().unwrap();
-        let settings = &ctx.core.settings;
         let db_state = &ctx.core.db;
 
-        if settings.persistent.load(Ordering::Relaxed) {
+        if ctx.persistent {
             let app_data_dir = &ctx.core.data_dir;
             let data_dir = app_data_dir.0.lock().unwrap().clone();
             let conn = db_state.conn.lock().unwrap();
@@ -579,7 +609,7 @@ impl PipelineStage for DistributionStage {
         let entry = ctx.entry.as_ref().unwrap();
         let settings = &ctx.core.settings;
 
-        if entry.id == 0 && settings.persistent.load(Ordering::Relaxed) {
+        if entry.id == 0 && ctx.persistent {
             return; // Failed to save
         }
 
@@ -621,7 +651,7 @@ impl PipelineStage for DistributionStage {
         // Notify
         ctx.core.host.publish(crate::Event::ClipboardUpdated(truncate_entry_for_ui(entry.clone())));
 
-        if settings.persistent.load(Ordering::Relaxed) && entry.id > 0 {
+        if ctx.persistent && entry.id > 0 {
             ctx.core.host.publish(crate::Event::SyncRequested);
         }
     }
