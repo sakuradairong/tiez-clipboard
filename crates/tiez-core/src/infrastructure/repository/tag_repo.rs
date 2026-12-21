@@ -26,6 +26,24 @@ pub trait TagRepository {
     fn update_entry_tags(&self, id: i64, tags: Vec<String>) -> Result<(), String>;
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TagRevision {
+    pub id: i64,
+    pub tags: Vec<String>,
+    timestamp: i64,
+    version: i64,
+    author: String,
+    content_hash: i64,
+    encrypted: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GlobalTagRevision {
+    name: String,
+    saved: Option<Option<String>>,
+    entries: Vec<TagRevision>,
+}
+
 pub struct SqliteTagRepository {
     conn: Arc<Mutex<Connection>>,
 }
@@ -43,20 +61,61 @@ impl SqliteTagRepository {
         }
     }
 
-    fn current_tags(conn: &Connection, id: i64) -> Result<(Vec<String>, i64, String, bool), String> {
-        let (tags, updated_at, updated_by, encrypted, known): (Option<String>, i64, String, bool, bool) =
-            conn.query_row(
-                &format!("SELECT ch.tags, ch.sync_updated_at, ch.sync_updated_by, {ENCRYPTED_PAYLOAD_SQL},
-                                 COALESCE({}, 0) FROM clipboard_history ch WHERE ch.id = ?1", known_history_tags_sql()),
-                [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
-            ).map_err(|err| err.to_string())?;
-        if !known { return Err("Clipboard tag copies disagree or are unreadable".into()); }
+    pub(crate) fn current_tags(conn: &Connection, id: i64) -> Result<TagRevision, String> {
+        let (tags, timestamp, version, author, content_hash, encrypted, known):
+            (Option<String>, i64, i64, String, i64, bool, bool) = conn.query_row(
+                &format!("SELECT ch.tags, ch.timestamp, ch.sync_updated_at, ch.sync_updated_by,
+                                 ch.content_hash, {ENCRYPTED_PAYLOAD_SQL}, COALESCE({}, 0)
+                          FROM clipboard_history ch WHERE ch.id = ?1", known_history_tags_sql()),
+                [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?, row.get(6)?)),
+            ).map_err(|_| "条目无法读取或已更改，请刷新后重新打开标签编辑器。".to_string())?;
+        if !known { return Err("两份标签无法核对，已保留当前保护状态。".into()); }
         let tags = serde_json::from_str(tags.as_deref().unwrap_or_default()).map_err(|err| err.to_string())?;
-        Ok((tags, updated_at, updated_by, encrypted))
+        Ok(TagRevision { id, tags, timestamp, version, author, content_hash, encrypted })
     }
 
-    fn write_entry_tags(&self, tx: &Connection, id: i64, tags: Vec<String>) -> Result<(), String> {
-        let (old_tags, version, author, encrypted) = Self::current_tags(tx, id)?;
+    pub fn entry_revision(&self, id: i64) -> Result<TagRevision, String> {
+        let conn = self.conn.lock().map_err(|err| err.to_string())?;
+        Self::current_tags(&conn, id)
+    }
+
+    fn global_revision_with_conn(conn: &Connection, name: &str) -> Result<GlobalTagRevision, String> {
+        use rusqlite::OptionalExtension;
+        let saved = conn.query_row("SELECT color FROM saved_tags WHERE name = ?1", [name], |row| row.get(0))
+            .optional().map_err(|err| err.to_string())?;
+        let mut stmt = conn.prepare_cached(
+            "SELECT id FROM clipboard_history ch WHERE ch.id IN
+                (SELECT entry_id FROM entry_tags WHERE tag = ?1)
+                OR EXISTS (SELECT 1 FROM json_each(CASE WHEN json_valid(ch.tags) THEN ch.tags ELSE '[]' END)
+                    WHERE type = 'text' AND value = ?1) ORDER BY id",
+        ).map_err(|err| err.to_string())?;
+        let rows = stmt.query_map([name], |row| row.get(0)).map_err(|err| err.to_string())?;
+        let entries = rows.map(|row| {
+            let id = row.map_err(|err| err.to_string())?;
+            Self::current_tags(conn, id)
+        }).collect::<Result<Vec<_>, _>>()?;
+        Ok(GlobalTagRevision { name: name.to_owned(), saved, entries })
+    }
+
+    pub fn global_revision(&self, name: &str) -> Result<GlobalTagRevision, String> {
+        let conn = self.conn.lock().map_err(|err| err.to_string())?;
+        Self::global_revision_with_conn(&conn, name)
+    }
+
+    pub fn update_entry_tags_checked(&self, expected: &TagRevision, tags: Vec<String>) -> Result<(), String> {
+        let mut conn = self.conn.lock().map_err(|err| err.to_string())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|err| err.to_string())?;
+        self.write_entry_tags(&tx, expected, tags)?;
+        tx.commit().map_err(|err| err.to_string())
+    }
+
+    fn write_entry_tags(&self, tx: &Connection, expected: &TagRevision, tags: Vec<String>) -> Result<(), String> {
+        let id = expected.id;
+        let current = Self::current_tags(tx, id)?;
+        if &current != expected {
+            return Err("标签编辑期间条目或保护状态已更改，请刷新后重试。".into());
+        }
+        let TagRevision { tags: old_tags, version, author, encrypted, .. } = current;
         let tags = clean_tags(&tags);
         let sensitive = has_sensitive_tag(&tags);
         let repo = SqliteClipboardRepository::new(self.conn.clone());
@@ -91,12 +150,134 @@ impl SqliteTagRepository {
 
 }
 
+impl SqliteTagRepository {
+    pub fn rename_checked(&self, expected: &GlobalTagRevision, new_name: &str) -> Result<(), String> {
+        let old_name = expected.name.as_str();
+        let new_name = new_name.trim();
+        if new_name.is_empty() {
+            return Err("Tag name must not be empty".to_string());
+        }
+        if old_name == new_name {
+            return Ok(());
+        }
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        if &Self::global_revision_with_conn(&tx, old_name)? != expected {
+            return Err("全局标签或关联条目已更改，请刷新后重试。".into());
+        }
+
+        // Update saved_tags table: merge color info if exists
+        let old_color: Option<String> = tx
+            .query_row(
+                "SELECT color FROM saved_tags WHERE name = ?",
+                params![old_name],
+                |row| row.get(0),
+            )
+            .ok();
+
+        tx.execute(
+            "INSERT OR IGNORE INTO saved_tags (name, color) VALUES (?1, ?2)",
+            params![new_name, old_color],
+        )
+        .map_err(|e| e.to_string())?;
+
+        tx.execute("DELETE FROM saved_tags WHERE name = ?", params![old_name])
+            .map_err(|e| e.to_string())?;
+
+        for revision in &expected.entries {
+            let mut tags = revision.tags.clone();
+            for tag in &mut tags {
+                if tag.trim().eq_ignore_ascii_case(old_name) {
+                    *tag = new_name.to_owned();
+                }
+            }
+            self.write_entry_tags(&tx, revision, tags)?;
+        }
+        tx.commit().map_err(|e| e.to_string())
+    }
+
+    pub fn delete_globally_checked(
+        &self,
+        expected: &GlobalTagRevision,
+        data_dir: Option<&std::path::Path>,
+    ) -> Result<(), String> {
+        let name = expected.name.as_str();
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate).map_err(|e| e.to_string())?;
+        if &Self::global_revision_with_conn(&tx, name)? != expected {
+            return Err("全局标签或关联条目已更改，请刷新后重试。".into());
+        }
+
+
+        let entries = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT h.id, h.content, h.html_content, h.is_external
+                     FROM clipboard_history h
+                     INNER JOIN entry_tags t ON t.entry_id = h.id
+                     WHERE t.tag = ?",
+                )
+                .map_err(|e| e.to_string())?;
+            let rows = stmt
+                .query_map(params![name], |row| {
+                    Ok((
+                        row.get::<_, i64>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, Option<String>>(2)?,
+                        row.get::<_, i32>(3)? == 1,
+                    ))
+                })
+                .map_err(|e| e.to_string())?;
+            let mut entries = Vec::new();
+            for row in rows {
+                entries.push(row.map_err(|e| e.to_string())?);
+            }
+            entries
+        };
+
+        let clipboard_repo = SqliteClipboardRepository::new(self.conn.clone());
+        let mut cleanup_paths = HashSet::new();
+        if let Some(dir) = data_dir {
+            let attachments_dir = dir.join("attachments");
+            for (_, content, html, is_external) in &entries {
+                cleanup_paths.extend(clipboard_repo.collect_attachment_paths_for_cleanup(
+                    content,
+                    html.as_deref(),
+                    *is_external,
+                    &attachments_dir,
+                ));
+            }
+        }
+
+        // Tombstones, entry metadata/history, normalized tags, and the saved tag
+        // are one database unit. Filesystem cleanup is deliberately deferred until
+        // after commit so a database rollback never leaves retained rows without files.
+        for (id, _, _, _) in &entries {
+            Self::current_tags(&tx, *id)?;
+            clipboard_repo.delete_with_conn(&tx, *id, None)?;
+        }
+        tx.execute("DELETE FROM saved_tags WHERE name = ?", params![name])
+            .map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())?;
+
+        if let Some(dir) = data_dir {
+            clipboard_repo.cleanup_unreferenced_attachment_paths_with_conn(
+                &conn,
+                cleanup_paths,
+                &dir.join("attachments"),
+            );
+        }
+        Ok(())
+    }
+
+}
+
 impl TagRepository for SqliteTagRepository {
     fn set_color(&self, name: &str, color: Option<String>) -> Result<(), String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         if let Some(c) = color {
             conn.execute(
-                "INSERT INTO saved_tags (name, color) VALUES (?1, ?2) 
+                "INSERT INTO saved_tags (name, color) VALUES (?1, ?2)
                  ON CONFLICT(name) DO UPDATE SET color = ?2",
                 params![name, c],
             )
@@ -177,123 +358,11 @@ impl TagRepository for SqliteTagRepository {
     }
 
     fn rename(&self, old_name: &str, new_name: &str) -> Result<(), String> {
-        let new_name = new_name.trim();
-        if new_name.is_empty() {
-            return Err("Tag name must not be empty".to_string());
-        }
-        if old_name == new_name {
-            return Ok(());
-        }
-        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
-
-        // Update saved_tags table: merge color info if exists
-        let old_color: Option<String> = tx
-            .query_row(
-                "SELECT color FROM saved_tags WHERE name = ?",
-                params![old_name],
-                |row| row.get(0),
-            )
-            .ok();
-
-        tx.execute(
-            "INSERT OR IGNORE INTO saved_tags (name, color) VALUES (?1, ?2)",
-            params![new_name, old_color],
-        )
-        .map_err(|e| e.to_string())?;
-
-        tx.execute("DELETE FROM saved_tags WHERE name = ?", params![old_name])
-            .map_err(|e| e.to_string())?;
-
-        // Update entry_tags and refresh JSON cache
-        let ids: Vec<i64> = {
-            let mut stmt = tx
-                .prepare("SELECT entry_id FROM entry_tags WHERE tag = ? ORDER BY entry_id")
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![old_name], |row| row.get(0))
-                .map_err(|e| e.to_string())?;
-            rows.collect::<Result<_, _>>().map_err(|e| e.to_string())?
-        };
-        for id in ids {
-            let (mut tags, _, _, _) = Self::current_tags(&tx, id)?;
-            for tag in &mut tags {
-                if tag.trim().eq_ignore_ascii_case(old_name) {
-                    *tag = new_name.to_owned();
-                }
-            }
-            self.write_entry_tags(&tx, id, tags)?;
-        }
-        tx.commit().map_err(|e| e.to_string())
+        self.rename_checked(&self.global_revision(old_name)?, new_name)
     }
 
-    fn delete_globally(
-        &self,
-        name: &str,
-        data_dir: Option<&std::path::Path>,
-    ) -> Result<(), String> {
-        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let tx = conn.transaction().map_err(|e| e.to_string())?;
-
-        let entries = {
-            let mut stmt = tx
-                .prepare(
-                    "SELECT h.id, h.content, h.html_content, h.is_external
-                     FROM clipboard_history h
-                     INNER JOIN entry_tags t ON t.entry_id = h.id
-                     WHERE t.tag = ?",
-                )
-                .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![name], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, i32>(3)? == 1,
-                    ))
-                })
-                .map_err(|e| e.to_string())?;
-            let mut entries = Vec::new();
-            for row in rows {
-                entries.push(row.map_err(|e| e.to_string())?);
-            }
-            entries
-        };
-
-        let clipboard_repo = SqliteClipboardRepository::new(self.conn.clone());
-        let mut cleanup_paths = HashSet::new();
-        if let Some(dir) = data_dir {
-            let attachments_dir = dir.join("attachments");
-            for (_, content, html, is_external) in &entries {
-                cleanup_paths.extend(clipboard_repo.collect_attachment_paths_for_cleanup(
-                    content,
-                    html.as_deref(),
-                    *is_external,
-                    &attachments_dir,
-                ));
-            }
-        }
-
-        // Tombstones, entry metadata/history, normalized tags, and the saved tag
-        // are one database unit. Filesystem cleanup is deliberately deferred until
-        // after commit so a database rollback never leaves retained rows without files.
-        for (id, _, _, _) in &entries {
-            Self::current_tags(&tx, *id)?;
-            clipboard_repo.delete_with_conn(&tx, *id, None)?;
-        }
-        tx.execute("DELETE FROM saved_tags WHERE name = ?", params![name])
-            .map_err(|e| e.to_string())?;
-        tx.commit().map_err(|e| e.to_string())?;
-
-        if let Some(dir) = data_dir {
-            clipboard_repo.cleanup_unreferenced_attachment_paths_with_conn(
-                &conn,
-                cleanup_paths,
-                &dir.join("attachments"),
-            );
-        }
-        Ok(())
+    fn delete_globally(&self, name: &str, data_dir: Option<&std::path::Path>) -> Result<(), String> {
+        self.delete_globally_checked(&self.global_revision(name)?, data_dir)
     }
 
     fn get_entries_by_tag(&self, tag: &str) -> Result<Vec<ClipboardEntry>, String> {
@@ -346,11 +415,7 @@ impl TagRepository for SqliteTagRepository {
     }
 
     fn update_entry_tags(&self, id: i64, tags: Vec<String>) -> Result<(), String> {
-        let mut conn = self.conn.lock().map_err(|err| err.to_string())?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|err| err.to_string())?;
-        self.write_entry_tags(&tx, id, tags)?;
-        tx.commit().map_err(|err| err.to_string())
+        self.update_entry_tags_checked(&self.entry_revision(id)?, tags)
     }
 
 }

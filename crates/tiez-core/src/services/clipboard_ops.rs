@@ -330,7 +330,7 @@ pub async fn copy_to_clipboard(
 ) -> AppResult<()> {
     copy_to_clipboard_for_panel(
         core, state, session, content, content_type, paste, id,
-        delete_after_use, paste_with_format, move_to_top, None,
+        delete_after_use, paste_with_format, move_to_top, None, None,
     ).await
 }
 
@@ -346,6 +346,7 @@ pub(crate) async fn copy_to_clipboard_for_panel(
     paste_with_format: Option<bool>,
     move_to_top: Option<bool>,
     panel_paste: Option<PanelPaste>,
+    expected: Option<crate::panel::DetailSnapshot>,
 ) -> AppResult<()> {
     println!(
         "[DEBUG] copy_to_clipboard called: id={}, paste={}, content_type={}, content_len={}",
@@ -361,13 +362,16 @@ pub(crate) async fn copy_to_clipboard_for_panel(
         destination.validate(destination.target.is_foreground())?;
     }
 
-    let delete_version = (delete_after_use && id > 0)
-        .then(|| state.repo.paste_version(id).ok().flatten()).flatten();
-    let mut session_version = None;
-
     // 0. Resolve full content if ID is provided and content is placeholder/truncated
     let mut current_type = content_type;
-    if id != 0 {
+    if let Some(expected) = expected.as_ref() {
+        if expected.entry.id != id || !expected.same_revision(&core.entry_snapshot(id)?) {
+            return Err(AppError::Validation("条目已更改，请重新打开详情。".into()));
+        }
+        content = expected.entry.content.clone();
+        html_content = expected.entry.html_content.clone();
+        current_type = expected.entry.content_type.clone();
+    } else if id != 0 {
         if id > 0 {
             // Fetch from Database
             if let Ok(Some((full_content, ctype, html))) =
@@ -383,7 +387,6 @@ pub(crate) async fn copy_to_clipboard_for_panel(
             // Fetch from Session
             let session_items = session.0.lock().unwrap();
             if let Some(item) = session_items.iter().find(|i| i.id == id) {
-                if delete_after_use { session_version = Some(item.clone()); }
                 content = item.content.clone();
                 html_content = item.html_content.clone();
                 current_type = item.content_type.clone();
@@ -444,8 +447,6 @@ pub(crate) async fn copy_to_clipboard_for_panel(
             html_content.as_deref(),
             move_to_top,
             panel_paste.as_ref(),
-            delete_version.as_ref(),
-            session_version.as_ref(),
         )
         .await?;
     }
@@ -591,8 +592,6 @@ pub async fn paste_content_transiently(
         Some(&content),
         &current_type,
         html_content.as_deref(),
-        None,
-        None,
         None,
         None,
     )
@@ -853,7 +852,8 @@ async fn copy_content_to_system_clipboard(
             if image_path || file_paths {
                 if content_type == "image" {
                     // For image type with local path, read pixels for better compatibility with chat apps
-                    let bytes = std::fs::read(content).map_err(AppError::from)?;
+                    let (_, bytes) = crate::services::clipboard::bounded_file_image(content, false)
+                        .ok_or_else(|| AppError::Validation("图片文件无法读取或超过尺寸限制。".into()))?;
                     let (primary_hash, secondary_hash, visual_hash) =
                         copy_image_bytes_to_clipboard(bytes, current_time, panel_paste, None)?;
                     if panel_paste.is_none() {
@@ -887,9 +887,8 @@ async fn copy_content_to_system_clipboard(
                     content
                 };
 
-                let bytes = general_purpose::STANDARD
-                    .decode(b64_data)
-                    .map_err(|e| AppError::Internal(format!("Base64 解码失败: {}", e)))?;
+                let bytes = crate::database::decode_image_payload(b64_data)
+                    .ok_or_else(|| AppError::Validation("图片数据无法读取或超过大小限制。".into()))?;
 
                 let (primary_hash, secondary_hash, visual_hash) =
                     copy_image_bytes_to_clipboard(bytes, current_time, panel_paste, None)?;
@@ -897,7 +896,7 @@ async fn copy_content_to_system_clipboard(
                     record_image_copy(primary_hash, secondary_hash, visual_hash);
                 }
             } else {
-                copy_text_with_retry(content, panel_paste).await?;
+                return Err(AppError::Validation("文件列表包含无效路径，无法以文件格式粘贴。".into()));
             }
         }
         ct if ct == "rich_text" || (paste_with_format && html_content.is_some()) => {
@@ -1128,8 +1127,8 @@ fn copy_image_bytes_to_clipboard(
     let is_animated = is_animated_clipboard_image_bytes(&bytes);
 
     let (width, height, raw_bytes) = {
-        let img = image::load_from_memory(&bytes)
-            .map_err(|e| AppError::Internal(format!("加载图像失败: {}", e)))?
+        let img = crate::database::decode_bounded_image(&bytes)
+            .ok_or_else(|| AppError::Validation("图片无法解码或超过尺寸限制。".into()))?
             .to_rgba8();
         let (w, h) = img.dimensions();
         (w, h, img.into_raw())
@@ -1159,8 +1158,8 @@ fn copy_image_bytes_to_clipboard(
     // animated GIF/WebP pastes — see should_attach_png_clipboard_format.
     let mut png_buf: Vec<u8> = Vec::new();
     let png_payload = if should_attach_png_clipboard_format(is_animated) {
-        let img = image::load_from_memory(&bytes)
-            .map_err(|e| AppError::Internal(format!("加载图像失败: {}", e)))?;
+        let img = crate::database::decode_bounded_image(&bytes)
+            .ok_or_else(|| AppError::Validation("图片无法解码或超过尺寸限制。".into()))?;
         img.write_to(
             &mut std::io::Cursor::new(&mut png_buf),
             image::ImageFormat::Png,
@@ -1266,8 +1265,6 @@ async fn perform_paste_action(
     html_content: Option<&str>,
     move_to_top: Option<bool>,
     panel_paste: Option<&PanelPaste>,
-    delete_version: Option<&(i64, i64, String, i64)>,
-    session_version: Option<&crate::domain::models::ClipboardEntry>,
 ) -> AppResult<()> {
     println!(
         "[DEBUG] perform_paste_action: pinned={}",
@@ -1325,7 +1322,7 @@ async fn perform_paste_action(
     }
 
     // Handle post-paste actions
-    handle_post_paste_actions(core, state, id, delete_after_use, move_to_top, delete_version, session_version)?;
+    handle_post_paste_actions(core, state, id, delete_after_use, move_to_top);
 
     // Play sound if enabled
     play_paste_sound_if_enabled(core);
@@ -1885,34 +1882,12 @@ pub(crate) fn handle_post_paste_actions(
     id: i64,
     delete_after_use: bool,
     move_to_top: Option<bool>,
-    delete_version: Option<&(i64, i64, String, i64)>,
-    session_version: Option<&crate::domain::models::ClipboardEntry>,
-) -> AppResult<()> {
-    if delete_after_use && id < 0 {
-        if let (Some(version), Ok(mut items)) = (session_version, core.session.0.lock()) {
-            if let Some(index) = items.iter().position(|entry| entry.id == id
-                && entry == version && !entry.is_pinned && entry.tags.is_empty())
-            {
-                items.remove(index);
-                crate::services::clipboard::invalidate_capture_dedup();
-                core.host.publish(crate::Event::ClipboardRemoved(id));
-            }
-        }
-        return Ok(());
-    }
-    if delete_after_use && id > 0 {
-        if let (Some(version), Ok(data_dir)) = (delete_version, core.data_dir.0.lock()) {
-            match state.repo.delete_after_paste(id, version, &data_dir) {
-                Ok(true) => {
-                    crate::services::clipboard::invalidate_capture_dedup();
-                    core.host.publish(crate::Event::ClipboardRemoved(id));
-                    core.host.publish(crate::Event::SyncRequested);
-                    return Ok(());
-                }
-                Ok(false) => {}
-                Err(_) => eprintln!("Post-paste deletion was skipped because the row could not be verified."),
-            }
-        }
+) {
+    // SendInput reports enqueueing, with no target-side consumption receipt.
+    if delete_after_use && id != 0 {
+        core.host.publish(crate::Event::PasteNotice(
+            "已发送粘贴按键。条目已保留，确认目标收到后可手动删除。".into(),
+        ));
     }
     if id > 0 {
         let _ = state.repo.increment_use_count(id);
@@ -1942,12 +1917,11 @@ pub(crate) fn handle_post_paste_actions(
         }
     }
 
-    Ok(())
 }
 
 fn play_paste_sound_if_enabled(core: &crate::Core) {
     let settings = &core.settings;
-    if settings.sound_enabled.load(Ordering::Relaxed) {
+    if settings.sound_enabled.load(Ordering::Relaxed) && settings.sound_paste_enabled.load(Ordering::Relaxed) {
         core.host.publish(crate::Event::PlaySound("paste"));
     }
 }

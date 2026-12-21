@@ -9,6 +9,7 @@ pub mod logger;
 pub mod migration;
 mod managed_file;
 mod panel;
+pub use panel::DetailSnapshot;
 mod shutdown;
 pub mod relocate;
 pub mod services;
@@ -32,6 +33,7 @@ pub enum Event {
     ClipboardRemoved(i64),
     ClipboardChanged,
     CaptureStatus(Option<String>),
+    PasteNotice(String),
     SettingsChanged { appearance: bool },
     QueueFinished,
     QueueItemPasted(i64),
