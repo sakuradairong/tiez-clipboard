@@ -87,7 +87,13 @@ pub fn render_panel(
                 .child(render_category_bar(model, cx))
                 .child(render_pinned_toggle(model, cx)))
             .child(render_main_column(model, window, cx))
-            .when(model.status_hint.as_ref().is_some_and(|s| ["失败", "异常", "不可用", "未全部", "不能", "无法", "错误"].iter().any(|word| s.contains(word))), |root| root.child(render_footer(model, cx))))
+            .when(model.status_hint.as_ref().is_some_and(|s| ["失败", "异常", "不可用", "未全部", "不能", "无法", "错误", "已保留", "已更改"].iter().any(|word| s.contains(word))), |root| root.child(render_footer(model, cx))))
+        .when(model.search_incomplete, |root| {
+            root.child(div().px_2().py_1().text_size(px(11.)).child("部分记录的标签或正文无法核对，搜索结果可能不完整。"))
+        })
+        .when_some(model.capture_status.clone(), |root, message| {
+            root.child(div().px_2().py_1().text_size(px(11.)).child(SharedString::from(message)))
+        })
         .child(render_menu(model, cx))
         .child(render_overlay(model, window, cx))
         .child(crate::desktop::render(model, cx)))
@@ -371,7 +377,7 @@ fn render_card(model: &mut PanelModel, row: usize, window: &Window, cx: &mut Con
     let thumbnail = if is_image { model.thumbnail(index, false, window, cx) } else { None };
     let entry = &model.entries[index];
     let theme = cx.theme().clone();
-    let selected = model.selection_ready() && row == model.selected;
+    let selected = row == model.selected && model.selection_ready();
     let layout = for_entry(entry, model.item_font_size, model.tag_font_size);
     let id = entry.id;
     let pinned = entry.is_pinned;
@@ -429,7 +435,7 @@ fn render_card(model: &mut PanelModel, row: usize, window: &Window, cx: &mut Con
                 .child(card_button("act-tag", "tag", "管理条目标签 · Alt+G", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.on_tag_editor(&crate::model::TagEditorAct, w, cx); } })))
                 .when(is_image, |row| row.child(card_button("act-ocr", "scan", "识别图片文字", theme.muted_foreground, cx.listener(move |m, _, _, cx| { if m.select_entry(id) { m.recognize_selected(cx); } }))))
                 .child(card_button("act-delete", "close", "删除条目（需要确认） · Alt+X", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.on_delete_selected(&crate::model::DeleteSelectedAct, w, cx); } })))
-                .child(card_button("act-more", "more", "更多操作", theme.muted_foreground, cx.listener(move |m, _, _, cx| { if m.select_entry(id) { m.action_menu = Some(id); m.tools_open = false; cx.notify(); } })))
+                .child(card_button("act-more", "more", "更多操作", theme.muted_foreground, cx.listener(move |m, _, _, cx| { m.open_entry_menu(id, cx) })))
                 .child(div().flex_none().w(px(46.)).text_right().text_size(px(10.)).text_color(theme.muted_foreground).child(SharedString::from(relative_time(entry.timestamp)))))
             .child(div().h(px(4.)).flex_none())
             .child(body)
@@ -489,16 +495,28 @@ fn render_menu(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEleme
             menu = menu.child(menu_item(id, title, theme.accent, cx.listener(move |m, _, _, cx| { m.tools_open = false; m.extensions_from_settings = false; m.toggle_lane(lane, cx); })));
         }
         menu = menu.child(menu_item("tool-ocr", "识别所选图片", theme.accent, cx.listener(|m, _, _, cx| { m.tools_open = false; m.recognize_selected(cx); })));
-    } else if let Some(id) = model.action_menu {
-        if let Some(row) = model.filtered.iter().position(|&i| model.entries[i].id == id) { model.selected = row; }
-        else { model.action_menu = None; return div().into_any_element(); }
-        menu = menu.child(menu_item("menu-detail", "查看详情             Alt+D", theme.accent, cx.listener(|m, _, w, cx| { m.action_menu = None; m.on_open_detail(&crate::model::OpenDetailAct, w, cx); })))
-            .child(menu_item("menu-plain", "纯文本粘贴    Shift+Enter", theme.accent, cx.listener(|m, _, w, cx| { m.action_menu = None; m.paste_selected(false, w, cx); })))
-            .child(menu_item("menu-tag", "管理标签             Alt+G", theme.accent, cx.listener(|m, _, w, cx| { m.action_menu = None; m.on_tag_editor(&crate::model::TagEditorAct, w, cx); })))
-            .child(menu_item("menu-up", "置顶条目上移      Alt+↑", theme.accent, cx.listener(|m, _, _, cx| { m.action_menu = None; m.on_move_pinned(true, cx); })))
-            .child(menu_item("menu-down", "置顶条目下移      Alt+↓", theme.accent, cx.listener(|m, _, _, cx| { m.action_menu = None; m.on_move_pinned(false, cx); })))
-            .child(menu_item("menu-ocr", "图片文字识别", theme.accent, cx.listener(|m, _, _, cx| { m.action_menu = None; m.recognize_selected(cx); })))
-            .child(menu_item("menu-delete", "删除条目             Alt+X", theme.accent, cx.listener(|m, _, w, cx| { m.action_menu = None; m.on_delete_selected(&crate::model::DeleteSelectedAct, w, cx); })));
+    } else if let Some(target) = model.action_menu.filter(|target| model.target_is_current(*target)) {
+        menu = menu.child(menu_item("menu-detail", "查看详情             Alt+D", theme.accent, cx.listener(move |m, _, _, cx| {
+                if m.take_menu_target(target) { m.open_detail_for(target, cx); } cx.notify();
+            })))
+            .child(menu_item("menu-plain", "纯文本粘贴    Shift+Enter", theme.accent, cx.listener(move |m, _, _, cx| {
+                if m.take_menu_target(target) { m.paste_target_entry(target, false, None, cx); } cx.notify();
+            })))
+            .child(menu_item("menu-tag", "管理标签             Alt+G", theme.accent, cx.listener(move |m, _, w, cx| {
+                if m.take_menu_target(target) { m.open_tag_editor_for(target, w, cx); } cx.notify();
+            })))
+            .child(menu_item("menu-up", "置顶条目上移      Alt+↑", theme.accent, cx.listener(move |m, _, _, cx| {
+                if m.take_menu_target(target) { m.move_pinned_entry(target.id, true, cx); } cx.notify();
+            })))
+            .child(menu_item("menu-down", "置顶条目下移      Alt+↓", theme.accent, cx.listener(move |m, _, _, cx| {
+                if m.take_menu_target(target) { m.move_pinned_entry(target.id, false, cx); } cx.notify();
+            })))
+            .child(menu_item("menu-ocr", "图片文字识别", theme.accent, cx.listener(move |m, _, _, cx| {
+                if m.take_menu_target(target) { m.recognize_entry(target.id, cx); } cx.notify();
+            })))
+            .child(menu_item("menu-delete", "删除条目             Alt+X", theme.accent, cx.listener(move |m, _, _, cx| {
+                if m.take_menu_target(target) { m.overlay = Overlay::ConfirmDelete { entry_id: target.id }; } cx.notify();
+            })));
     }
     div().absolute().inset_0().occlude().bg(theme.background.opacity(0.35))
         .on_mouse_down(gpui::MouseButton::Left, cx.listener(|m, _, _, cx| { m.tools_open = false; m.action_menu = None; cx.notify(); }))
@@ -545,6 +563,7 @@ fn render_overlay(model: &mut PanelModel, window: &Window, cx: &mut Context<Pane
     match &model.overlay {
         Overlay::None => div().into_any_element(),
         Overlay::Detail { .. } => render_detail_overlay(model, window, cx).into_any_element(),
+        Overlay::TagEditorLoading { .. } => overlay_backdrop(cx).p_3().child("正在读取标签…").into_any_element(),
         Overlay::TagEditor { .. } => render_tag_editor_overlay(model, cx).into_any_element(),
         Overlay::ConfirmClear => render_confirm_clear_overlay(model, cx).into_any_element(),
         Overlay::ConfirmDelete { .. } => render_confirm_delete(model, cx),
@@ -601,18 +620,12 @@ fn render_tag_manager(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> A
     if tags.is_empty() { items = items.child(div().text_size(px(12.)).child("还没有标签，可先新建一个。")); }
     for (index, (name, count)) in tags.into_iter().enumerate() {
         let filter = name.clone(); let rename = name.clone(); let delete = name.clone();
-        let input = input.clone();
         let mut row = h_flex().id(SharedString::from(format!("manage-tag-{index}"))).items_center().gap_1()
             .child(keyboard_button(div().id("tag-filter").flex_1().min_w_0().truncate().cursor_pointer().border_1().border_color(accent.opacity(0.0)), accent,
                 cx.listener(move |m, _, _, cx| { m.overlay = Overlay::None; m.set_category(Category::Tag(filter.clone()), cx); }))
                 .text_color(tag_color(&model.tag_colors, name, accent)).child(SharedString::from(format!("{name}  {count}"))))
-            .child(card_button("tag-rename", "edit", "重命名标签", accent, cx.listener(move |m, _, w, cx| {
-                if let Overlay::TagManager { editing, .. } = &mut m.overlay { *editing = Some(rename.clone()); }
-                input.update(cx, |s, cx| s.set_value(rename.clone(), w, cx)); cx.notify();
-            })))
-            .child(card_button("tag-delete", "trash", "删除标签及全部关联记录（需要确认）", accent, cx.listener(move |m, _, _, cx| {
-                if let Overlay::TagManager { deleting, .. } = &mut m.overlay { *deleting = Some(delete.clone()); } cx.notify();
-            })));
+            .child(card_button("tag-rename", "edit", "重命名标签", accent, cx.listener(move |m, _, _, cx| m.begin_global_tag_edit(rename.clone(), false, cx))))
+            .child(card_button("tag-delete", "trash", "删除标签及全部关联记录（需要确认）", accent, cx.listener(move |m, _, _, cx| m.begin_global_tag_edit(delete.clone(), true, cx))));
         for (hex, value) in [(0x60a5fa, "#60a5fa"), (0xf472b6, "#f472b6"), (0x34d399, "#34d399")] {
             let tag = name.clone();
             row = row.child(keyboard_button(div().id(SharedString::from(format!("color-{hex}"))).size(px(14.)).rounded_full().bg(rgb(hex)).border_1().border_color(accent.opacity(0.0)).cursor_pointer(), accent,
@@ -625,14 +638,15 @@ fn render_tag_manager(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> A
 
 fn render_detail_overlay(model: &mut PanelModel, window: &Window, cx: &mut Context<PanelModel>) -> AnyElement {
     let theme = cx.theme().clone();
-    let Overlay::Detail { entry_id, loading, text } = &model.overlay else {
+    let Overlay::Detail { entry_id, loading, text, snapshot, .. } = &model.overlay else {
         return div().into_any_element();
     };
     let entry_id = *entry_id;
     let loading = *loading;
     let text = SharedString::from(text.clone());
-    let entry_index = model.entries.iter().position(|e| e.id == entry_id);
-    let entry = entry_index.map(|index| model.entries[index].clone());
+    let entry_index = model.row_for_entry(entry_id).and_then(|row| model.filtered.get(row).copied());
+    let snapshot = snapshot.clone();
+    let entry = snapshot.as_ref().map(|snapshot| &snapshot.entry);
     let is_image = entry.as_ref().is_some_and(|e| e.content_type == "image");
     let image_thumb = if is_image {
         entry_index.and_then(|index| model.thumbnail(index, true, window, cx))
@@ -727,7 +741,7 @@ fn render_detail_overlay(model: &mut PanelModel, window: &Window, cx: &mut Conte
 
 fn render_tag_editor_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElement {
     let theme = cx.theme().clone();
-    let Overlay::TagEditor { entry_id, tags, input } = &model.overlay else {
+    let Overlay::TagEditor { entry_id, tags, input, .. } = &model.overlay else {
         return div().into_any_element();
     };
     let entry_id = *entry_id;

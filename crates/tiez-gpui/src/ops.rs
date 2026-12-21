@@ -29,8 +29,10 @@ pub enum OpRequest {
     Search { term: String, limit: i32, tag_only: bool, epoch: u64 },
     TagItems { tag: String, epoch: u64 },
     Content { id: i64 },
+    Detail { id: i64, token: u64 },
     Pin { id: i64, pinned: bool },
-    SetTags { id: i64, tags: Vec<String> },
+    LoadTagEdit { id: i64, token: u64 },
+    SetTags { id: i64, expected: tiez_core::services::entries::EntryTagRevision, tags: Vec<String> },
     ReorderPins { orders: Vec<(i64, i64)> },
     Delete { id: i64 },
     ClearHistory,
@@ -49,9 +51,10 @@ pub enum OpRequest {
     InjectEntry { data: ClipboardData, source: String },
     /// Resolve and paste the full stored entry to the captured external target.
     /// Must run on the Tokio runtime (core sleeps with tokio::time).
-    PasteEntry { entry_id: i64, rich: bool, destination: tiez_core::services::clipboard_ops::PanelPaste },
-    ManageTag { old: Option<String>, name: String },
-    DeleteTag { name: String },
+    PasteEntry { entry_id: i64, rich: bool, expected: Option<tiez_core::DetailSnapshot>, destination: tiez_core::services::clipboard_ops::PanelPaste },
+    LoadGlobalTagEdit { name: String, deleting: bool, token: u64 },
+    ManageTag { expected: Option<tiez_core::services::history::GlobalTagEdit>, name: String },
+    DeleteTag { expected: tiez_core::services::history::GlobalTagEdit },
     ResetPreferences,
     Backup { path: String, action: BackupAction },
     /// Stage 3C extension work. UI requests still serialize on this thread.
@@ -79,11 +82,15 @@ pub enum OpReply {
         tag_only: bool,
         epoch: u64,
         error: Option<String>,
+        incomplete: bool,
     },
     TagItemsDone { tag: String, entries: Vec<ClipboardEntry>, epoch: u64, error: Option<String> },
     ContentDone { id: i64, text: String, error: Option<String> },
-    PinDone { old_id: i64, new_id: i64, pinned: bool, error: Option<String> },
-    TagsDone { old_id: i64, new_id: i64, tags: Vec<String>, error: Option<String> },
+    DetailDone { token: u64, entry: Result<tiez_core::DetailSnapshot, String> },
+    PinDone { old_id: i64, new_id: i64, pinned: bool, session_conflict: bool, error: Option<String> },
+    TagEditLoaded { token: u64, expected: Result<tiez_core::services::entries::EntryTagRevision, String> },
+    GlobalTagEditLoaded { token: u64, deleting: bool, expected: Result<tiez_core::services::history::GlobalTagEdit, String> },
+    TagsDone { old_id: i64, new_id: i64, tags: Vec<String>, session_conflict: bool, error: Option<String> },
     ReorderDone { error: Option<String> },
     Deleted { id: i64, error: Option<String> },
     Cleared { error: Option<String> },
@@ -97,10 +104,21 @@ pub enum OpReply {
     AppearanceSaved { error: Option<String> },
     Injected { kind: &'static str, error: Option<String> },
     PasteDone { entry_id: i64, rich: bool, error: Option<String> },
-    TagManaged { error: Option<String> },
+    TagManaged { session_conflict: bool, error: Option<String> },
     PreferencesReset { error: Option<String> },
     BackupDone { action: BackupAction, result: Result<tiez_core::services::backup::BackupInfo, String> },
     Ext(crate::extensions::Reply),
+}
+
+fn tag_managed(core: &Core, result: Result<bool, String>) -> OpReply {
+    match result {
+        Ok(session_conflict) => {
+            core.host.publish(tiez_core::Event::ClipboardChanged);
+            core.host.publish(tiez_core::Event::SyncRequested);
+            OpReply::TagManaged { session_conflict, error: None }
+        }
+        Err(error) => OpReply::TagManaged { session_conflict: false, error: Some(error) },
+    }
 }
 
 fn save_preference(core: &Core, key: String, value: String) -> Result<(), String> {
@@ -176,23 +194,22 @@ fn handle(
 ) -> OpReply {
     match req {
         OpRequest::CardThumbnail(_) => unreachable!("handled by the worker loop"),
-        OpRequest::ManageTag { old, name } => {
-            let name = name.trim().to_string();
-            let result = if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {
-                Err("标签名称应为 1–80 个字符，不能包含控制字符".into())
-            } else if let Some(old) = old {
-                tiez_core::services::history::rename_tag_globally(core, &core.db, &core.session, old, name).map_err(|e| e.to_string())
+        OpRequest::LoadGlobalTagEdit { name, deleting, token } => OpReply::GlobalTagEditLoaded {
+            token, deleting, expected: tiez_core::services::history::global_tag_edit(&core.db, &core.session, &name).map_err(|err| err.to_string()),
+        },
+        OpRequest::ManageTag { expected, name } => {
+            let name = name.trim();
+            let result = if name.is_empty() || name.chars().any(char::is_control) {
+                Err("标签名不能为空或包含控制字符".into())
+            } else if let Some(expected) = expected {
+                tiez_core::services::history::apply_global_tag_edit(core, &expected, Some(name)).map_err(|err| err.to_string())
             } else {
-                tiez_core::services::history::create_new_tag(&core.db, name).map_err(|e| e.to_string())
+                tiez_core::services::history::create_new_tag(&core.db, name.to_owned()).map(|()| false).map_err(|err| err.to_string())
             };
-            if result.is_ok() { core.host.publish(tiez_core::Event::ClipboardChanged); core.host.publish(tiez_core::Event::SyncRequested); }
-            OpReply::TagManaged { error: result.err() }
+            tag_managed(core, result)
         }
-        OpRequest::DeleteTag { name } => {
-            let result = tiez_core::services::history::delete_tag_from_all(&core.db, &core.session, &core.data_dir, name);
-            if result.is_ok() { core.host.publish(tiez_core::Event::ClipboardChanged); core.host.publish(tiez_core::Event::SyncRequested); }
-            OpReply::TagManaged { error: result.err().map(|e| e.to_string()) }
-        }
+        OpRequest::DeleteTag { expected } => tag_managed(core,
+            tiez_core::services::history::apply_global_tag_edit(core, &expected, None).map_err(|err| err.to_string())),
         OpRequest::ResetPreferences => {
             // Deliberate allowlist: never clear the settings table, credentials,
             // network configuration, identity, user presets, history or OS state.
@@ -267,14 +284,15 @@ fn handle(
             }
         }
         OpRequest::Search { term, limit, tag_only, epoch } => {
-            match core.search(term.clone(), limit, tag_only) {
-                Ok(entries) => OpReply::SearchDone { entries, term, tag_only, epoch, error: None },
+            match core.search_with_status(term.clone(), limit, tag_only) {
+                Ok((entries, incomplete)) => OpReply::SearchDone { entries, term, tag_only, epoch, error: None, incomplete },
                 Err(e) => OpReply::SearchDone {
                     entries: Vec::new(),
                     term,
                     tag_only,
                     epoch,
                     error: Some(e.to_string()),
+                    incomplete: false,
                 },
             }
         }
@@ -288,13 +306,19 @@ fn handle(
             Ok(text) => OpReply::ContentDone { id, text, error: None },
             Err(e) => OpReply::ContentDone { id, text: String::new(), error: Some(e.to_string()) },
         },
-        OpRequest::Pin { id, pinned } => match core.pin(id, pinned) {
-            Ok(new_id) => OpReply::PinDone { old_id: id, new_id, pinned, error: None },
-            Err(e) => OpReply::PinDone { old_id: id, new_id: id, pinned, error: Some(e.to_string()) },
+        OpRequest::Detail { id, token } => OpReply::DetailDone {
+            token, entry: core.entry_snapshot(id).map_err(|err| err.to_string()),
         },
-        OpRequest::SetTags { id, tags } => match core.set_tags(id, tags.clone()) {
-            Ok(new_id) => OpReply::TagsDone { old_id: id, new_id, tags, error: None },
-            Err(e) => OpReply::TagsDone { old_id: id, new_id: id, tags, error: Some(e.to_string()) },
+        OpRequest::Pin { id, pinned } => match core.pin_with_result(id, pinned) {
+            Ok(result) => OpReply::PinDone { old_id: id, new_id: result.id, pinned, session_conflict: result.session_conflict, error: None },
+            Err(e) => OpReply::PinDone { old_id: id, new_id: id, pinned, session_conflict: false, error: Some(e.to_string()) },
+        },
+        OpRequest::LoadTagEdit { id, token } => OpReply::TagEditLoaded {
+            token, expected: core.entry_tag_revision(id).map_err(|err| err.to_string()),
+        },
+        OpRequest::SetTags { id, expected, tags } => match core.set_tags(&expected, tags.clone()) {
+            Ok(result) => OpReply::TagsDone { old_id: id, new_id: result.id, tags, session_conflict: result.session_conflict, error: None },
+            Err(e) => OpReply::TagsDone { old_id: id, new_id: id, tags, session_conflict: false, error: Some(e.to_string()) },
         },
         OpRequest::ReorderPins { orders } => match core.reorder_pins(orders) {
             Ok(()) => OpReply::ReorderDone { error: None },
@@ -355,8 +379,8 @@ fn handle(
             tiez_core::services::clipboard::process_new_entry(core, data, Some(source), None);
             OpReply::Injected { kind, error: None }
         }
-        OpRequest::PasteEntry { entry_id, rich, destination } => {
-            let result = runtime.block_on(core.paste_panel_entry(entry_id, rich, destination));
+        OpRequest::PasteEntry { entry_id, rich, expected, destination } => {
+            let result = runtime.block_on(core.paste_panel_entry(entry_id, rich, destination, expected));
             match result {
                 Ok(()) => OpReply::PasteDone { entry_id, rich, error: None },
                 Err(tiez_core::error::AppError::Validation(message)) =>

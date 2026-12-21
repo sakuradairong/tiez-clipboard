@@ -488,6 +488,7 @@ fn cancel_shutdown(model: &mut PanelModel, status: String, window: &mut Window, 
     let attempt = model.desktop.shutdown_attempt;
     model.desktop.recovering = Some(attempt);
     if model.ops_tx.send(OpRequest::CancelShutdown { attempt }).is_err() {
+        model.desktop.recovering = None;
         model.desktop.status = "后台线程已停止，剪贴板采集仍暂停。".into();
     }
     model.show_panel(window, cx);
