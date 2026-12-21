@@ -1,6 +1,7 @@
 //! A dedicated Win32 message loop owns the tray, popup menu and balloons.
 //! No database access or GPUI calls happen on this thread.
 
+use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
 
@@ -17,6 +18,7 @@ use tiez_core::infrastructure::windows_api::window_tracker::PasteTarget;
 
 const CALLBACK: u32 = WM_APP + 40;
 const COMMANDS: u32 = WM_APP + 41;
+const TRAY_RETRY: usize = 1;
 const SHOW: usize = 1;
 const SETTINGS: usize = 2;
 const AUTOSTART: usize = 3;
@@ -37,9 +39,14 @@ pub enum Command {
 pub struct Handle {
     tx: Sender<Command>,
     hwnd: usize,
+    tray_available: Arc<AtomicBool>,
 }
 
 impl Handle {
+    pub fn tray_available(&self) -> bool {
+        self.tray_available.load(Ordering::Acquire)
+    }
+
     pub fn send(&self, command: Command) -> Result<(), String> {
         let shutdown = matches!(command, Command::Shutdown);
         self.tx.send(command).map_err(|_| "桌面集成线程已停止".to_string())?;
@@ -76,6 +83,8 @@ pub fn start(
 ) -> Result<Runtime, String> {
     let (tx, rx) = mpsc::channel();
     let (ready_tx, ready_rx) = mpsc::sync_channel(1);
+    let tray_available = Arc::new(AtomicBool::new(false));
+    let native_availability = tray_available.clone();
     let thread = std::thread::Builder::new().name("tiez-gpui-desktop".into())
         .spawn(move || unsafe {
             // WndProc only enqueues. In particular TrackPopupMenu runs a
@@ -83,7 +92,7 @@ pub fn start(
             let (window_tx, window_rx) = mpsc::channel::<WindowMessage>();
             let mut state = Box::new(State {
                 ui, rx, prefs, autostart, autostart_enabled: None,
-                icon: HICON::default(), added: false,
+                icon: HICON::default(), added: false, tray_available: native_availability,
                 taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             });
             let result = state.create_window(&window_tx);
@@ -123,7 +132,7 @@ pub fn start(
             }
         }).map_err(|e| e.to_string())?;
     match ready_rx.recv().map_err(|e| e.to_string())? {
-        Ok(hwnd) => Ok(Runtime { handle: Handle { tx, hwnd }, thread: Some(thread) }),
+        Ok(hwnd) => Ok(Runtime { handle: Handle { tx, hwnd, tray_available }, thread: Some(thread) }),
         Err(e) => { let _ = thread.join(); Err(e) }
     }
 }
@@ -136,6 +145,7 @@ struct State {
     autostart_enabled: Option<bool>,
     icon: HICON,
     added: bool,
+    tray_available: Arc<AtomicBool>,
     taskbar_created: u32,
 }
 
@@ -164,8 +174,8 @@ impl State {
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, window_tx as *const Sender<WindowMessage> as isize);
         self.refresh_autostart();
         if let Err(e) = self.refresh_icon(hwnd) {
-            let _ = DestroyWindow(hwnd);
-            return Err(e);
+            self.emit(UiEvent::Status(e));
+            SetTimer(Some(hwnd), TRAY_RETRY, 5_000, None);
         }
         Ok(hwnd)
     }
@@ -204,11 +214,19 @@ impl State {
         result
     }
 
+    fn tray_changed(&self) {
+        if self.tray_available.swap(self.added, Ordering::AcqRel) != self.added {
+            self.emit(UiEvent::TrayAvailabilityChanged);
+        }
+    }
+
     unsafe fn set_visible(&mut self, hwnd: HWND, visible: bool) -> Result<(), String> {
         let mut data = self.data(hwnd);
         if !visible {
             if self.added { let _ = Shell_NotifyIconW(NIM_DELETE, &data); }
             self.added = false;
+            self.tray_changed();
+            let _ = KillTimer(Some(hwnd), TRAY_RETRY);
             return Ok(());
         }
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
@@ -216,9 +234,15 @@ impl State {
         data.uCallbackMessage = CALLBACK;
         copy_wide(&mut data.szTip, "TieZ · 左键显示，右键菜单");
         if !Shell_NotifyIconW(if self.added { NIM_MODIFY } else { NIM_ADD }, &data).as_bool() {
+            if self.added { let _ = Shell_NotifyIconW(NIM_DELETE, &data); }
+            self.added = false;
+            self.tray_changed();
+            SetTimer(Some(hwnd), TRAY_RETRY, 5_000, None);
             return Err("无法显示系统托盘图标".into());
         }
         self.added = true;
+        self.tray_changed();
+        let _ = KillTimer(Some(hwnd), TRAY_RETRY);
         Ok(())
     }
 
@@ -316,6 +340,7 @@ impl State {
         let WindowMessage(msg, wp, lp) = message;
         if self.taskbar_created != 0 && msg == self.taskbar_created {
             self.added = false;
+            self.tray_changed();
             if let Err(e) = self.set_visible(hwnd, !self.prefs.hide_tray) {
                 self.emit(UiEvent::Status(e));
                 self.emit(UiEvent::Show);
@@ -329,6 +354,13 @@ impl State {
                 _ => {}
             },
             COMMANDS => return self.commands(hwnd),
+            WM_TIMER if wp == TRAY_RETRY => {
+                if !self.prefs.hide_tray {
+                    let _ = self.refresh_icon(hwnd);
+                } else {
+                    let _ = KillTimer(Some(hwnd), TRAY_RETRY);
+                }
+            }
             WM_SETTINGCHANGE | WM_THEMECHANGED => {
                 if let Err(e) = self.refresh_icon(hwnd) { self.emit(UiEvent::Status(e)); }
                 self.emit(UiEvent::SystemThemeChanged);

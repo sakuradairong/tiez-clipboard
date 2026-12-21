@@ -356,41 +356,56 @@ pub fn place_near_point(pt: POINT, width: i32, height: i32) -> (i32, i32, (i32, 
 /// clamped into the cursor monitor's work area) and show it.
 /// `activate` = take OS focus (keyboard nav + IME); false shows it without
 /// stealing focus (`WS_EX_NOACTIVATE` pinned mode).
-pub fn show_panel_near_cursor(hwnd: HWND, width: i32, height: i32, activate: bool) {
+pub fn logical_size_on_monitor(hwnd: HWND, monitor: HMONITOR, width: i32, height: i32) -> (i32, i32) {
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
+    let (mut dpi_x, mut dpi_y) = (0, 0);
     unsafe {
-        let mut pt = POINT::default();
-        let _ = GetCursorPos(&mut pt);
-        // Model dimensions are logical pixels. SetWindowPos and cursor/work
-        // rectangles are physical pixels in our per-monitor-aware process.
-        use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
-        let mut dpi_x = 0; let mut dpi_y = 0;
-        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
-        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_err() || dpi_x == 0 { dpi_x = GetDpiForWindow(hwnd).max(96); }
-        let (wl, wt, wr, wb) = monitor_work_area(pt);
-        let width = ((width.max(1) as f64 * dpi_x as f64 / 96.).round() as i32).min((wr - wl - 8).max(1));
-        let height = ((height.max(1) as f64 * dpi_x as f64 / 96.).round() as i32).min((wb - wt - 8).max(1));
-        let (x, y, _) = place_near_point(pt, width, height);
-        show_panel_at(hwnd, x, y, width, height, activate);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi_x, &mut dpi_y).is_err() || dpi_x == 0 {
+            dpi_x = GetDpiForWindow(hwnd).max(96);
+        }
+        let (wl, wt, wr, wb) = work_area_of(monitor);
+        let scale = f64::from(dpi_x) / 96.;
+        let width = ((f64::from(width.max(1)) * scale).round() as i32).min((wr - wl - 8).max(1));
+        let height = ((f64::from(height.max(1)) * scale).round() as i32).min((wb - wt - 8).max(1));
+        (width, height)
     }
 }
 
-/// Show the panel at an explicit physical position (x, y in the cursor
-/// monitor's coordinate space) without stealing focus unless `activate`.
-pub fn show_panel_at(hwnd: HWND, x: i32, y: i32, width: i32, height: i32, activate: bool) {
+pub fn show_panel_near_cursor(hwnd: HWND, width: i32, height: i32, activate: bool) -> bool {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_err() { return false; }
+        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        let (width, height) = logical_size_on_monitor(hwnd, monitor, width, height);
+        let (x, y, _) = place_near_point(pt, width, height);
+        show_panel_at(hwnd, x, y, width, height, activate)
+    }
+}
+
+pub fn show_panel_at(hwnd: HWND, x: i32, y: i32, width: i32, height: i32, activate: bool) -> bool {
     unsafe {
         set_noactivate(hwnd, !activate);
-        let _ = SetWindowPos(
-            hwnd,
-            Some(HWND_TOPMOST),
-            x,
-            y,
-            width,
-            height,
-            SWP_SHOWWINDOW | SWP_NOACTIVATE,
-        );
-        if activate {
-            restore_hwnd_focus(hwnd, false);
+        if SetWindowPos(hwnd, Some(HWND_TOPMOST), x, y, width, height, SWP_SHOWWINDOW | SWP_NOACTIVATE).is_err() {
+            return false;
         }
+        if activate { restore_hwnd_focus(hwnd, false); }
+        true
+    }
+}
+
+pub fn anchored_window_size(anchor: HWND, width: i32, height: i32) -> (i32, i32) {
+    let monitor = unsafe { MonitorFromWindow(anchor, MONITOR_DEFAULTTONEAREST) };
+    logical_size_on_monitor(anchor, monitor, width, height)
+}
+
+pub fn logical_client_size(hwnd: HWND) -> Option<(f32, f32)> {
+    use windows::Win32::Foundation::RECT;
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    unsafe {
+        let mut rect = RECT::default();
+        windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect).ok()?;
+        let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.;
+        Some(((rect.right - rect.left) as f32 / scale, (rect.bottom - rect.top) as f32 / scale))
     }
 }
 
@@ -445,6 +460,26 @@ struct PanelFrame {
     region_corners: bool,
     native_sizing: bool,
     size_messages: u32,
+    sizing_origin: Option<(f32, f32)>,
+    ui: smol::channel::Sender<crate::UiMsg>,
+    layout_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl PanelFrame {
+    fn reconcile_layout(&self) {
+        use std::sync::atomic::Ordering;
+        if !self.layout_pending.swap(true, Ordering::AcqRel)
+            && self.ui.try_send(crate::UiMsg::Win(crate::WinEvent::ReconcileFrame(self.layout_pending.clone()))).is_err()
+        {
+            self.layout_pending.store(false, Ordering::Release);
+        }
+    }
+
+    fn end_resize(&mut self, hwnd: HWND) {
+        if let (Some(before), Some(after)) = (self.sizing_origin.take(), logical_client_size(hwnd)) {
+            let _ = self.ui.try_send(crate::UiMsg::Win(crate::WinEvent::UserResize { before, after }));
+        }
+    }
 }
 
 fn panel_dpi_pixels(hwnd: HWND, logical: f32) -> i32 {
@@ -572,29 +607,38 @@ fn update_panel_region(hwnd: HWND) {
 /// Install the panel-only frame before adding THICKFRAME. GPUI 0.3 PopUp
 /// omits that style, only patches top resizing, and dispatches NC clicks to
 /// content before Windows. Keep passive caption/resize out of activation loops.
-pub fn install_panel_frame(hwnd: HWND) {
-    use windows::Win32::UI::Shell::{GetWindowSubclass, SetWindowSubclass};
+pub fn install_panel_frame(hwnd: HWND, ui: smol::channel::Sender<crate::UiMsg>) -> bool {
+    use windows::Win32::UI::Shell::{GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass};
     unsafe {
         if GetWindowSubclass(hwnd, Some(panel_frame_proc), 0x54495a, None).as_bool() {
-            return;
+            return true;
         }
         let region_corners = configure_panel_corners(hwnd);
         if region_corners { update_panel_region(hwnd); }
         let state = Box::into_raw(Box::new(PanelFrame {
             drag: None, region_corners, native_sizing: false, size_messages: 0,
+            sizing_origin: None, ui, layout_pending: Default::default(),
         }));
         if !SetWindowSubclass(hwnd, Some(panel_frame_proc), 0x54495a, state as usize).as_bool() {
             drop(Box::from_raw(state));
-            log::warn!("unable to install panel frame handler");
-            return;
+            return false;
         }
         use windows::Win32::UI::WindowsAndMessaging::*;
         // GPUI's PopUp branch ignores is_resizable when choosing WS_* styles.
         // Keep TOOLWINDOW/TOPMOST/NOACTIVATE, adding only native sizing support.
         let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
         SetWindowLongPtrW(hwnd, GWL_STYLE, style | WS_THICKFRAME.0 as isize);
-        let _ = SetWindowPos(hwnd, None, 0, 0, 0, 0,
-            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE);
+        if SetWindowPos(hwnd, None, 0, 0, 0, 0,
+            SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE).is_ok()
+        {
+            true
+        } else {
+            SetWindowLongPtrW(hwnd, GWL_STYLE, style);
+            if RemoveWindowSubclass(hwnd, Some(panel_frame_proc), 0x54495a).as_bool() {
+                drop(Box::from_raw(state));
+            }
+            false
+        }
     }
 }
 
@@ -644,12 +688,20 @@ unsafe extern "system" fn panel_frame_proc(
                 return LRESULT(0);
             }
             WM_NCLBUTTONUP if resize_cursor(wparam.0 as u32).is_some() => return LRESULT(0),
-            WM_ENTERSIZEMOVE => { (*state).native_sizing = true; }
-            WM_EXITSIZEMOVE => { (*state).native_sizing = false; }
+            WM_ENTERSIZEMOVE => {
+                (*state).native_sizing = true;
+                (*state).sizing_origin = logical_client_size(hwnd);
+            }
+            WM_EXITSIZEMOVE => {
+                (*state).native_sizing = false;
+                (*state).end_resize(hwnd);
+                (*state).reconcile_layout();
+            }
             WM_SIZE => {
                 (*state).size_messages = (*state).size_messages.wrapping_add(1);
                 let result = DefSubclassProc(hwnd, msg, wparam, lparam);
                 if (*state).region_corners { update_panel_region(hwnd); }
+                (*state).reconcile_layout();
                 return result;
             }
             WM_DPICHANGED => {
@@ -680,6 +732,7 @@ unsafe extern "system" fn panel_frame_proc(
                     }
                 }
                 if (*state).region_corners { update_panel_region(hwnd); }
+                (*state).reconcile_layout();
                 // Rebase passive resizing so the next timer keeps GPUI's
                 // suggested-DPI placement.
                 if let Some(PanelDrag::Resize { hit, .. }) = (*state).drag {
@@ -703,7 +756,12 @@ unsafe extern "system" fn panel_frame_proc(
                 if GetCursorPos(&mut cursor).is_ok() && GetWindowRect(hwnd, &mut rect).is_ok() {
                     (*state).drag = Some(PanelDrag::Resize { hit: wparam.0 as u32, cursor, rect });
                     SetCapture(hwnd);
-                    SetTimer(Some(hwnd), DRAG_TIMER, 16, None);
+                    if SetTimer(Some(hwnd), DRAG_TIMER, 16, None) == 0 {
+                        (*state).drag = None;
+                        if GetCapture() == hwnd { let _ = ReleaseCapture(); }
+                    } else {
+                        (*state).sizing_origin = logical_client_size(hwnd);
+                    }
                     set_resize_cursor(wparam.0 as u32);
                 }
                 return LRESULT(0);
@@ -717,7 +775,10 @@ unsafe extern "system" fn panel_frame_proc(
                     // A background NOACTIVATE window cannot capture outside its
                     // visible area reliably. Sample on this window's UI thread
                     // too, without activating it or installing a global hook.
-                    SetTimer(Some(hwnd), DRAG_TIMER, 16, None);
+                    if SetTimer(Some(hwnd), DRAG_TIMER, 16, None) == 0 {
+                        (*state).drag = None;
+                        if GetCapture() == hwnd { let _ = ReleaseCapture(); }
+                    }
                 }
                 return LRESULT(0);
             }
@@ -725,6 +786,7 @@ unsafe extern "system" fn panel_frame_proc(
                 && (msg != WM_TIMER || wparam.0 == DRAG_TIMER) => {
                 if GetAsyncKeyState(VK_LBUTTON.0 as i32) >= 0
                     || GetAsyncKeyState(VK_ESCAPE.0 as i32) < 0 {
+                    (*state).end_resize(hwnd);
                     (*state).drag = None;
                     let _ = KillTimer(Some(hwnd), DRAG_TIMER);
                     if GetCapture() == hwnd { let _ = ReleaseCapture(); }
@@ -737,18 +799,27 @@ unsafe extern "system" fn panel_frame_proc(
                     match drag {
                         PanelDrag::Caption(previous) => {
                             (*state).drag = Some(PanelDrag::Caption(cursor));
-                            let _ = SetWindowPos(hwnd, None,
+                            if SetWindowPos(hwnd, None,
                                 rect.left + cursor.x - previous.x,
                                 rect.top + cursor.y - previous.y, 0, 0,
-                                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER);
+                                SWP_NOACTIVATE | SWP_NOSIZE | SWP_NOZORDER).is_err()
+                            {
+                                (*state).drag = None;
+                                let _ = KillTimer(Some(hwnd), DRAG_TIMER);
+                                if GetCapture() == hwnd { let _ = ReleaseCapture(); }
+                            }
                         }
                         PanelDrag::Resize { hit, cursor: start, rect: initial } => {
                             let next = passive_resize_rect(hwnd, hit, start, initial, cursor);
                             set_resize_cursor(hit);
-                            if next != rect {
-                                let _ = SetWindowPos(hwnd, None, next.left, next.top,
-                                    next.right - next.left, next.bottom - next.top,
-                                    SWP_NOACTIVATE | SWP_NOZORDER);
+                            if next != rect && SetWindowPos(hwnd, None, next.left, next.top,
+                                next.right - next.left, next.bottom - next.top,
+                                SWP_NOACTIVATE | SWP_NOZORDER).is_err()
+                            {
+                                (*state).end_resize(hwnd);
+                                (*state).drag = None;
+                                let _ = KillTimer(Some(hwnd), DRAG_TIMER);
+                                if GetCapture() == hwnd { let _ = ReleaseCapture(); }
                             }
                         }
                     }
@@ -756,16 +827,19 @@ unsafe extern "system" fn panel_frame_proc(
                 return LRESULT(0);
             }
             WM_LBUTTONUP | WM_CANCELMODE if (*state).drag.is_some() => {
+                (*state).end_resize(hwnd);
                 (*state).drag = None;
                 let _ = KillTimer(Some(hwnd), DRAG_TIMER);
                 if GetCapture() == hwnd { let _ = ReleaseCapture(); }
                 return LRESULT(0);
             }
-            WM_CAPTURECHANGED => {
+            WM_CAPTURECHANGED if (*state).drag.is_some() => {
+                (*state).end_resize(hwnd);
                 (*state).drag = None;
                 let _ = KillTimer(Some(hwnd), DRAG_TIMER);
             }
             WM_SHOWWINDOW if wparam.0 == 0 => {
+                (*state).end_resize(hwnd);
                 (*state).drag = None;
                 let _ = KillTimer(Some(hwnd), DRAG_TIMER);
                 if GetCapture() == hwnd { let _ = ReleaseCapture(); }

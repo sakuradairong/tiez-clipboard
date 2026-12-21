@@ -64,7 +64,7 @@ pub enum BackupAction { Create, Inspect, Restore }
 #[derive(Debug)]
 pub enum OpReply {
     ShutdownReady { attempt: u64, error: Option<String> },
-    ShutdownCancelled,
+    ShutdownCancelled { attempt: u64 },
     History {
         entries: Vec<ClipboardEntry>,
         limit: i32,
@@ -226,7 +226,9 @@ fn handle(
             OpReply::ShutdownReady { attempt, error }
         }
         OpRequest::CancelShutdown { attempt } => {
-            core.resume_after_shutdown();
+            if crate::extensions::shutdown::is_current(attempt) {
+                core.resume_after_shutdown();
+            }
             // Reopen admission only after Core recovery. Otherwise a queued
             // pulse could apply entries while the old barrier still closes
             // capture. The token keeps an old recovery out of a newer exit.
@@ -234,7 +236,7 @@ fn handle(
             if !crate::extensions::shutdown::requested() {
                 crate::extensions::resume_after_shutdown(core, runtime);
             }
-            OpReply::ShutdownCancelled
+            OpReply::ShutdownCancelled { attempt }
         }
         OpRequest::LoadHistory { limit, offset, content_type, anchor, epoch } => {
             let result = if let Some(anchor) = anchor {
@@ -357,6 +359,8 @@ fn handle(
             let result = runtime.block_on(core.paste_panel_entry(entry_id, rich, destination));
             match result {
                 Ok(()) => OpReply::PasteDone { entry_id, rich, error: None },
+                Err(tiez_core::error::AppError::Validation(message)) =>
+                    OpReply::PasteDone { entry_id, rich, error: Some(message) },
                 Err(e) => OpReply::PasteDone { entry_id, rich, error: Some(e.to_string()) },
             }
         }
