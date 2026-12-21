@@ -15,6 +15,8 @@ The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0
 
 ### Changed
 
+- GPUI 仅允许对已匹配当前搜索和筛选条件的结果使用键盘粘贴。尾页加载期间仍可使用已确认的行。
+
 - GPUI 在后台分批建立正文搜索索引，支持中英文子串。短词、敏感条目和索引尚未就绪时沿用原有匹配规则，索引只保存在进程内存中。
 - GPUI 为公开、已入库的本地图片保存有容量上限的卡片缩略图，离开可见范围时停止过期的预览任务。
 - 连续入库使用 SQLite 默认自动 WAL checkpoint，保留 NORMAL 同步等级、逐条提交和退出排空。

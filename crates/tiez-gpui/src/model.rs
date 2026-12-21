@@ -218,6 +218,14 @@ pub struct PanelConfig {
     pub customization: theme::Customization,
 }
 
+struct ListRevision {
+    query: String,
+    category: Category,
+    tag_only: bool,
+    epoch: u64,
+    selected_id: Option<i64>,
+}
+
 pub struct PanelModel {
     pub desktop: crate::desktop::State,
     pub entries: Vec<ClipboardEntry>,
@@ -260,7 +268,8 @@ pub struct PanelModel {
     pub loading: bool,
     /// A load was requested while one was in flight: re-request on reply.
     pending_reload: bool,
-    requested_category: Category,
+    requested_list: Option<ListRevision>,
+    displayed_list: Option<ListRevision>,
     /// Positive rows still represent the same database prefix. A capture or
     /// deletion can change offsets, so the next page then reconciles first.
     history_prefix_clean: bool,
@@ -422,7 +431,8 @@ impl PanelModel {
             has_more: false,
             loading: false,
             pending_reload: false,
-            requested_category: Category::All,
+            requested_list: None,
+            displayed_list: None,
             history_prefix_clean: false,
             history_changed_during_load: false,
             history_anchor: None,
@@ -636,16 +646,28 @@ impl PanelModel {
     /// Request the view's data source from the ops worker.
     pub fn request_list(&mut self) {
         self.history_prefix_clean = false;
+        let displayed = self.displayed_list.take();
         if self.loading {
+            if let Some(request) = &mut self.requested_list {
+                request.selected_id = None;
+            }
             self.pending_reload = true;
             return;
         }
         self.loading = true;
-        self.requested_category = self.category.clone();
         self.history_changed_during_load = false;
         self.history_anchor = None;
         self.request_epoch += 1;
         let epoch = self.request_epoch;
+        self.requested_list = Some(ListRevision {
+            query: self.query.clone(),
+            category: self.category.clone(),
+            tag_only: self.tag_only,
+            epoch,
+            selected_id: displayed.as_ref().filter(|list| self.list_matches(list))
+                .and_then(|_| self.filtered.get(self.selected))
+                .map(|&index| self.entries[index].id),
+        });
         let req = if !self.query.is_empty() {
             OpRequest::Search {
                 term: self.query.clone(),
@@ -667,7 +689,26 @@ impl PanelModel {
                 epoch,
             }
         };
-        let _ = self.ops_tx.send(req);
+        if self.ops_tx.send(req).is_err() {
+            self.loading = false;
+            self.requested_list = None;
+            self.status_hint = Some("列表加载失败，操作线程已停止。".into());
+        }
+    }
+
+    fn list_matches(&self, list: &ListRevision) -> bool {
+        list.query == self.query && list.category == self.category && list.tag_only == self.tag_only
+    }
+
+    pub(crate) fn selection_ready(&self) -> bool {
+        self.displayed_list.as_ref().is_some_and(|list| self.list_matches(list))
+    }
+
+    fn accept_list(&mut self, epoch: u64) -> bool {
+        self.displayed_list = self.requested_list.take().filter(|list| {
+            list.epoch == epoch && self.list_matches(list)
+        });
+        self.displayed_list.is_some()
     }
 
     fn apply_entries(&mut self, entries: Vec<ClipboardEntry>, keep_id: Option<i64>, cx: &mut Context<Self>) {
@@ -792,7 +833,7 @@ impl PanelModel {
     }
 
     fn load_more_near(&mut self, row: usize, cx: &mut Context<Self>) {
-        if self.has_more && !self.loading && self.query.is_empty()
+        if self.selection_ready() && self.has_more && !self.loading && self.query.is_empty()
             && !matches!(self.category, Category::Pinned | Category::Tag(_))
             && row.saturating_add(5) >= self.filtered.len() {
             let offset = self.loaded_db_rows;
@@ -801,7 +842,6 @@ impl PanelModel {
             self.history_anchor = anchor;
             if self.history_prefix_clean && offset > 1 && anchor.is_some() {
                 self.loading = true;
-                self.requested_category = self.category.clone();
                 self.history_changed_during_load = false;
                 self.request_epoch += 1;
                 let _ = self.ops_tx.send(OpRequest::LoadHistory {
@@ -835,6 +875,7 @@ impl PanelModel {
     }
 
     pub(crate) fn select_entry(&mut self, id: i64) -> bool {
+        if !self.selection_ready() { return false; }
         let Some(row) = self.row_for_entry(id) else { return false; };
         self.selected = row; true
     }
@@ -844,6 +885,7 @@ impl PanelModel {
     }
 
     fn selected_entry(&self) -> Option<&ClipboardEntry> {
+        if !self.selection_ready() { return None; }
         self.filtered.get(self.selected).map(|&i| &self.entries[i])
     }
 
@@ -963,7 +1005,7 @@ impl PanelModel {
                     return;
                 }
                 let reload = self.finish_load();
-                if reload || !self.query.is_empty() || self.category != self.requested_category
+                if reload || !self.query.is_empty()
                     || self.history_changed_during_load
                 {
                     self.request_list();
@@ -974,6 +1016,7 @@ impl PanelModel {
                     cx.notify();
                     return;
                 }
+                if offset == 0 && !self.accept_list(epoch) { return; }
                 if offset > 0 {
                     if entries.first().map(Self::history_key) != self.history_anchor {
                         self.request_list();
@@ -994,7 +1037,11 @@ impl PanelModel {
                 let accepted = db_rows as i32 - i32::from(self.has_more);
                 self.loaded_db_rows = offset.saturating_add(accepted);
                 self.history_prefix_clean = pageable;
-                let keep = self.selected_entry_id();
+                let keep = if offset == 0 {
+                    self.displayed_list.as_ref().and_then(|list| list.selected_id)
+                } else {
+                    self.selected_entry_id()
+                };
                 self.entries_ordered = true;
                 if offset == 0 {
                     self.apply_entries(entries, keep, cx);
@@ -1013,10 +1060,10 @@ impl PanelModel {
                     cx.notify();
                     return;
                 }
-                if term != self.query || tag_only != self.tag_only {
+                if term != self.query || tag_only != self.tag_only || !self.accept_list(epoch) {
                     return; // stale (category changed mid-flight)
                 }
-                let keep = self.selected_entry_id();
+                let keep = self.displayed_list.as_ref().and_then(|list| list.selected_id);
                 self.entries_ordered = false;
                 self.apply_entries(entries, keep, cx);
             }
@@ -1031,10 +1078,12 @@ impl PanelModel {
                     cx.notify();
                     return;
                 }
-                if !matches!(&self.category, Category::Tag(t) if *t == tag) || !self.query.is_empty() {
+                if !matches!(&self.category, Category::Tag(t) if *t == tag) || !self.query.is_empty()
+                    || !self.accept_list(epoch)
+                {
                     return; // stale
                 }
-                let keep = self.selected_entry_id();
+                let keep = self.displayed_list.as_ref().and_then(|list| list.selected_id);
                 self.entries_ordered = false;
                 self.apply_entries(entries, keep, cx);
             }
@@ -1350,7 +1399,7 @@ impl PanelModel {
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
         self.action_menu = None; self.tools_open = false;
-        if self.filtered.is_empty() {
+        if !self.selection_ready() || self.filtered.is_empty() {
             return;
         }
         let len = self.filtered.len() as isize;
