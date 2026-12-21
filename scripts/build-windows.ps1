@@ -24,7 +24,8 @@ try {
     $hostInfo = & rustc +1.100.1 -vV
     if ($LASTEXITCODE -ne 0 -or $hostInfo -notcontains 'host: x86_64-pc-windows-msvc') { throw 'Use Rust 1.100.1 for x86_64-pc-windows-msvc.' }
     # Only normal compilation. No npm, application execution, test or signer steps.
-    & cargo +1.100.1 build --locked --release --target x86_64-pc-windows-msvc --manifest-path $manifest --bin tiez-gpui
+    $offline = if ($env:CARGO_NET_OFFLINE -eq 'true') { @('--offline') } else { @() }
+    & cargo +1.100.1 build --locked @offline --release --target x86_64-pc-windows-msvc --manifest-path $manifest --bin tiez-gpui
     if ($LASTEXITCODE -ne 0) { throw 'GPUI release build failed.' }
     $binary = Join-Path $repo 'crates/tiez-gpui/target/x86_64-pc-windows-msvc/release/tiez-gpui.exe'
     if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'Missing release executable.' }
