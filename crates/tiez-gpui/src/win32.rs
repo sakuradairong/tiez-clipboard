@@ -459,6 +459,7 @@ struct PanelFrame {
     drag: Option<PanelDrag>,
     region_corners: bool,
     native_sizing: bool,
+    native_size_changed: bool,
     size_messages: u32,
     sizing_origin: Option<(f32, f32)>,
     ui: smol::channel::Sender<crate::UiMsg>,
@@ -616,7 +617,7 @@ pub fn install_panel_frame(hwnd: HWND, ui: smol::channel::Sender<crate::UiMsg>) 
         let region_corners = configure_panel_corners(hwnd);
         if region_corners { update_panel_region(hwnd); }
         let state = Box::into_raw(Box::new(PanelFrame {
-            drag: None, region_corners, native_sizing: false, size_messages: 0,
+            drag: None, region_corners, native_sizing: false, native_size_changed: false, size_messages: 0,
             sizing_origin: None, ui, layout_pending: Default::default(),
         }));
         if !SetWindowSubclass(hwnd, Some(panel_frame_proc), 0x54495a, state as usize).as_bool() {
@@ -690,11 +691,17 @@ unsafe extern "system" fn panel_frame_proc(
             WM_NCLBUTTONUP if resize_cursor(wparam.0 as u32).is_some() => return LRESULT(0),
             WM_ENTERSIZEMOVE => {
                 (*state).native_sizing = true;
+                (*state).native_size_changed = false;
                 (*state).sizing_origin = logical_client_size(hwnd);
             }
+            WM_SIZING => { (*state).native_size_changed = true; }
             WM_EXITSIZEMOVE => {
                 (*state).native_sizing = false;
-                (*state).end_resize(hwnd);
+                if (*state).native_size_changed {
+                    (*state).end_resize(hwnd);
+                } else {
+                    (*state).sizing_origin = None;
+                }
                 (*state).reconcile_layout();
             }
             WM_SIZE => {

@@ -1,7 +1,7 @@
 //! A process-local FTS index over stored, public payloads. The index shares
 //! SQLite transactions with history updates and never enters the database file.
 use rusqlite::{params, Connection, OptionalExtension, Result};
-use std::sync::{atomic::{AtomicUsize, Ordering}, mpsc, Arc};
+use std::sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc, Arc};
 use std::time::{Duration, Instant};
 
 use crate::database::{public_history_payload_sql, DbState};
@@ -28,8 +28,11 @@ impl Drop for InteractiveSearch {
     }
 }
 
-fn setup(conn: &Connection, wake: mpsc::SyncSender<()>) -> Result<()> {
+fn setup(conn: &Connection, wake: mpsc::SyncSender<()>, available: Arc<AtomicBool>) -> Result<()> {
     conn.execute_batch("ATTACH DATABASE ':memory:' AS tiez_search;")?;
+    conn.create_scalar_function("tiez_search_available", 0, rusqlite::functions::FunctionFlags::SQLITE_UTF8, move |_| {
+        Ok(available.load(Ordering::Acquire))
+    })?;
     conn.create_scalar_function("tiez_search_wake", 0, rusqlite::functions::FunctionFlags::SQLITE_UTF8, move |_| {
         let _ = wake.try_send(());
         Ok(0i64)
@@ -240,6 +243,7 @@ pub(crate) fn spawn(db: &Arc<DbState>, lifecycle: &Arc<WriteLifecycle>) {
         let mut setup_wake = Some(wake);
         let mut indexed = false;
         let mut batch = BATCH;
+        let available = Arc::new(AtomicBool::new(true));
         loop {
             if indexed {
                 if requests.recv().is_err() { return; }
@@ -259,7 +263,7 @@ pub(crate) fn spawn(db: &Arc<DbState>, lifecycle: &Arc<WriteLifecycle>) {
                 let Ok(conn) = db.conn.try_lock() else { continue };
                 let locked_at = Instant::now();
                 let result = if let Some(wake) = setup_wake.take() {
-                    setup(&conn, wake).map(|()| false)
+                    setup(&conn, wake, available.clone()).map(|()| false)
                 } else if indexed {
                     refresh_dirty(&conn, batch)
                 } else {
@@ -279,6 +283,7 @@ pub(crate) fn spawn(db: &Arc<DbState>, lifecycle: &Arc<WriteLifecycle>) {
                     }
                     Ok((false, false)) => {}
                     failure => {
+                        available.store(false, Ordering::Release);
                         eprintln!("Search index unavailable: {failure:?}");
                         if let Err(err) = discard(&conn) {
                             eprintln!("Search index cleanup failed: {err}");
@@ -294,13 +299,13 @@ pub(crate) fn spawn(db: &Arc<DbState>, lifecycle: &Arc<WriteLifecycle>) {
 }
 
 pub(super) fn ready(conn: &Connection) -> bool {
-    conn.prepare_cached("SELECT ready FROM tiez_search.tiez_progress")
+    conn.prepare_cached("SELECT ready AND tiez_search_available() FROM tiez_search.tiez_progress")
         .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
         .unwrap_or(false)
 }
 
 pub(super) fn prunable_count(conn: &Connection) -> Option<i32> {
-    conn.prepare_cached("SELECT prunable FROM tiez_search.tiez_progress WHERE ready")
+    conn.prepare_cached("SELECT prunable FROM tiez_search.tiez_progress WHERE ready AND tiez_search_available()")
         .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
         .ok().flatten()
 }

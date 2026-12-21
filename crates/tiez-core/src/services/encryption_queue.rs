@@ -58,6 +58,7 @@ fn worker(db_state: Arc<DbState>, rx: Receiver<QueueMessage>) {
     while let Ok(message) = rx.recv() {
         match message {
             QueueMessage::Job(job) => {
+                if matches!(job.action, EncryptionAction::Decrypt) { continue; }
                 if run(job).is_err() {
                     pending.insert(job.id, job);
                 } else {
