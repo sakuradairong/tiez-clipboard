@@ -1,8 +1,7 @@
 use crate::database::{clean_tags, known_history_tags_sql, ENCRYPTED_PAYLOAD_SQL, CLEARABLE_HISTORY_SQL};
-use rusqlite::OptionalExtension;
 use crate::database::{
     calc_image_hash, calc_legacy_text_hash, calc_text_hash, has_sensitive_tag, is_text_type,
-    save_image_to_file, uses_text_content_hash, ENCRYPT_PREFIX,
+    stage_image_file, uses_text_content_hash, ENCRYPT_PREFIX,
 };
 use crate::domain::models::ClipboardEntry;
 use crate::infrastructure::encryption;
@@ -119,6 +118,10 @@ pub trait ClipboardRepository {
     ) -> Result<Option<(String, String, Option<String>)>, String>;
 }
 
+pub type SyncHistoryRow = (
+    String, String, i64, Option<String>, String, i64, i64, String, String, i32, String, i32, i64, i64,
+);
+
 pub struct SqliteClipboardRepository {
     conn: Arc<Mutex<Connection>>,
 }
@@ -126,6 +129,271 @@ pub struct SqliteClipboardRepository {
 impl SqliteClipboardRepository {
     pub fn new(conn: Arc<Mutex<Connection>>) -> Self {
         Self { conn }
+    }
+
+    pub fn search_with_status(
+        &self,
+        query: &str,
+        limit: i32,
+        tag_only: bool,
+    ) -> Result<(Vec<ClipboardEntry>, bool), String> {
+        #[cfg(not(feature = "portable"))]
+        let _interactive = super::search_index::InteractiveSearch::begin();
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+
+        let term = query.trim().to_lowercase();
+        if term.is_empty() {
+            return Ok((Vec::new(), false));
+        }
+
+        let mut results: Vec<ClipboardEntry> = Vec::new();
+        let mut seen: HashSet<i64> = HashSet::new();
+        #[cfg(not(feature = "portable"))]
+        let index_ready = super::search_index::ready(&conn);
+        #[cfg(feature = "portable")]
+        let index_ready = false;
+        #[cfg(not(feature = "portable"))]
+        let expression = if !tag_only && index_ready {
+            super::search_index::match_expression(&term).filter(|expr| super::search_index::use_candidates(&conn, expr))
+        } else {
+            None
+        };
+        #[cfg(feature = "portable")]
+        let expression: Option<String> = None;
+        let mut incomplete = false;
+
+        let public_payload = crate::database::public_history_payload_sql();
+        let known_tags = crate::database::known_history_tags_sql();
+        let protected = format!("NOT {public_payload}");
+        // 1) SQL search for non-sensitive (plaintext) entries
+        let sql_non_sensitive = if tag_only {
+            // When enough tags match, walking the timestamp index can
+            // satisfy LIMIT without loading every candidate's payload.
+            let enough_tags = limit > 0 && conn.prepare_cached(
+                "SELECT EXISTS(SELECT 1 FROM entry_tags WHERE tag LIKE '%' || ?1 || '%'
+                               LIMIT 1 OFFSET ?2)"
+            ).and_then(|mut stmt| stmt.query_row(params![term, limit - 1], |row| row.get::<_, bool>(0)))
+                .map_err(|e| e.to_string())?;
+            let index = if enough_tags { "INDEXED BY idx_clipboard_history_timestamp" } else { "" };
+            format!(
+                "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.timestamp, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path
+                 FROM clipboard_history ch {index}
+                 WHERE {public_payload}
+                   AND ch.id IN (
+                       SELECT entry_id FROM entry_tags WHERE tag LIKE '%' || ?1 || '%'
+                   )
+                 ORDER BY ch.timestamp DESC, ch.id DESC
+                 LIMIT ?2"
+            )
+        } else {
+            let body_matches = "ch.content LIKE '%' || ?1 || '%' OR ch.source_app LIKE '%' || ?1 || '%'";
+            let tag_candidates = "SELECT entry_id FROM entry_tags WHERE tag LIKE '%' || ?1 || '%'";
+            let analysis_candidates = "SELECT ia.entry_id FROM clipboard_image_analysis ia
+                JOIN clipboard_history current ON current.id = ia.entry_id AND current.content_hash = ia.content_hash
+                WHERE ia.ocr_text LIKE '%' || ?1 || '%' OR ia.qr_codes LIKE '%' || ?1 || '%'";
+            let matches = if expression.is_some() {
+                format!("ch.id IN (
+                    SELECT ch.id FROM tiez_search.tiez_postings
+                    CROSS JOIN clipboard_history ch ON ch.id = tiez_postings.rowid
+                    WHERE tiez_postings MATCH ?3 AND ({body_matches})
+                    UNION ALL
+                    SELECT ch.id FROM (
+                        SELECT id FROM tiez_search.tiez_scan
+                        UNION ALL SELECT id FROM tiez_search.tiez_dirty
+                    ) found CROSS JOIN clipboard_history ch ON ch.id = found.id
+                    WHERE {body_matches}
+                    UNION ALL {tag_candidates}
+                    UNION ALL {analysis_candidates}
+                )")
+            } else {
+                format!("{body_matches} OR ch.id IN ({tag_candidates}) OR ch.id IN ({analysis_candidates})")
+            };
+            format!(
+                "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.timestamp, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path
+                 FROM clipboard_history ch
+                 WHERE ({matches})
+                   AND {public_payload}
+                 ORDER BY ch.timestamp DESC, ch.id DESC
+                 LIMIT ?2"
+            )
+        };
+
+        let mut stmt = conn
+            .prepare_cached(&sql_non_sensitive)
+            .map_err(|e| e.to_string())?;
+        let arguments: &[&dyn rusqlite::ToSql] = match &expression {
+            Some(expression) => &[&term, &limit, expression],
+            None => &[&term, &limit],
+        };
+        let rows = stmt
+            .query_map(arguments, |row| {
+                let tags_str: String = row.get(8)?;
+                let tags: Vec<String> = serde_json::from_str(&tags_str).map_err(|err| {
+                    rusqlite::Error::FromSqlConversionFailure(8, rusqlite::types::Type::Text, Box::new(err))
+                })?;
+                let content_raw: String = row.get(2)?;
+                let preview_raw: String = row.get(6)?;
+                let html_raw: Option<String> = row.get(3).ok();
+                let content = self.decrypt_owned(content_raw);
+                let preview = self.decrypt_owned(preview_raw);
+                let html_content = html_raw.map(|html| self.decrypt_owned(html));
+
+                Ok(ClipboardEntry {
+                    id: row.get(0)?,
+                    content_type: row.get(1)?,
+                    content,
+                    html_content,
+                    source_app: row.get(4)?,
+                    timestamp: row.get(5)?,
+                    preview,
+                    is_pinned: row.get::<_, i32>(7)? == 1,
+                    tags,
+                    use_count: row.get(9).unwrap_or(0),
+                    is_external: row.get::<_, i32>(10)? == 1,
+                    pinned_order: row.get(11).unwrap_or(0),
+                    source_app_path: row.get(12).unwrap_or(None),
+                    file_preview_exists: true,
+                })
+            })
+            .map_err(|e| e.to_string())?;
+
+        for row in rows {
+            let entry = row.map_err(|err| err.to_string())?;
+            if seen.insert(entry.id) { results.push(entry); }
+        }
+        let limit = limit.max(0) as usize;
+        let floor = (results.len() == limit).then(|| results.last())
+            .flatten().map(|entry| (entry.timestamp, entry.id));
+        // A full public page is only a lower bound on the newest matching
+        // timestamp. Search protected entries that could beat its last row.
+        if limit > 0 {
+            let mut cursor = None::<(i64, i64)>;
+            let batch_size = 128;
+            let candidates = if index_ready {
+                "ch.id IN (SELECT id FROM tiez_search.tiez_scan WHERE protected
+                    UNION SELECT id FROM tiez_search.tiez_dirty)".to_owned()
+            } else {
+                protected.clone()
+            };
+            let mut protected_matches = 0;
+            let sql_sensitive = format!(
+                "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.timestamp, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path, COALESCE({known_tags}, 0)
+                 FROM clipboard_history ch
+                 WHERE ({candidates}) AND {protected}
+                   AND (?1 IS NULL OR (ch.timestamp, ch.id) < (?1, ?2))
+                   AND (?4 IS NULL OR (ch.timestamp, ch.id) > (?4, ?5))
+                 ORDER BY ch.timestamp DESC, ch.id DESC
+                 LIMIT ?3"
+            );
+
+            loop {
+                let mut stmt = conn.prepare_cached(&sql_sensitive).map_err(|e| e.to_string())?;
+                let rows = stmt
+                    .query_map(params![cursor.map(|key| key.0), cursor.map(|key| key.1), batch_size,
+                        floor.map(|key| key.0), floor.map(|key| key.1)], |row| {
+                        let tags_str: Option<String> = row.get(8)?;
+                        let tags = tags_str.as_deref().and_then(|raw| serde_json::from_str(raw).ok());
+                        let known: bool = row.get(13)?;
+                        let entry = ClipboardEntry {
+                            id: row.get(0)?,
+                            content_type: row.get(1)?,
+                            content: row.get(2)?,
+                            html_content: row.get(3)?,
+                            source_app: row.get(4)?,
+                            timestamp: row.get(5)?,
+                            preview: row.get(6)?,
+                            is_pinned: row.get::<_, i32>(7)? == 1,
+                            tags: tags.unwrap_or_default(),
+                            use_count: row.get(9)?,
+                            is_external: row.get::<_, i32>(10)? == 1,
+                            pinned_order: row.get(11)?,
+                            source_app_path: row.get(12)?,
+                            file_preview_exists: true,
+                        };
+                        Ok((entry, known))
+                    })
+                    .map_err(|e| e.to_string())?;
+
+                let mut scanned = false;
+                for entry in rows {
+                    let (mut entry, known) = entry.map_err(|err| err.to_string())?;
+                    cursor = Some((entry.timestamp, entry.id));
+                    scanned = true;
+                    if !known { incomplete = true; continue; }
+                    let tag_match = entry.tags.iter().any(|tag| tag.to_lowercase().contains(&term));
+                    let Some(content) = self.try_decrypt_text(&entry.content) else { incomplete = true; continue; };
+                    let Some(preview) = self.try_decrypt_text(&entry.preview) else { incomplete = true; continue; };
+                    let html = if let Some(raw) = entry.html_content.as_deref() {
+                        let Some(html) = self.try_decrypt_text(raw) else { incomplete = true; continue; };
+                        Some(html)
+                    } else {
+                        None
+                    };
+                    let matches = tag_match || (!tag_only && (content.to_lowercase().contains(&term)
+                        || entry.source_app.to_lowercase().contains(&term)));
+                    if matches && seen.insert(entry.id) {
+                        entry.content = content;
+                        entry.preview = preview;
+                        entry.html_content = html;
+                        results.push(entry);
+                        protected_matches += 1;
+                        if protected_matches == limit { break; }
+                    }
+                }
+                if !scanned || protected_matches == limit { break; }
+
+            }
+        }
+
+        results.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then(b.id.cmp(&a.id)));
+        results.truncate(limit);
+        Ok((results, incomplete))
+    }
+
+    pub fn public_sync_rows(
+        &self, conn: &Connection, limit: i64, offset: i64,
+    ) -> Result<Vec<SyncHistoryRow>, String> {
+        let mut stmt = conn.prepare_cached(&format!(
+            "SELECT content_type, content, content_hash, html_content, source_app, timestamp,
+                    sync_updated_at, sync_updated_by, preview, is_pinned, tags, use_count, pinned_order,
+                    content_hash_version FROM clipboard_history ch WHERE {}
+                    ORDER BY id ASC LIMIT ?1 OFFSET ?2", crate::database::public_history_payload_sql()
+        )).map_err(|err| err.to_string())?;
+        let rows = stmt.query_map(params![limit, offset], |row| Ok((
+            row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?,
+            row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?,
+            row.get(12)?, row.get(13)?,
+        ))).map_err(|err| err.to_string())?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())
+    }
+
+    pub(crate) fn delete_for_sync(
+        &self, kind: &str, hash: i64, deleted_at: i64, data_dir: &std::path::Path,
+    ) -> Result<Option<i64>, String> {
+        let mut conn = self.conn.lock().map_err(|err| err.to_string())?;
+        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
+            .map_err(|err| err.to_string())?;
+        let selected = {
+            let mut stmt = tx.prepare_cached(&format!(
+                "SELECT ch.id, ({} AND ch.is_pinned = 0), ch.content, ch.html_content, ch.is_external,
+                        MAX(ch.timestamp, ch.sync_updated_at)
+                 FROM clipboard_history ch WHERE ch.content_type = ?1 AND ch.content_hash = ?2
+                 ORDER BY ch.id DESC LIMIT 1", crate::database::public_history_payload_sql()
+            )).map_err(|err| err.to_string())?;
+            let mut rows = stmt.query(params![kind, hash]).map_err(|err| err.to_string())?;
+            rows.next().map_err(|err| err.to_string())?.map(|row| -> rusqlite::Result<_> {
+                Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?, row.get::<_, String>(2)?,
+                    row.get::<_, Option<String>>(3)?, row.get::<_, bool>(4)?, row.get::<_, i64>(5)?))
+            }).transpose().map_err(|err| err.to_string())?
+        };
+        let Some((id, true, content, html, external, version)) = selected else { return Ok(None); };
+        if version > deleted_at { return Ok(None); }
+        let root = data_dir.join("attachments");
+        let cleanup = self.collect_attachment_paths_for_cleanup(&content, html.as_deref(), external, &root);
+        self.delete_with_conn(&tx, id, None)?;
+        tx.commit().map_err(|err| err.to_string())?;
+        self.cleanup_unreferenced_attachment_paths_with_conn(&conn, cleanup, &root);
+        Ok(Some(id))
     }
 
     pub fn encrypt_entry_with_conn(&self, conn: &Connection, id: i64) -> Result<(), String> {
@@ -514,7 +782,11 @@ impl SqliteClipboardRepository {
                     return;
                 };
                 let path = PathBuf::from(content);
-                referenced_paths.insert(std::fs::canonicalize(&path).unwrap_or(path));
+                let Ok(resolved) = std::fs::canonicalize(&path) else {
+                    eprintln!("Attachment cleanup skipped: a surviving file reference could not be verified.");
+                    return;
+                };
+                referenced_paths.insert(resolved);
             }
 
             if let Some(html_raw) = html_raw {
@@ -525,7 +797,11 @@ impl SqliteClipboardRepository {
                 };
                 if let Some(payload) = Self::extract_rich_image_fallback_payload(&html) {
                     if let Some(path) = Self::fallback_payload_to_path(&payload) {
-                        referenced_paths.insert(std::fs::canonicalize(&path).unwrap_or(path));
+                        let Ok(resolved) = std::fs::canonicalize(&path) else {
+                    eprintln!("Attachment cleanup skipped: a surviving file reference could not be verified.");
+                    return;
+                };
+                referenced_paths.insert(resolved);
                     }
                 }
             }
@@ -563,33 +839,10 @@ impl SqliteClipboardRepository {
         let mut final_content = Cow::Borrowed(entry.content.as_str());
         let mut final_is_external = entry.is_external;
 
-        // Externalize image if possible
-        if entry.content_type == "image" && entry.content.starts_with("data:image/") {
-            if let Some(dir) = data_dir {
-                if let Some(path) = save_image_to_file(&entry.content, dir) {
-                    final_content = Cow::Owned(path);
-                    final_is_external = true;
-                }
-            }
-        }
-
         let calculated_hash = if entry.content_type == "image" {
-            if entry.content.starts_with("data:") {
-                calc_image_hash(&entry.content).unwrap_or(0)
-            } else {
-                if let Ok(img) = image::open(&entry.content) {
-                    let thumb = img.resize_exact(32, 32, image::imageops::FilterType::Nearest);
-                    use std::collections::hash_map::DefaultHasher;
-                    use std::hash::{Hash, Hasher};
-                    let mut hasher = DefaultHasher::new();
-                    thumb.as_bytes().hash(&mut hasher);
-                    hasher.finish() as i64
-                } else {
-                    0
-                }
-            }
+            calc_image_hash(&entry.content).unwrap_or(0)
         } else {
-            calc_text_hash(&final_content) as i64
+            calc_text_hash(&entry.content) as i64
         };
 
         let mut cleaned_tags = clean_tags(&entry.tags);
@@ -611,6 +864,20 @@ impl SqliteClipboardRepository {
         }
 
         let should_encrypt = was_protected || has_sensitive_tag(&cleaned_tags);
+        // Protected images stay inline and are protected by the history
+        // transaction. An outer owner transaction must also keep the image
+        // inline, since only that owner can confirm its final commit.
+        let staged_image = if !should_encrypt && conn.is_autocommit()
+            && entry.content_type == "image" && entry.content.starts_with("data:image/")
+        {
+            data_dir.and_then(|dir| stage_image_file(&entry.content, dir))
+        } else {
+            None
+        };
+        if let Some(path) = staged_image.as_ref().and_then(|image| image.path.to_str()) {
+            final_content = Cow::Borrowed(path);
+            final_is_external = true;
+        }
         let store_text = |text: &str| self.maybe_encrypt_text(text);
         let stored_content = should_encrypt.then(|| store_text(&final_content)).transpose()?;
         let stored_preview = should_encrypt.then(|| store_text(&entry.preview)).transpose()?;
@@ -621,7 +888,7 @@ impl SqliteClipboardRepository {
         let html_content = stored_html.as_deref().or(entry.html_content.as_deref());
         let tags_json = serde_json::to_string(&cleaned_tags).unwrap_or_else(|_| "[]".to_string());
 
-        with_repository_savepoint(conn, || {
+        let result = with_repository_savepoint(conn, || {
             // Re-adding an item must clear an older delete tombstone in the same
             // database unit as the history row and normalized tags. Version-1
             // tombstones are ambiguous because pre-version peers emitted both
@@ -650,7 +917,7 @@ impl SqliteClipboardRepository {
                             is_external = ?9,
                             source_app_path = ?10,
                             use_count = use_count + 1,
-                            sync_updated_at = ?11,
+                            sync_updated_at = MAX(sync_updated_at + 1, ?11),
                             sync_updated_by = COALESCE((SELECT value FROM settings WHERE key = 'app.anon_id'), '')
                          WHERE id = ?12",
                     )
@@ -706,7 +973,11 @@ impl SqliteClipboardRepository {
                 self.sync_entry_tags_with_conn(conn, new_id, &cleaned_tags)?;
                 Ok(new_id)
             }
-        })
+        });
+        if result.is_ok() {
+            if let Some(image) = staged_image { image.keep(); }
+        }
+        result
     }
 
     /// A successful capture may reuse an existing row or externalize an
@@ -772,40 +1043,6 @@ impl SqliteClipboardRepository {
         Ok(())
     }
 
-    pub(crate) fn paste_version(&self, id: i64) -> Result<Option<(i64, i64, String, i64)>, String> {
-        let conn = self.conn.lock().map_err(|err| err.to_string())?;
-        conn.query_row(
-            "SELECT timestamp, sync_updated_at, sync_updated_by, content_hash FROM clipboard_history WHERE id = ?1",
-            [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        ).optional().map_err(|err| err.to_string())
-    }
-
-    pub(crate) fn delete_after_paste(
-        &self, id: i64, version: &(i64, i64, String, i64), data_dir: &std::path::Path,
-    ) -> Result<bool, String> {
-        let conn = self.conn.lock().map_err(|err| err.to_string())?;
-        let attachments = data_dir.join("attachments");
-        let paths = with_repository_savepoint(&conn, || {
-            let row: Option<(String, Option<String>, String, bool)> = conn.query_row(
-                &format!("SELECT ch.content, ch.html_content, ch.preview, ch.is_external FROM clipboard_history ch
-                    WHERE ch.id = ?1 AND ch.timestamp = ?2 AND ch.sync_updated_at = ?3 AND ch.sync_updated_by = ?4
-                        AND ch.content_hash = ?5 AND ({CLEARABLE_HISTORY_SQL})"),
-                params![id, version.0, version.1, version.2, version.3],
-                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-            ).optional().map_err(|err| err.to_string())?;
-            let Some((content, html, _preview, external)) = row else { return Ok(None); };
-            let paths = self.collect_attachment_paths_for_cleanup(&content, html.as_deref(), external, &attachments);
-            self.delete_with_conn(&conn, id, None)?;
-            Ok(Some(paths))
-        })?;
-        if let Some(paths) = paths {
-            self.cleanup_unreferenced_attachment_paths_with_conn(&conn, paths, &attachments);
-            Ok(true)
-        } else {
-            Ok(false)
-        }
-    }
-
     pub fn delete_with_conn(
         &self,
         conn: &Connection,
@@ -814,9 +1051,9 @@ impl SqliteClipboardRepository {
     ) -> Result<(), String> {
         let entry = conn
             .query_row(
-                "SELECT content, html_content, is_external, content_type, content_hash,
-                        content_hash_version
-                 FROM clipboard_history WHERE id = ?",
+                &format!("SELECT content, html_content, is_external, content_type, content_hash,
+                        content_hash_version, {} FROM clipboard_history ch WHERE id = ?1",
+                         crate::database::public_history_payload_sql()),
                 [id],
                 |row| {
                     Ok((
@@ -826,6 +1063,7 @@ impl SqliteClipboardRepository {
                         row.get::<_, String>(3)?,
                         row.get::<_, i64>(4)?,
                         row.get::<_, i64>(5)?,
+                        row.get::<_, bool>(6)?,
                     ))
                 },
             )
@@ -858,13 +1096,9 @@ impl SqliteClipboardRepository {
             // Tombstone, history, and normalized tags are one database unit. If
             // legacy ciphertext cannot be decrypted, retain its stored hash
             // semantics rather than manufacturing a v2 hash from ciphertext bytes.
-            self.upsert_tombstone_with_conn(
-                conn,
-                &entry.3,
-                tombstone_hash,
-                tombstone_hash_version,
-                now_ms(),
-            )?;
+            if entry.6 {
+                self.upsert_tombstone_with_conn(conn, &entry.3, tombstone_hash, tombstone_hash_version, now_ms())?;
+            }
             conn.execute("DELETE FROM clipboard_history WHERE id = ?", [id])
                 .map_err(|e| e.to_string())?;
             conn.execute("DELETE FROM entry_tags WHERE entry_id = ?", params![id])
@@ -1028,7 +1262,7 @@ impl SqliteClipboardRepository {
         is_pinned: bool,
     ) -> Result<(), String> {
         let updated_at = now_ms();
-        if is_pinned {
+        let changed = if is_pinned {
             // Set pinned_order to max + 1 so it appears at top
             conn.execute(
                 "UPDATE clipboard_history 
@@ -1038,7 +1272,7 @@ impl SqliteClipboardRepository {
                      sync_updated_by = COALESCE((SELECT value FROM settings WHERE key = 'app.anon_id'), '')
                  WHERE id = ?1",
                 params![id, updated_at],
-            ).map_err(|e| e.to_string())?;
+            ).map_err(|e| e.to_string())?
         } else {
             conn.execute(
                 "UPDATE clipboard_history
@@ -1049,8 +1283,9 @@ impl SqliteClipboardRepository {
                  WHERE id = ?1",
                 params![id, updated_at],
             )
-            .map_err(|e| e.to_string())?;
-        }
+            .map_err(|e| e.to_string())?
+        };
+        if changed != 1 { return Err("条目已更改或移除，请刷新后重试置顶。".into()); }
         Ok(())
     }
 
@@ -1252,10 +1487,12 @@ impl SqliteClipboardRepository {
         if let Some(row) = rows.next().map_err(|e| e.to_string())? {
             let content: String = row.get(0).map_err(|e| e.to_string())?;
             let content_type: String = row.get(1).map_err(|e| e.to_string())?;
-            let html_raw: Option<String> = row.get(2).map_err(|e| e.to_string()).unwrap_or(None);
-            let html_content = html_raw.map(|v| self.maybe_decrypt_text(&v));
+            let html_raw: Option<String> = row.get(2).map_err(|e| e.to_string())?;
+            let decode = |raw: &str| self.try_decrypt_text(raw)
+                .ok_or_else(|| "无法读取受保护的条目，请保留记录并重试。".to_string());
+            let html_content = html_raw.as_deref().map(decode).transpose()?;
             Ok(Some((
-                self.maybe_decrypt_text(&content),
+                decode(&content)?,
                 content_type,
                 html_content,
             )))
@@ -1365,277 +1602,8 @@ impl ClipboardRepository for SqliteClipboardRepository {
         Ok(mapped_rows)
     }
 
-    fn search(
-        &self,
-        query: &str,
-        limit: i32,
-        tag_only: bool,
-    ) -> Result<Vec<ClipboardEntry>, String> {
-        #[cfg(not(feature = "portable"))]
-        let _interactive = super::search_index::InteractiveSearch::begin();
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-
-        let term = query.trim().to_lowercase();
-        if term.is_empty() {
-            return Ok(Vec::new());
-        }
-
-        #[cfg(feature = "portable")]
-        {
-            // Portable version: Data is NOT encrypted, use conventional SQL LIKE search (fastest)
-            let sql = if tag_only {
-                "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.timestamp, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path
-                 FROM clipboard_history ch
-                 WHERE EXISTS (
-                     SELECT 1 FROM entry_tags et
-                     WHERE et.entry_id = ch.id
-                       AND et.tag LIKE '%' || ?1 || '%'
-                 )
-                 ORDER BY ch.timestamp DESC
-                 LIMIT ?2"
-            } else {
-                "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.timestamp, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path
-                 FROM clipboard_history ch
-                 WHERE ch.content LIKE '%' || ?1 || '%'
-                    OR ch.source_app LIKE '%' || ?1 || '%'
-                    OR EXISTS (
-                        SELECT 1 FROM entry_tags et
-                        WHERE et.entry_id = ch.id
-                          AND et.tag LIKE '%' || ?1 || '%'
-                    )
-                    OR EXISTS (
-                        SELECT 1 FROM clipboard_image_analysis ia
-                        WHERE ia.entry_id = ch.id
-                          AND ia.content_hash = ch.content_hash
-                          AND (
-                              ia.ocr_text LIKE '%' || ?1 || '%'
-                              OR ia.qr_codes LIKE '%' || ?1 || '%'
-                          )
-                    )
-                 ORDER BY ch.timestamp DESC
-                 LIMIT ?2"
-            };
-
-            let mut stmt = conn.prepare_cached(sql).map_err(|e| e.to_string())?;
-
-            let rows = stmt
-                .query_map(params![term, limit], |row| {
-                    let tags_str: String =
-                        row.get::<_, String>(8).unwrap_or_else(|_| "[]".to_string());
-                    Ok(ClipboardEntry {
-                        id: row.get(0)?,
-                        content_type: row.get(1)?,
-                        content: row.get(2)?,
-                        html_content: row.get(3).ok(),
-                        source_app: row.get(4)?,
-                        timestamp: row.get(5)?,
-                        preview: row.get(6)?,
-                        is_pinned: row.get::<_, i32>(7)? == 1,
-                        tags: serde_json::from_str(&tags_str).unwrap_or_default(),
-                        use_count: row.get(9).unwrap_or(0),
-                        is_external: row.get::<_, i32>(10)? == 1,
-                        pinned_order: row.get(11).unwrap_or(0),
-                        source_app_path: row.get(12).unwrap_or(None),
-                        file_preview_exists: true, // Simplified for search
-                    })
-                })
-                .map_err(|e| e.to_string())?;
-
-            let mut results = Vec::new();
-            for row in rows {
-                results.push(row.map_err(|e| e.to_string())?);
-            }
-            Ok(results)
-        }
-
-        #[cfg(not(feature = "portable"))]
-        {
-            use super::search_index;
-
-            let mut results: Vec<ClipboardEntry> = Vec::new();
-            let mut seen: HashSet<i64> = HashSet::new();
-            let index_ready = search_index::ready(&conn);
-            let expression = if !tag_only && index_ready {
-                search_index::match_expression(&term).filter(|expr| search_index::use_candidates(&conn, expr))
-            } else {
-                None
-            };
-
-            let public_payload = crate::database::public_history_payload_sql();
-            let known_tags = crate::database::known_history_tags_sql();
-            let sensitive_tags = crate::database::sensitive_history_tags_sql();
-            let protected = format!("({ENCRYPTED_PAYLOAD_SQL} OR (COALESCE({known_tags}, 0) AND {sensitive_tags}))");
-            // 1) SQL search for non-sensitive (plaintext) entries
-            let sql_non_sensitive = if tag_only {
-                // When enough tags match, walking the timestamp index can
-                // satisfy LIMIT without loading every candidate's payload.
-                let enough_tags = limit > 0 && conn.prepare_cached(
-                    "SELECT EXISTS(SELECT 1 FROM entry_tags WHERE tag LIKE '%' || ?1 || '%'
-                                   LIMIT 1 OFFSET ?2)"
-                ).and_then(|mut stmt| stmt.query_row(params![term, limit - 1], |row| row.get::<_, bool>(0)))
-                    .map_err(|e| e.to_string())?;
-                let index = if enough_tags { "INDEXED BY idx_clipboard_history_timestamp" } else { "" };
-                format!(
-                    "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.timestamp, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path
-                     FROM clipboard_history ch {index}
-                     WHERE {public_payload}
-                       AND ch.id IN (
-                           SELECT entry_id FROM entry_tags WHERE tag LIKE '%' || ?1 || '%'
-                       )
-                     ORDER BY ch.timestamp DESC, ch.id DESC
-                     LIMIT ?2"
-                )
-            } else {
-                let body_matches = "ch.content LIKE '%' || ?1 || '%' OR ch.source_app LIKE '%' || ?1 || '%'";
-                let tag_candidates = "SELECT entry_id FROM entry_tags WHERE tag LIKE '%' || ?1 || '%'";
-                let analysis_candidates = "SELECT ia.entry_id FROM clipboard_image_analysis ia
-                    JOIN clipboard_history current ON current.id = ia.entry_id AND current.content_hash = ia.content_hash
-                    WHERE ia.ocr_text LIKE '%' || ?1 || '%' OR ia.qr_codes LIKE '%' || ?1 || '%'";
-                let matches = if expression.is_some() {
-                    format!("ch.id IN (
-                        SELECT ch.id FROM tiez_search.tiez_postings
-                        CROSS JOIN clipboard_history ch ON ch.id = tiez_postings.rowid
-                        WHERE tiez_postings MATCH ?3 AND ({body_matches})
-                        UNION ALL
-                        SELECT ch.id FROM (
-                            SELECT id FROM tiez_search.tiez_scan
-                            UNION ALL SELECT id FROM tiez_search.tiez_dirty
-                        ) found CROSS JOIN clipboard_history ch ON ch.id = found.id
-                        WHERE {body_matches}
-                        UNION ALL {tag_candidates}
-                        UNION ALL {analysis_candidates}
-                    )")
-                } else {
-                    format!("{body_matches} OR ch.id IN ({tag_candidates}) OR ch.id IN ({analysis_candidates})")
-                };
-                format!(
-                    "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.timestamp, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path
-                     FROM clipboard_history ch
-                     WHERE ({matches})
-                       AND {public_payload}
-                     ORDER BY ch.timestamp DESC, ch.id DESC
-                     LIMIT ?2"
-                )
-            };
-
-            let mut stmt = conn
-                .prepare_cached(&sql_non_sensitive)
-                .map_err(|e| e.to_string())?;
-            let arguments: &[&dyn rusqlite::ToSql] = match &expression {
-                Some(expression) => &[&term, &limit, expression],
-                None => &[&term, &limit],
-            };
-            let rows = stmt
-                .query_map(arguments, |row| {
-                    let tags_str: String = row.get(8).unwrap_or_else(|_| "[]".to_string());
-                    let tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
-                    let content_raw: String = row.get(2)?;
-                    let preview_raw: String = row.get(6)?;
-                    let html_raw: Option<String> = row.get(3).ok();
-                    let content = self.decrypt_owned(content_raw);
-                    let preview = self.decrypt_owned(preview_raw);
-                    let html_content = html_raw.map(|html| self.decrypt_owned(html));
-
-                    Ok(ClipboardEntry {
-                        id: row.get(0)?,
-                        content_type: row.get(1)?,
-                        content,
-                        html_content,
-                        source_app: row.get(4)?,
-                        timestamp: row.get(5)?,
-                        preview,
-                        is_pinned: row.get::<_, i32>(7)? == 1,
-                        tags,
-                        use_count: row.get(9).unwrap_or(0),
-                        is_external: row.get::<_, i32>(10)? == 1,
-                        pinned_order: row.get(11).unwrap_or(0),
-                        source_app_path: row.get(12).unwrap_or(None),
-                        file_preview_exists: true,
-                    })
-                })
-                .map_err(|e| e.to_string())?;
-
-            for row in rows {
-                let entry = row.map_err(|err| err.to_string())?;
-                if seen.insert(entry.id) { results.push(entry); }
-            }
-            let limit = limit.max(0) as usize;
-            let floor = (results.len() == limit).then(|| results.last())
-                .flatten().map(|entry| (entry.timestamp, entry.id));
-            // A full public page is only a lower bound on the newest matching
-            // timestamp. Search protected entries that could beat its last row.
-            if limit > 0 {
-                let mut cursor = None::<(i64, i64)>;
-                let batch_size = 128;
-                let candidates = if index_ready {
-                    "ch.id IN (SELECT id FROM tiez_search.tiez_scan WHERE protected
-                        UNION SELECT id FROM tiez_search.tiez_dirty)".to_owned()
-                } else {
-                    protected.clone()
-                };
-                let mut protected_matches = 0;
-                let sql_sensitive = format!(
-                    "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.timestamp, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path 
-                     FROM clipboard_history ch
-                     WHERE ({candidates}) AND {protected}
-                       AND (?1 IS NULL OR (ch.timestamp, ch.id) < (?1, ?2))
-                       AND (?4 IS NULL OR (ch.timestamp, ch.id) > (?4, ?5))
-                     ORDER BY ch.timestamp DESC, ch.id DESC
-                     LIMIT ?3"
-                );
-
-                loop {
-                    let mut stmt = conn.prepare_cached(&sql_sensitive).map_err(|e| e.to_string())?;
-                    let rows = stmt
-                        .query_map(params![cursor.map(|key| key.0), cursor.map(|key| key.1), batch_size,
-                            floor.map(|key| key.0), floor.map(|key| key.1)], |row| {
-                            let tags_str: String = row.get(8).unwrap_or_else(|_| "[]".to_string());
-                            Ok(ClipboardEntry {
-                                id: row.get(0)?,
-                                content_type: row.get(1)?,
-                                content: row.get(2)?, // Encrypted
-                                html_content: row.get(3).ok(),
-                                source_app: row.get(4)?,
-                                timestamp: row.get(5)?,
-                                preview: row.get(6)?, // Encrypted
-                                is_pinned: row.get::<_, i32>(7)? == 1,
-                                tags: serde_json::from_str(&tags_str).unwrap_or_default(),
-                                use_count: row.get(9).unwrap_or(0),
-                                is_external: row.get::<_, i32>(10)? == 1,
-                                pinned_order: row.get(11).unwrap_or(0),
-                                source_app_path: row.get(12).unwrap_or(None),
-                                file_preview_exists: true,
-                            })
-                        })
-                        .map_err(|e| e.to_string())?;
-
-                    let mut scanned = false;
-                    for entry in rows {
-                        let mut entry = entry.map_err(|err| err.to_string())?;
-                        cursor = Some((entry.timestamp, entry.id));
-                        scanned = true;
-                        let tag_match = entry.tags.iter().any(|tag| tag.to_lowercase().contains(&term));
-                        let Some(content) = self.try_decrypt_text(&entry.content) else { continue; };
-                        let matches = tag_match || (!tag_only && (content.to_lowercase().contains(&term)
-                            || entry.source_app.to_lowercase().contains(&term)));
-                        if matches && seen.insert(entry.id) {
-                            entry.content = content;
-                            entry.preview = self.maybe_decrypt_text(&entry.preview);
-                            entry.html_content = entry.html_content.map(|html| self.maybe_decrypt_text(&html));
-                            results.push(entry);
-                            protected_matches += 1;
-                            if protected_matches == limit { break; }
-                        }
-                    }
-                    if !scanned || protected_matches == limit { break; }
-
-                }
-            }
-
-            results.sort_by(|a, b| b.timestamp.cmp(&a.timestamp).then(b.id.cmp(&a.id)));
-            results.truncate(limit);
-            Ok(results)
-        }
+    fn search(&self, query: &str, limit: i32, tag_only: bool) -> Result<Vec<ClipboardEntry>, String> {
+        self.search_with_status(query, limit, tag_only).map(|(entries, _)| entries)
     }
 
     fn delete(&self, id: i64, data_dir: Option<&std::path::Path>) -> Result<(), String> {

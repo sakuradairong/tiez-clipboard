@@ -14,8 +14,7 @@ use reqwest::Method;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
-use tiez_core::database::{self, has_sensitive_tag, ENCRYPT_PREFIX};
-use tiez_core::infrastructure::encryption;
+use tiez_core::database;
 use tiez_core::services::local_image_resource::{managed_image_roots, read_local_image};
 use tiez_core::Core;
 
@@ -185,51 +184,14 @@ fn collect_local(core: &Core, prefs: &Prefs, data_dir: &Path, notes: &mut Vec<St
     let mut items = Vec::new();
     let mut offset = 0i64;
     loop {
-        let mut stmt = conn
-            .prepare(
-                "SELECT content_type, content, content_hash, html_content, source_app, timestamp,
-                        sync_updated_at, sync_updated_by, preview, is_pinned, tags, use_count, pinned_order,
-                        content_hash_version
-                 FROM clipboard_history
-                 ORDER BY id ASC
-                 LIMIT ?1 OFFSET ?2",
-            )
-            .map_err(|e| format!("读取历史失败：{e}。已停止同步，没有写入云端。"))?;
-        let rows = stmt
-            .query_map(rusqlite::params![PAGE, offset], |row| {
-                Ok((
-                    row.get::<_, String>(0)?,
-                    row.get::<_, String>(1)?,
-                    row.get::<_, i64>(2)?,
-                    row.get::<_, Option<String>>(3)?,
-                    row.get::<_, String>(4)?,
-                    row.get::<_, i64>(5)?,
-                    row.get::<_, i64>(6)?,
-                    row.get::<_, String>(7)?,
-                    row.get::<_, String>(8)?,
-                    row.get::<_, i32>(9)?,
-                    row.get::<_, String>(10)?,
-                    row.get::<_, i32>(11)?,
-                    row.get::<_, i64>(12)?,
-                    row.get::<_, i64>(13)?,
-                ))
-            })
-            .map_err(|e| e.to_string())?;
-        let mut count = 0i64;
-        for row in rows {
-            count += 1;
-            let (content_type, content, stored_hash, html, source, timestamp, sync_at, sync_by, preview, pinned, tags_raw, use_count, pinned_order, hash_version) =
-                row.map_err(|e| e.to_string())?;
+        let rows = core.db.repo.public_sync_rows(&conn, PAGE, offset)?;
+        let count = rows.len() as i64;
+        for (content_type, mut content, stored_hash, mut html_content, source, timestamp,
+             sync_at, sync_by, preview, pinned, tags_raw, use_count, pinned_order, hash_version) in rows {
             if !prefs.allows(&content_type) {
                 continue;
             }
-            let tags: Vec<String> = serde_json::from_str(&tags_raw).unwrap_or_default();
-            if has_sensitive_tag(&tags) {
-                continue;
-            }
-            let mut content = decrypt_text(content);
-            let preview = decrypt_text(preview);
-            let mut html_content = html.map(decrypt_text);
+            let tags: Vec<String> = serde_json::from_str(&tags_raw).map_err(|err| err.to_string())?;
             if content_type == "image" && !content.starts_with("data:image/") {
                 match inline_image(&content, data_dir) {
                     Some(data_url) => content = data_url,
@@ -838,13 +800,10 @@ async fn pull_settings(
         return Ok(0);
     }
     let Some(map) = value.get("settings").and_then(Value::as_object) else { return Ok(0) };
-    let current = tiez_core::services::settings::get_settings(&core.db).map_err(|e| e.to_string())?;
+    let current = syncable_settings(core);
     let mut changed = 0usize;
     for (key, raw) in map {
-        if !setting_eligible(key) {
-            continue;
-        }
-        let Some(text) = raw.as_str() else { continue };
+        let Some(text) = raw.as_str().filter(|value| settings_value_allowed(key, value)) else { continue };
         if current.get(key).map(String::as_str) == Some(text) {
             continue;
         }
@@ -982,7 +941,17 @@ fn apply_complete(core: &Core, items: &mut [Item], prefs: &Prefs) -> Result<(usi
     Ok(cloud::apply_items(core, &ready, prefs))
 }
 
+pub(super) fn item_payload_is_public(item: &Item) -> bool {
+    !database::has_sensitive_tag(&item.tags)
+        && [Some(item.content.as_str()), Some(item.preview.as_str()), item.html_content.as_deref()]
+            .into_iter().flatten().all(|text| {
+                !["dpapi:", "enc:"].iter().any(|prefix| text.get(..prefix.len())
+                    .is_some_and(|start| start.eq_ignore_ascii_case(prefix)))
+            })
+}
+
 fn item_complete(item: &Item) -> bool {
+    if !item_payload_is_public(item) { return false; }
     if item.deleted_at > 0 {
         return item.content_hash != 0;
     }
@@ -994,15 +963,10 @@ fn item_complete(item: &Item) -> bool {
 
 fn canonicalize_many(items: &mut [Item]) {
     for item in items {
-        if item.deleted_at > 0 {
+        if item.deleted_at > 0 || !item_payload_is_public(item) {
             continue;
         }
         if database::uses_text_content_hash(&item.content_type) {
-            let plain = decrypt_text(item.content.clone());
-            if plain.starts_with(ENCRYPT_PREFIX) {
-                continue;
-            }
-            item.content = plain;
             item.content_hash = resolved_hash(&item.content_type, &item.content, 0);
             item.hash_version = 2;
         } else if item.content_type == "image" && !item.content.trim().is_empty() {
@@ -1515,42 +1479,29 @@ fn emoji_op(core: &Core, device_id: &str) -> Option<Item> {
     })
 }
 
+const SYNCABLE_SETTINGS: &[&str] = &[
+    "app.color_mode", "app.compact_mode", "app.sound_enabled", "app.sound_paste_enabled",
+    "app.move_to_top_after_paste", "app.arrow_key_selection", "app.paste_method",
+    "app.item_font_size", "app.tag_font_size", "app.custom_background_opacity",
+];
+
 fn syncable_settings(core: &Core) -> BTreeMap<String, String> {
-    let Ok(map) = tiez_core::services::settings::get_settings(&core.db) else { return BTreeMap::new() };
-    map.into_iter().filter(|(key, _)| setting_eligible(key)).collect()
+    use tiez_core::infrastructure::repository::settings_repo::SettingsRepository;
+    SYNCABLE_SETTINGS.iter().filter_map(|&key| {
+        let value = core.db.settings_repo.get(key).ok().flatten()?;
+        settings_value_allowed(key, &value).then(|| (key.to_owned(), value))
+    }).collect()
 }
 
-fn setting_eligible(key: &str) -> bool {
-    !matches!(
-        key,
-        "app.anon_id"
-            | "clipboard_relay_shared_key"
-            | "app.emoji_favorites"
-            | "app.last_ping_date"
-            | "app.window_width"
-            | "app.window_height"
-            | "app.tag_manager_size"
-            | "cloud_sync_enabled"
-            | "cloud_sync_auto"
-            | "cloud_sync_provider"
-            | "cloud_sync_server"
-            | "cloud_sync_api_key"
-            | "cloud_sync_interval_sec"
-            | "cloud_sync_snapshot_interval_min"
-            | "cloud_sync_cursor"
-            | "cloud_sync_webdav_url"
-            | "cloud_sync_webdav_username"
-            | "cloud_sync_webdav_password"
-            | "cloud_sync_webdav_base_path"
-            | "cloud_sync_content_prefs"
-            | "cloud_sync_webdav_local_seq"
-            | "cloud_sync_webdav_op_cursor_map"
-            | "cloud_sync_webdav_blob_cache"
-            | "cloud_sync_webdav_last_snapshot_push_at"
-            | "cloud_sync_webdav_last_snapshot_pull_at"
-            | "cloud_sync_webdav_last_head_rebuild_at"
-            | "cloud_sync_settings_applied_at"
-    )
+fn settings_value_allowed(key: &str, value: &str) -> bool {
+    if !SYNCABLE_SETTINGS.contains(&key) { return false; }
+    match key {
+        "app.color_mode" => matches!(value, "light" | "dark" | "system"),
+        "app.paste_method" => matches!(value, "shift_insert" | "ctrl_v" | "game_mode"),
+        "app.custom_background_opacity" => value.parse::<u32>().is_ok_and(|n| n <= 100),
+        "app.item_font_size" | "app.tag_font_size" => value.parse::<u32>().is_ok_and(|n| (8..=48).contains(&n)),
+        _ => matches!(value, "true" | "false"),
+    }
 }
 
 fn setting_i64(core: &Core, key: &str, default: i64) -> i64 {
@@ -1601,14 +1552,6 @@ pub fn normalize_id(id: &str) -> Option<String> {
         Some(short.to_string())
     } else {
         None
-    }
-}
-
-fn decrypt_text(value: String) -> String {
-    if value.starts_with(ENCRYPT_PREFIX) {
-        encryption::decrypt_value(&value).unwrap_or(value)
-    } else {
-        value
     }
 }
 
