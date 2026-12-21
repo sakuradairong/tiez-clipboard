@@ -37,7 +37,7 @@ pub(crate) fn directory(path: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(windows)]
-fn opened_path(file: &File) -> io::Result<PathBuf> {
+pub(crate) fn opened_path(file: &File) -> io::Result<PathBuf> {
     use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
     use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED}};
 
