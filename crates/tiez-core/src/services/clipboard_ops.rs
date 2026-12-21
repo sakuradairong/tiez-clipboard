@@ -396,13 +396,8 @@ pub(crate) async fn copy_to_clipboard_for_panel(
         if let Some(destination) = &panel_paste {
             destination.validate(destination.target.is_foreground())?;
         }
-        remember_recent_paste(
-            core,
-            &content,
-            &current_type,
-            html_content.as_deref(),
-        );
         if panel_paste.is_none() {
+            remember_recent_paste(core, &content, &current_type, html_content.as_deref());
             handle_window_focus_for_paste(core).await.map_err(|error| {
                 clear_recent_paste_marker(core);
                 error
@@ -420,7 +415,7 @@ pub(crate) async fn copy_to_clipboard_for_panel(
         panel_paste.as_ref(),
     )
     .await.map_err(|error| {
-        if paste {
+        if paste && panel_paste.is_none() {
             clear_recent_paste_marker(core);
         }
         error
@@ -435,6 +430,7 @@ pub(crate) async fn copy_to_clipboard_for_panel(
             delete_after_use,
             Some(&content),
             &current_type,
+            html_content.as_deref(),
             move_to_top,
             panel_paste.as_ref(),
         )
@@ -581,6 +577,7 @@ pub async fn paste_content_transiently(
         false,
         Some(&content),
         &current_type,
+        html_content.as_deref(),
         None,
         None,
     )
@@ -796,10 +793,15 @@ async fn prepare_clipboard_payload_for_panel(
     } else {
         0
     };
-    crate::LAST_APP_SET_HASH.store(content_hash, Ordering::SeqCst);
-    crate::LAST_APP_SET_HASH_ALT.store(rich_alt_hash, Ordering::SeqCst);
-    crate::LAST_APP_SET_IMAGE_VISUAL_HASH.store(0, Ordering::SeqCst);
-    crate::LAST_APP_SET_TIMESTAMP.store(current_time, Ordering::SeqCst);
+    // Guarded writes have a TieZ clipboard-owner HWND. The monitor can
+    // recognize those writes without treating a coincidentally equal user
+    // copy as an echo of an operation that may still be cancelled.
+    if panel_paste.is_none() {
+        crate::LAST_APP_SET_HASH.store(content_hash, Ordering::SeqCst);
+        crate::LAST_APP_SET_HASH_ALT.store(rich_alt_hash, Ordering::SeqCst);
+        crate::LAST_APP_SET_IMAGE_VISUAL_HASH.store(0, Ordering::SeqCst);
+        crate::LAST_APP_SET_TIMESTAMP.store(current_time, Ordering::SeqCst);
+    }
 
     copy_content_to_system_clipboard(
         content,
@@ -826,7 +828,7 @@ async fn copy_content_to_system_clipboard(
     let guard = panel_paste.map(|paste| paste as &dyn crate::infrastructure::windows_api::win_clipboard::ClipboardWrite);
     match content_type {
         "image" | "video" | "file" => {
-            if content_hash == 0 {
+            if panel_paste.is_none() && content_hash == 0 {
                 crate::LAST_APP_SET_HASH.store(1, Ordering::SeqCst);
             }
 
@@ -838,9 +840,9 @@ async fn copy_content_to_system_clipboard(
                     let bytes = std::fs::read(content).map_err(AppError::from)?;
                     let (primary_hash, secondary_hash, visual_hash) =
                         copy_image_bytes_to_clipboard(bytes, current_time, panel_paste)?;
-                    crate::LAST_APP_SET_HASH.store(primary_hash, Ordering::SeqCst);
-                    crate::LAST_APP_SET_HASH_ALT.store(secondary_hash, Ordering::SeqCst);
-                    crate::LAST_APP_SET_IMAGE_VISUAL_HASH.store(visual_hash, Ordering::SeqCst);
+                    if panel_paste.is_none() {
+                        record_image_copy(primary_hash, secondary_hash, visual_hash);
+                    }
                 } else {
                     #[cfg(target_os = "windows")]
                     unsafe {
@@ -875,9 +877,9 @@ async fn copy_content_to_system_clipboard(
 
                 let (primary_hash, secondary_hash, visual_hash) =
                     copy_image_bytes_to_clipboard(bytes, current_time, panel_paste)?;
-                crate::LAST_APP_SET_HASH.store(primary_hash, Ordering::SeqCst);
-                crate::LAST_APP_SET_HASH_ALT.store(secondary_hash, Ordering::SeqCst);
-                crate::LAST_APP_SET_IMAGE_VISUAL_HASH.store(visual_hash, Ordering::SeqCst);
+                if panel_paste.is_none() {
+                    record_image_copy(primary_hash, secondary_hash, visual_hash);
+                }
             } else {
                 copy_text_with_retry(content, panel_paste).await?;
             }
@@ -934,10 +936,9 @@ async fn copy_content_to_system_clipboard(
                         if let Some(bytes) = rich_image_bytes {
                             let (primary_hash, secondary_hash, visual_hash) =
                                 copy_image_bytes_to_clipboard(bytes, current_time, panel_paste)?;
-                            crate::LAST_APP_SET_HASH.store(primary_hash, Ordering::SeqCst);
-                            crate::LAST_APP_SET_HASH_ALT.store(secondary_hash, Ordering::SeqCst);
-                            crate::LAST_APP_SET_IMAGE_VISUAL_HASH
-                                .store(visual_hash, Ordering::SeqCst);
+                            if panel_paste.is_none() {
+                                record_image_copy(primary_hash, secondary_hash, visual_hash);
+                            }
                             unsafe {
                                 crate::infrastructure::windows_api::win_clipboard::append_clipboard_text_and_html(content, &cf_html, guard)
                                     .map_err(AppError::from)?;
@@ -966,6 +967,12 @@ async fn copy_content_to_system_clipboard(
     }
 
     Ok(())
+}
+
+fn record_image_copy(primary_hash: u64, secondary_hash: u64, visual_hash: u64) {
+    crate::LAST_APP_SET_HASH.store(primary_hash, Ordering::SeqCst);
+    crate::LAST_APP_SET_HASH_ALT.store(secondary_hash, Ordering::SeqCst);
+    crate::LAST_APP_SET_IMAGE_VISUAL_HASH.store(visual_hash, Ordering::SeqCst);
 }
 
 fn now_ms() -> u64 {
@@ -1104,8 +1111,6 @@ fn should_attach_png_clipboard_format(is_animated: bool) -> bool {
 fn copy_image_bytes_to_clipboard(
     bytes: Vec<u8>, current_time: u64, panel_paste: Option<&PanelPaste>,
 ) -> AppResult<(u64, u64, u64)> {
-    #[cfg(not(target_os = "windows"))]
-    let _ = panel_paste;
     let is_animated = is_animated_clipboard_image_bytes(&bytes);
 
     let (width, height, raw_bytes) = {
@@ -1116,7 +1121,9 @@ fn copy_image_bytes_to_clipboard(
         (w, h, img.into_raw())
     };
 
-    crate::LAST_APP_SET_TIMESTAMP.store(current_time, Ordering::SeqCst);
+    if panel_paste.is_none() {
+        crate::LAST_APP_SET_TIMESTAMP.store(current_time, Ordering::SeqCst);
+    }
 
     let pixel_hash = {
         let mut hasher = DefaultHasher::new();
@@ -1241,6 +1248,7 @@ async fn perform_paste_action(
     delete_after_use: bool,
     content: Option<&str>,
     content_type: &str,
+    html_content: Option<&str>,
     move_to_top: Option<bool>,
     panel_paste: Option<&PanelPaste>,
 ) -> AppResult<()> {
@@ -1286,13 +1294,17 @@ async fn perform_paste_action(
         send_paste_keystroke_guarded(&paste_method, content, Some(content_type), panel_paste)
     })();
     result.map_err(|error| {
-        clear_recent_paste_marker(core);
+        if panel_paste.is_none() {
+            clear_recent_paste_marker(core);
+        }
         error
     })?;
 
     // Hide after paste if not pinned
     if panel_paste.is_none() {
         hide_window_after_paste(core).await;
+    } else if let Some(content) = content {
+        remember_recent_paste(core, content, content_type, html_content);
     }
 
     // Handle post-paste actions
