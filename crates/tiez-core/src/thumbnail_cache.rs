@@ -1,12 +1,15 @@
 //! Disposable card previews for public, managed image attachments.
 use rusqlite::{params, Connection, OptionalExtension};
+use std::collections::{HashMap, HashSet};
+use std::sync::{Arc, Mutex};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use crate::database::{public_history_payload_sql, sensitive_tags_sql};
+use crate::database::public_history_payload_sql;
+use crate::managed_file;
 use crate::Core;
 
 const DIRECTORY: &str = "card-thumbnails-v1";
@@ -31,12 +34,7 @@ fn stamp(path: &Path) -> Option<(u64, u128)> {
 
 impl Key {
     pub fn new(id: i64, path: &Path, width: u32, height: u32) -> Option<Self> {
-        let name = path.file_stem()?.to_str()?.strip_prefix("img_")?;
-        let extension = path.extension()?.to_str()?;
-        if id <= 0 || name.is_empty() || !name.bytes().all(|byte| byte.is_ascii_hexdigit())
-            || !matches!(extension, "png" | "jpg" | "gif" | "webp" | "bmp") {
-            return None;
-        }
+        if id <= 0 || !managed_file::managed_image_name(path) { return None; }
         Some(Self { id, path: path.into(), width, height, stamp: stamp(path)? })
     }
 
@@ -56,82 +54,133 @@ fn public_image(conn: &Connection, key: &Key) -> Option<()> {
         .ok().flatten()
 }
 
+pub(crate) struct Cards {
+    root: PathBuf,
+    entries: Mutex<HashMap<i64, HashSet<PathBuf>>>,
+    writes: Mutex<()>,
+}
+
 impl Core {
-    /// Look up an image only while the raw row is eligible. UI-provided paths
-    /// can come from a snapshot taken before a tag or encryption change.
     pub fn read_card_thumbnail(&self, key: &Key, cancelled: &AtomicBool) -> Option<Vec<u8>> {
-        self.with_card_cache(key, cancelled, |root| {
-            let path = key.file(root)?;
-            let file = OpenOptions::new().read(true).write(true).open(path).ok()?;
-            let mut data = Vec::new();
-            (&file).take(MAX_FILE_BYTES + 1).read_to_end(&mut data).ok()?;
-            if data.len() as u64 > MAX_FILE_BYTES || cancelled.load(Ordering::Acquire) { return None; }
-            let _ = file.set_modified(SystemTime::now());
-            Some(data)
-        })
+        let cache = self.thumbnail_cache.as_ref()?;
+        let _work = self.shutdown.begin()?;
+        if cancelled.load(Ordering::Acquire) { return None; }
+        self.verify_card_source(key)?;
+        public_image(&*self.db.conn.lock().ok()?, key)?;
+        let path = key.file(&cache.root)?;
+        if !cache.entries.lock().ok()?.get(&key.id)?.contains(&path) { return None; }
+        let file = managed_file::open(&cache.root, &path, OpenOptions::new().read(true).write(true)).ok()?;
+        let mut data = Vec::new();
+        (&file).take(MAX_FILE_BYTES + 1).read_to_end(&mut data).ok()?;
+        if data.len() as u64 > MAX_FILE_BYTES || cancelled.load(Ordering::Acquire) { return None; }
+        self.verify_card_source(key)?;
+        public_image(&*self.db.conn.lock().ok()?, key)?;
+        let _ = file.set_modified(SystemTime::now());
+        Some(data)
     }
 
     pub fn write_card_thumbnail(&self, key: &Key, data: &[u8], cancelled: &AtomicBool) {
-        if data.len() as u64 > MAX_FILE_BYTES { return; }
-        let _ = self.with_card_cache(key, cancelled, |root| {
-            let destination = key.file(root)?;
-            fs::create_dir_all(root).ok()?;
-            if !make_room(root, &destination, data.len() as u64).ok()? { return None; }
+        let Some(cache) = &self.thumbnail_cache else { return; };
+        let Some(_work) = self.shutdown.begin() else { return; };
+        if data.len() as u64 > MAX_FILE_BYTES || cancelled.load(Ordering::Acquire) { return; }
+        let _ = (|| {
+            self.verify_card_source(key)?;
+            public_image(&*self.db.conn.lock().ok()?, key)?;
+            let _writer = cache.writes.lock().ok()?;
+            let destination = key.file(&cache.root)?;
+            let root = managed_file::directory(&cache.root).ok()?;
+            if !make_room(cache, &destination, data.len() as u64).ok()? { return None; }
             let temporary = root.join(format!("{}.card.tmp", uuid::Uuid::new_v4()));
             let mut file = File::create_new(&temporary).ok()?;
             let written = file.write_all(data).is_ok();
             drop(file);
-            if written && !cancelled.load(Ordering::Acquire) && fs::rename(&temporary, &destination).is_ok() {
-                return Some(());
+
+            let published = (|| {
+                if !written || cancelled.load(Ordering::Acquire) { return None; }
+                self.verify_card_source(key)?;
+                managed_file::directory(&cache.root).ok()?;
+                let conn = self.db.conn.lock().ok()?;
+                public_image(&conn, key)?;
+                let mut entries = cache.entries.lock().ok()?;
+                match fs::symlink_metadata(&destination) {
+                    Ok(meta) if !meta.is_file() || managed_file::is_reparse(&meta) => return None,
+                    Ok(_) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(_) => return None,
+                }
+                fs::rename(&temporary, &destination).ok()?;
+                entries.entry(key.id).or_default().insert(destination);
+                Some(())
+            })();
+            if published.is_none() && managed_file::remove(&root, &temporary).is_err() {
+                eprintln!("Could not remove an unpublished card cache file.");
             }
-            let _ = fs::remove_file(temporary);
-            None
-        });
+            published
+        })();
     }
 
-    fn with_card_cache<T>(&self, key: &Key, cancelled: &AtomicBool, access: impl FnOnce(&Path) -> Option<T>) -> Option<T> {
-        if !self.thumbnail_cache || cancelled.load(Ordering::Acquire) { return None; }
-        let _work = self.shutdown.begin()?;
-        let dir = self.data_dir.0.lock().ok()?.canonicalize().ok()?;
-        let source = key.path.canonicalize().ok()?;
-        // Paths outside the managed attachment directory can change independently.
-        if source.parent()? != dir.join("attachments") || stamp(&source)? != key.stamp { return None; }
-        let conn = self.db.conn.lock().ok()?;
-        public_image(&conn, key)?;
-        let root = dir.join(DIRECTORY);
-        if let Ok(actual) = root.canonicalize() {
-            if actual != root { return None; }
-        }
-        if cancelled.load(Ordering::Acquire) { return None; }
-        access(&root)
+    fn verify_card_source(&self, key: &Key) -> Option<()> {
+        let root = self.data_dir.0.lock().ok()?.join("attachments");
+        let image = managed_file::open(&root, &key.path, OpenOptions::new().read(true)).ok()?;
+        let metadata = image.metadata().ok()?;
+        let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
+        ((metadata.len(), modified) == key.stamp).then_some(())
     }
 }
 
+fn card_id(path: &Path) -> Option<i64> {
+    let mut parts = path.file_stem()?.to_str()?.split('_');
+    let id = parts.next()?.parse::<i64>().ok().filter(|id| *id > 0)?;
+    if parts.next()? != "img" { return None; }
+    let image = format!("img_{}", parts.next()?);
+    if !managed_file::managed_image_name(Path::new(&image)) { return None; }
+    u64::from_str_radix(parts.next()?, 16).ok()?;
+    u128::from_str_radix(parts.next()?, 16).ok()?;
+    let (width, height) = parts.next()?.split_once('x')?;
+    width.parse::<u32>().ok().filter(|value| *value > 0)?;
+    height.parse::<u32>().ok().filter(|value| *value > 0)?;
+    (parts.next().is_none() && path.extension()? == "card").then_some(id)
+}
+
+fn temporary_card(path: &Path) -> bool {
+    path.file_name().and_then(|name| name.to_str())
+        .and_then(|name| name.strip_suffix(".card.tmp"))
+        .is_some_and(|id| uuid::Uuid::parse_str(id).is_ok())
+}
+
 fn cache_files(root: &Path) -> io::Result<Vec<PathBuf>> {
-    let entries = match fs::read_dir(root) {
-        Ok(entries) => entries,
+    let root = match managed_file::directory(root) {
+        Ok(root) => root,
         Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(error) => return Err(error),
     };
     let mut files = Vec::new();
-    for entry in entries {
-        let entry = entry?;
-        if !entry.file_type()?.is_file() { continue; }
-        let name = entry.file_name();
-        if name.to_str().is_some_and(|name| name.ends_with(".card") || name.ends_with(".card.tmp")) {
-            files.push(entry.path());
+    for entry in fs::read_dir(&root)? {
+        let path = entry?.path();
+        if card_id(&path).is_none() && !temporary_card(&path) {
+            if path.extension().is_some_and(|extension| extension == "card") {
+                eprintln!("Skipped card cleanup for an unmanaged file name.");
+            }
+            continue;
+        }
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.is_file() && !managed_file::is_reparse(&metadata) {
+            files.push(path);
+        } else {
+            eprintln!("Skipped card cleanup for a redirected or unexpected file.");
         }
     }
     Ok(files)
 }
 
-fn make_room(root: &Path, destination: &Path, incoming: u64) -> io::Result<bool> {
+fn make_room(cache: &Cards, destination: &Path, incoming: u64) -> io::Result<bool> {
+    let root = &cache.root;
     let mut entries = Vec::new();
     let mut bytes = incoming;
     for file in cache_files(root)? {
         if file == destination { continue; }
         if file.extension().is_some_and(|extension| extension == "tmp") {
-            fs::remove_file(file)?;
+            managed_file::remove(root, &file)?;
             continue;
         }
         let metadata = file.metadata()?;
@@ -142,38 +191,79 @@ fn make_room(root: &Path, destination: &Path, incoming: u64) -> io::Result<bool>
     let mut count = entries.len() + 1;
     for (_, size, path) in entries {
         if count <= MAX_FILES && bytes <= MAX_BYTES { break; }
-        fs::remove_file(path)?;
+        match managed_file::remove(root, &path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => return Err(err),
+        }
+        if let Some(id) = card_id(&path) {
+            let mut entries = cache.entries.lock().map_err(|_| io::Error::other("Card cache lock poisoned"))?;
+            if let Some(files) = entries.get_mut(&id) {
+                files.remove(&path);
+                if files.is_empty() { entries.remove(&id); }
+            }
+        }
         count -= 1;
         bytes -= size;
     }
     Ok(count <= MAX_FILES && bytes <= MAX_BYTES)
 }
 
-fn purge(root: &Path, id: Option<i64>) -> io::Result<()> {
-    let prefix = id.map(|id| format!("{id}_"));
-    for file in cache_files(root)? {
-        if prefix.as_ref().is_none_or(|prefix| file.file_name().and_then(|name| name.to_str())
-            .is_some_and(|name| name.starts_with(prefix))) || file.extension().is_some_and(|ext| ext == "tmp") {
-            fs::remove_file(file)?;
-        }
+pub(crate) fn purge_for_restore(dir: &Path) -> io::Result<()> {
+    let root = dir.join(DIRECTORY);
+    for path in cache_files(&root)? {
+        managed_file::remove(&root, &path)?;
     }
     Ok(())
 }
 
-pub(crate) fn purge_for_restore(dir: &Path) -> io::Result<()> {
-    purge(&dir.join(DIRECTORY), None)
-}
-
-pub(crate) fn install(conn: &Connection, dir: &Path) -> rusqlite::Result<()> {
-    let root = dir.join(DIRECTORY);
+pub(crate) fn install(conn: &Connection, dir: &Path) -> rusqlite::Result<Arc<Cards>> {
+    let setup = (|| -> io::Result<Cards> {
+        let root = managed_file::directory(dir)?.join(DIRECTORY);
+        match fs::create_dir(&root) {
+            Ok(()) => {}
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err),
+        }
+        let root = managed_file::directory(&root)?;
+        let mut entries = HashMap::<i64, HashSet<PathBuf>>::new();
+        let mut public = conn.prepare(&format!(
+            "SELECT EXISTS(SELECT 1 FROM clipboard_history ch
+               WHERE ch.id = ?1 AND ch.content_type = 'image' AND ch.is_external = 1 AND {})",
+            public_history_payload_sql(),
+        )).map_err(io::Error::other)?;
+        for file in cache_files(&root)? {
+            if let Some(id) = card_id(&file) {
+                if public.query_row([id], |row| row.get::<_, bool>(0)).map_err(io::Error::other)? {
+                    entries.entry(id).or_default().insert(file);
+                } else {
+                    managed_file::remove(&root, &file)?;
+                }
+            } else {
+                managed_file::remove(&root, &file)?;
+            }
+        }
+        Ok(Cards { root, entries: Mutex::new(entries), writes: Mutex::new(()) })
+    })().map_err(|err| rusqlite::Error::UserFunctionError(Box::new(err)))?;
+    let cache = Arc::new(setup);
+    let purge = cache.clone();
     conn.create_scalar_function("tiez_forget_card", 1, rusqlite::functions::FunctionFlags::SQLITE_UTF8, move |ctx| {
         let id = ctx.get::<i64>(0)?;
-        purge(&root, Some(id)).map_err(|error| rusqlite::Error::UserFunctionError(Box::new(error)))?;
+        let mut entries = purge.entries.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        if let Some(paths) = entries.get(&id) {
+            for path in paths {
+                match managed_file::remove(&purge.root, path) {
+                    Ok(()) => {}
+                    Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+                    Err(err) => return Err(rusqlite::Error::UserFunctionError(Box::new(err))),
+                }
+            }
+            entries.remove(&id);
+        }
         Ok(0i64)
     })?;
-    let tags = sensitive_tags_sql();
     let tx = conn.unchecked_transaction()?;
-    tx.execute_batch(&format!(
+    tx.execute_batch(
         "CREATE TEMP TRIGGER tiez_card_delete BEFORE DELETE ON main.clipboard_history
          WHEN old.content_type = 'image' BEGIN SELECT tiez_forget_card(old.id); END;
          CREATE TEMP TRIGGER tiez_card_update BEFORE UPDATE OF id, content_type, content, preview, html_content, tags, is_external ON main.clipboard_history
@@ -182,11 +272,15 @@ pub(crate) fn install(conn: &Connection, dir: &Path) -> rusqlite::Result<()> {
            OR old.tags IS NOT new.tags OR old.is_external IS NOT new.is_external)
          BEGIN SELECT tiez_forget_card(old.id); END;
          CREATE TEMP TRIGGER tiez_card_tag_insert BEFORE INSERT ON main.entry_tags
-         WHEN new.tag COLLATE NOCASE IN ({tags}) AND (SELECT content_type FROM clipboard_history WHERE id = new.entry_id) = 'image'
+         WHEN (SELECT content_type FROM clipboard_history WHERE id = new.entry_id) = 'image'
          BEGIN SELECT tiez_forget_card(new.entry_id); END;
          CREATE TEMP TRIGGER tiez_card_tag_update BEFORE UPDATE ON main.entry_tags
-         WHEN new.tag COLLATE NOCASE IN ({tags}) AND (SELECT content_type FROM clipboard_history WHERE id = new.entry_id) = 'image'
-         BEGIN SELECT tiez_forget_card(new.entry_id); END;"
-    ))?;
-    tx.commit()
+         WHEN (SELECT content_type FROM clipboard_history WHERE id = new.entry_id) = 'image'
+         BEGIN SELECT tiez_forget_card(new.entry_id); END;
+         CREATE TEMP TRIGGER tiez_card_tag_delete BEFORE DELETE ON main.entry_tags
+         WHEN (SELECT content_type FROM clipboard_history WHERE id = old.entry_id) = 'image'
+         BEGIN SELECT tiez_forget_card(old.entry_id); END;"
+    )?;
+    tx.commit()?;
+    Ok(cache)
 }

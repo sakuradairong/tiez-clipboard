@@ -7,6 +7,7 @@ pub mod global_state;
 pub mod infrastructure;
 pub mod logger;
 pub mod migration;
+mod managed_file;
 mod panel;
 mod shutdown;
 pub mod relocate;
@@ -30,6 +31,7 @@ pub enum Event {
     ClipboardUpdated(ClipboardEntry),
     ClipboardRemoved(i64),
     ClipboardChanged,
+    CaptureStatus(Option<String>),
     SettingsChanged { appearance: bool },
     QueueFinished,
     QueueItemPasted(i64),
@@ -60,22 +62,20 @@ pub struct Core {
     encryption: EncryptionQueue,
     shutdown: Arc<shutdown::WriteLifecycle>,
     alignment_completed: Arc<std::sync::atomic::AtomicBool>,
-    thumbnail_cache: bool,
+    thumbnail_cache: Option<Arc<thumbnail_cache::Cards>>,
 }
 
 impl Core {
     /// For a resolved data directory. Run before starting any clipboard listeners.
     pub fn open(dir: PathBuf, host: Arc<dyn Host>) -> Result<Self, Box<dyn std::error::Error>> {
         std::fs::create_dir_all(&dir)?;
-        if let Err(error) = services::backup::apply_pending_restore(&dir) {
-            eprintln!(">>> [RESTORE] Restore was not applied: {error}");
-        }
+        services::backup::apply_pending_restore(&dir)?;
         let conn = database::init_db(&dir.join("clipboard.db").to_string_lossy())?;
         let thumbnail_cache = match thumbnail_cache::install(&conn, &dir) {
-            Ok(()) => true,
+            Ok(cache) => Some(cache),
             Err(error) => {
                 eprintln!("Thumbnail cache unavailable: {error}");
-                false
+                None
             }
         };
         let conn = Arc::new(Mutex::new(conn));
@@ -119,7 +119,7 @@ impl Core {
         Self {
             shutdown: Arc::default(),
             alignment_completed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
-            thumbnail_cache: false,
+            thumbnail_cache: None,
             encryption: init_encryption_queue(db.clone()),
             db,
             data_dir,

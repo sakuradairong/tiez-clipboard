@@ -8,7 +8,7 @@ use std::collections::HashSet;
 use std::fs::{self, File};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
@@ -293,16 +293,6 @@ fn extract_backup(path: &Path, destination: &Path, manifest: &BackupManifest) ->
     validate_database(&destination.join(DATABASE_NAME))
 }
 
-fn move_if_exists(source: &Path, destination: &Path) -> AppResult<()> {
-    if !source.exists() {
-        return Ok(());
-    }
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent).map_err(|err| io_error("无法创建回滚目录", err))?;
-    }
-    fs::rename(source, destination).map_err(|err| io_error("无法移动数据文件", err))
-}
-
 pub fn create_backup(
     state: &DbState,
     app_data: &AppDataDir,
@@ -425,126 +415,214 @@ pub fn schedule_backup_restore(
     Ok(info_from_manifest(&manifest, &source))
 }
 
-pub fn apply_pending_restore(data_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
-    let pending = data_dir.join(PENDING_BACKUP_NAME);
-    if !pending.is_file() {
-        return Ok(());
+const RESTORE_JOURNAL: &str = ".tiez-restore-state.json";
+const RESTORE_ITEMS: [&str; 5] = [
+    DATABASE_NAME, "clipboard.db-wal", "clipboard.db-shm", "attachments", "emoji_favorites",
+];
+const INSTALL_ITEMS: [&str; 3] = [DATABASE_NAME, "attachments", "emoji_favorites"];
+
+#[derive(Deserialize, Serialize)]
+struct RestorePlan {
+    id: String,
+    old_present: [bool; RESTORE_ITEMS.len()],
+    new_present: [bool; INSTALL_ITEMS.len()],
+}
+
+fn present(path: &Path, directory: bool) -> std::io::Result<bool> {
+    match fs::symlink_metadata(path) {
+        Ok(metadata) if !crate::managed_file::is_reparse(&metadata)
+            && if directory { metadata.is_dir() } else { metadata.is_file() } => Ok(true),
+        Ok(_) => Err(std::io::Error::other("Unexpected type or redirected restore path")),
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(false),
+        Err(err) => Err(err),
     }
+}
 
-    let quarantine_pending = |reason: &str| {
-        eprintln!(">>> [RESTORE] Quarantining invalid pending backup: {reason}");
-        let failed = data_dir.join(format!("restore-failed-{}.tiez-backup", now_ms()));
-        let _ = fs::rename(&pending, failed);
-    };
+fn is_restore_dir(name: &str) -> bool {
+    matches!(name, "attachments" | "emoji_favorites")
+}
 
-    let manifest = match read_and_validate_manifest(&pending, true) {
-        Ok(manifest) => manifest,
-        Err(error) => {
-            quarantine_pending(&error.to_string());
-            return Ok(());
+fn rename_durable(source: &Path, destination: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        use windows::core::PCWSTR;
+        use windows::Win32::Storage::FileSystem::{MoveFileExW, MOVEFILE_WRITE_THROUGH};
+        let wide = |path: &Path| path.as_os_str().encode_wide().chain(Some(0)).collect::<Vec<_>>();
+        let source = wide(source);
+        let destination = wide(destination);
+        unsafe { MoveFileExW(PCWSTR(source.as_ptr()), PCWSTR(destination.as_ptr()), MOVEFILE_WRITE_THROUGH) }
+            .map_err(std::io::Error::other)
+    }
+    #[cfg(not(windows))]
+    {
+        if destination.try_exists()? {
+            return Err(std::io::Error::new(std::io::ErrorKind::AlreadyExists, "Restore destination exists"));
         }
-    };
-    let staging = data_dir.join(format!(".tiez-restore-staging-{}", uuid::Uuid::new_v4()));
-    if let Err(error) = extract_backup(&pending, &staging, &manifest) {
-        quarantine_pending(&error.to_string());
-        let _ = fs::remove_dir_all(&staging);
-        return Ok(());
+        fs::rename(source, destination)?;
+        File::open(source.parent().ok_or_else(|| std::io::Error::other("Missing restore parent"))?)?.sync_all()?;
+        File::open(destination.parent().ok_or_else(|| std::io::Error::other("Missing restore parent"))?)?.sync_all()
+    }
+}
+
+fn publish_restore_marker(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    let temporary = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut file = File::create_new(&temporary)?;
+    file.write_all(bytes)?;
+    file.sync_all()?;
+    drop(file);
+    rename_durable(&temporary, path)
+}
+
+fn move_restore_item(source: &Path, destination: &Path, directory: bool) -> std::io::Result<()> {
+    if !present(source, directory)? || present(destination, directory)? {
+        return Err(std::io::Error::other("Restore source or destination does not match the plan"));
+    }
+    rename_durable(source, destination)?;
+    if present(source, directory)? || !present(destination, directory)? {
+        return Err(std::io::Error::other("Restore move could not be verified"));
+    }
+    Ok(())
+}
+
+impl RestorePlan {
+    fn staging(&self, root: &Path) -> PathBuf {
+        root.join(format!(".tiez-restore-staging-{}", self.id))
     }
 
-    let staged_db = staging.join(DATABASE_NAME);
-    let old_base = PathBuf::from(&manifest.source_data_path);
-    let prepare_result = (|| -> AppResult<()> {
-        crate::relocate::rewrite_attachment_paths_in_db(
-            &staged_db, &old_base, data_dir,
-        )?;
-        crate::relocate::rewrite_emoji_favorites_in_db(
-            &staged_db, &old_base, data_dir,
-        )?;
-        crate::relocate::rewrite_custom_background_in_db(
-            &staged_db, &old_base, data_dir,
-        )?;
-        validate_database(&staged_db)
-    })();
-    if let Err(error) = prepare_result {
-        quarantine_pending(&error.to_string());
-        let _ = fs::remove_dir_all(&staging);
-        return Ok(());
+    fn rollback(&self, root: &Path) -> PathBuf {
+        root.join(format!("restore-rollback-{}", self.id))
     }
 
-    let rollback = data_dir.join(format!("restore-rollback-{}", now_ms()));
-    crate::thumbnail_cache::purge_for_restore(data_dir)?;
-    fs::create_dir_all(&rollback)?;
-    let managed_paths = [
-        DATABASE_NAME,
-        "clipboard.db-wal",
-        "clipboard.db-shm",
-        "attachments",
-        "emoji_favorites",
-    ];
-    let mut moved_current: Vec<&str> = Vec::new();
-    for name in managed_paths {
-        if data_dir.join(name).exists() {
-            match move_if_exists(&data_dir.join(name), &rollback.join(name)) {
-                Ok(()) => moved_current.push(name),
-                Err(error) => {
-                    for moved_name in moved_current.iter().rev() {
-                        let _ = fs::rename(rollback.join(moved_name), data_dir.join(moved_name));
+    fn install(&self, root: &Path) -> std::io::Result<()> {
+        let staging = crate::managed_file::directory(&self.staging(root))?;
+        let rollback = crate::managed_file::directory(&self.rollback(root))?;
+        for (name, expected) in RESTORE_ITEMS.into_iter().zip(self.old_present) {
+            let current = root.join(name);
+            if present(&current, is_restore_dir(name))? != expected {
+                return Err(std::io::Error::other("Current restore files changed before install"));
+            }
+            if expected { move_restore_item(&current, &rollback.join(name), is_restore_dir(name))?; }
+        }
+        publish_restore_marker(&rollback.join("installing"), b"installing\n")?;
+        for (name, expected) in INSTALL_ITEMS.into_iter().zip(self.new_present) {
+            let source = staging.join(name);
+            if present(&source, is_restore_dir(name))? != expected {
+                return Err(std::io::Error::other("Staged restore files changed before install"));
+            }
+            if expected { move_restore_item(&source, &root.join(name), is_restore_dir(name))?; }
+        }
+        for name in RESTORE_ITEMS {
+            let expected = INSTALL_ITEMS.iter().position(|&item| item == name)
+                .is_some_and(|index| self.new_present[index]);
+            if present(&root.join(name), is_restore_dir(name))? != expected {
+                return Err(std::io::Error::other("Installed restore files could not be verified"));
+            }
+        }
+        publish_restore_marker(&rollback.join("committed"), b"committed\n")
+    }
+
+    fn recover(&self, root: &Path) -> std::io::Result<bool> {
+        let rollback = crate::managed_file::directory(&self.rollback(root))?;
+        let committed = present(&rollback.join("committed"), false)?;
+        if !committed {
+            let staging = crate::managed_file::directory(&self.staging(root))?;
+            if present(&rollback.join("installing"), false)? {
+                // The new copy is either still staged, or was moved to the
+                // live location. Move it back before reinstating the old copy.
+                for (name, expected) in INSTALL_ITEMS.into_iter().zip(self.new_present) {
+                    let source = staging.join(name);
+                    if expected && !present(&source, is_restore_dir(name))? {
+                        move_restore_item(&root.join(name), &source, is_restore_dir(name))?;
                     }
-                    let _ = fs::remove_dir_all(&staging);
-                    return Err(Box::new(error));
+                }
+            }
+            for (name, expected) in RESTORE_ITEMS.into_iter().zip(self.old_present) {
+                let saved = rollback.join(name);
+                let live = root.join(name);
+                let directory = is_restore_dir(name);
+                if present(&saved, directory)? {
+                    if !expected { return Err(std::io::Error::other("Unexpected rollback file")); }
+                    move_restore_item(&saved, &live, directory)?;
+                }
+                if present(&live, directory)? != expected {
+                    return Err(std::io::Error::other("Rollback could not be verified"));
                 }
             }
         }
+
+        // A crash after consumption must never reapply the same archive.
+        // Preserve the archive and the journal in the rollback directory.
+        let pending = root.join(PENDING_BACKUP_NAME);
+        let consumed = rollback.join("pending-archive.tiez-backup");
+        match (present(&pending, false)?, present(&consumed, false)?) {
+            (true, false) => move_restore_item(&pending, &consumed, false)?,
+            (false, true) => {}
+            _ => return Err(std::io::Error::other("Restore archive consumption is uncertain")),
+        }
+        move_restore_item(&root.join(RESTORE_JOURNAL), &rollback.join("restore-plan.json"), false)?;
+        Ok(committed)
     }
+}
 
-    let install_result = (|| -> AppResult<()> {
-        move_if_exists(&staging.join(DATABASE_NAME), &data_dir.join(DATABASE_NAME))?;
-        move_if_exists(&staging.join("attachments"), &data_dir.join("attachments"))?;
-        move_if_exists(
-            &staging.join("emoji_favorites"),
-            &data_dir.join("emoji_favorites"),
-        )?;
-        Ok(())
+pub fn apply_pending_restore(data_dir: &Path) -> Result<(), Box<dyn std::error::Error>> {
+    if !present(&data_dir.join(RESTORE_JOURNAL), false)?
+        && !present(&data_dir.join(PENDING_BACKUP_NAME), false)?
+    {
+        return Ok(());
+    }
+    let root = crate::managed_file::directory(data_dir)?;
+    let journal = root.join(RESTORE_JOURNAL);
+    let pending = root.join(PENDING_BACKUP_NAME);
+    if present(&journal, false)? {
+        let mut json = Vec::new();
+        File::open(&journal)?.take(4097).read_to_end(&mut json)?;
+        if json.len() > 4096 { return Err(std::io::Error::other("Restore journal is too large").into()); }
+        let plan: RestorePlan = serde_json::from_slice(&json)?;
+        if uuid::Uuid::parse_str(&plan.id)?.to_string() != plan.id {
+            return Err(std::io::Error::other("Invalid restore journal identifier").into());
+        }
+        if plan.recover(&root)? { return Ok(()); }
+        return Err(std::io::Error::other("Interrupted restore rolled back. The original database and the restore materials were kept.").into());
+    }
+    if !present(&pending, false)? { return Ok(()); }
+    let id = uuid::Uuid::new_v4().to_string();
+    let mut plan = RestorePlan { id: id.clone(), old_present: [false; RESTORE_ITEMS.len()], new_present: [false; INSTALL_ITEMS.len()] };
+    let staging = plan.staging(&root);
+    let prepare = (|| -> AppResult<()> {
+        let manifest = read_and_validate_manifest(&pending, true)?;
+        fs::create_dir(&staging).map_err(|err| io_error("Cannot create restore staging directory", err))?;
+        extract_backup(&pending, &staging, &manifest)?;
+        let staged_db = staging.join(DATABASE_NAME);
+        let old_base = PathBuf::from(&manifest.source_data_path);
+        crate::relocate::rewrite_attachment_paths_in_db(&staged_db, &old_base, data_dir)?;
+        crate::relocate::rewrite_emoji_favorites_in_db(&staged_db, &old_base, data_dir)?;
+        crate::relocate::rewrite_custom_background_in_db(&staged_db, &old_base, data_dir)?;
+        validate_database(&staged_db)
     })();
-
-    if let Err(error) = install_result {
-        for name in [DATABASE_NAME, "attachments", "emoji_favorites"] {
-            let target = data_dir.join(name);
-            if target.is_dir() {
-                let _ = fs::remove_dir_all(&target);
-            } else if target.exists() {
-                let _ = fs::remove_file(&target);
-            }
-        }
-        for name in moved_current {
-            let _ = fs::rename(rollback.join(name), data_dir.join(name));
-        }
-        let _ = fs::remove_dir_all(&staging);
+    if let Err(error) = prepare {
+        move_restore_item(&pending, &root.join(format!("restore-failed-{id}.tiez-backup")), false)?;
         return Err(Box::new(error));
     }
-
-    let _ = fs::remove_dir_all(&staging);
-    fs::remove_file(&pending)?;
-    // Keep the rollback directory for seven days so a user can recover manually.
-    if let Ok(entries) = fs::read_dir(data_dir) {
-        for entry in entries.flatten() {
-            let name = entry.file_name().to_string_lossy().to_string();
-            if !name.starts_with("restore-rollback-") || entry.path() == rollback {
-                continue;
-            }
-            let old = entry
-                .metadata()
-                .and_then(|meta| meta.modified())
-                .ok()
-                .and_then(|modified| SystemTime::now().duration_since(modified).ok())
-                .map(|age| age > Duration::from_secs(7 * 24 * 60 * 60))
-                .unwrap_or(false);
-            if old {
-                let _ = fs::remove_dir_all(entry.path());
-            }
-        }
+    for (index, name) in RESTORE_ITEMS.into_iter().enumerate() {
+        plan.old_present[index] = present(&root.join(name), is_restore_dir(name))?;
     }
-    Ok(())
+    for (index, name) in INSTALL_ITEMS.into_iter().enumerate() {
+        plan.new_present[index] = present(&staging.join(name), is_restore_dir(name))?;
+    }
+    if !plan.new_present[0] { return Err(std::io::Error::other("Staged restore database is missing").into()); }
+    crate::thumbnail_cache::purge_for_restore(&root)?;
+    fs::create_dir(plan.rollback(&root))?;
+    publish_restore_marker(&journal, &serde_json::to_vec(&plan)?)?;
+    let install = plan.install(&root);
+    match (install, plan.recover(&root)) {
+        (_, Ok(true)) => Ok(()),
+        (Err(error), Ok(false)) => Err(error.into()),
+        (Ok(()), Ok(false)) => Err(std::io::Error::other("Restore completion marker was missing").into()),
+        (_, Err(error)) => Err(std::io::Error::other(
+            format!("Restore could not be verified. Recovery materials were preserved. {error}")
+        ).into()),
+    }
 }
 
 #[cfg(test)]

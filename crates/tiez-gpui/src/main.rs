@@ -61,6 +61,8 @@ pub enum UiMsg {
 pub enum WinEvent {
     HotkeyToggle(Option<tiez_core::infrastructure::windows_api::window_tracker::PasteTarget>),
     HotkeyReady { label: String, ok: bool },
+    ReconcileFrame(std::sync::Arc<std::sync::atomic::AtomicBool>),
+    UserResize { before: (f32, f32), after: (f32, f32) },
     /// The core hid the panel (paste flow) — sync the model's `visible`.
     PanelHidden,
     /// TieZ clears navigation state after a paste.
@@ -164,7 +166,13 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
         Ok(lock) => lock,
         Err(e) => { startup_error(&e); return; }
     };
-    let core = Core::open(data_dir.clone(), host).expect("open tiez-core");
+    let core = match Core::open(data_dir.clone(), host) {
+        Ok(core) => core,
+        Err(error) => {
+            startup_error(&format!("无法打开 TieZ 数据。恢复材料仍保留。\n{error}"));
+            return;
+        }
+    };
     println!(
         "[startup] data dir: {} (smoke={smoke}, no_monitor={no_monitor})",
         data_dir.display()
