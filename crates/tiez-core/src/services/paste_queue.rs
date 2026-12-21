@@ -98,17 +98,21 @@ pub async fn paste_next_step(core: &crate::Core) {
 
     if let Some(id) = id_opt {
         let delete_after_use = core.settings.delete_after_paste.load(std::sync::atomic::Ordering::Relaxed);
-        let delete_version = (delete_after_use && id > 0)
-            .then(|| db_state.repo.paste_version(id).ok().flatten()).flatten();
-        let session_version = if id < 0 {
-            session.0.lock().ok().and_then(|items| items.iter().find(|entry| entry.id == id).cloned())
+        let content = if id < 0 {
+            session.0.lock().map_err(|_| "会话历史无法读取".to_owned()).map(|items| {
+                items.iter().find(|entry| entry.id == id).map(|entry| {
+                    (entry.content.clone(), entry.content_type.clone(), entry.html_content.clone())
+                })
+            })
         } else {
-            None
+            db_state.repo.get_entry_content_with_html(id)
         };
-        let content_opt = if id < 0 {
-            session_version.as_ref().map(|entry| (entry.content.clone(), entry.content_type.clone(), entry.html_content.clone()))
-        } else {
-            db_state.repo.get_entry_content_with_html(id).unwrap_or(None)
+        let content_opt = match content {
+            Ok(content) => content,
+            Err(_) => {
+                core.host.publish(crate::Event::PasteNotice("无法读取队首条目，已保留队列，可重试。".into()));
+                return;
+            }
         };
 
         if let Some((content, c_type, html_content)) = content_opt {
@@ -166,7 +170,7 @@ pub async fn paste_next_step(core: &crate::Core) {
             }
 
             let _ = crate::services::clipboard_ops::handle_post_paste_actions(
-                core, db_state, id, delete_after_use, Some(false), delete_version.as_ref(), session_version.as_ref(),
+                core, db_state, id, delete_after_use, Some(false),
             );
 
             // Emit event to update UI queue state

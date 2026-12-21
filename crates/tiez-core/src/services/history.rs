@@ -154,16 +154,23 @@ mod history_page_tests {
 }
 
 pub fn search_clipboard_history(
+    state: &DbState, session: &SessionHistory, search_term: String, limit: i32, tag_only: Option<bool>,
+) -> AppResult<Vec<ClipboardEntry>> {
+    search_clipboard_history_with_status(state, session, search_term, limit, tag_only).map(|(entries, _)| entries)
+}
+
+pub fn search_clipboard_history_with_status(
     state: &DbState,
     session: &SessionHistory,
     search_term: String,
     limit: i32,
     tag_only: Option<bool>,
-) -> AppResult<Vec<ClipboardEntry>> {
+) -> AppResult<(Vec<ClipboardEntry>, bool)> {
     let is_tag_only = tag_only.unwrap_or(false);
-    let mut history = state.repo.search(&search_term, limit, is_tag_only)?;
+    let (mut history, incomplete) = state.repo.search_with_status(&search_term, limit, is_tag_only)?;
 
-    let term = search_term.to_lowercase();
+    let term = search_term.trim().to_lowercase();
+    if term.is_empty() || limit <= 0 { return Ok((Vec::new(), incomplete)); }
     let session_items = session.0.lock().unwrap();
     let mut seen = HashSet::new();
     if !session_items.is_empty() {
@@ -189,7 +196,7 @@ pub fn search_clipboard_history(
         history.truncate(limit as usize);
     }
 
-    Ok(history.into_iter().map(prepare_panel_entry).collect())
+    Ok((history.into_iter().map(prepare_panel_entry).collect(), incomplete))
 }
 
 pub fn delete_clipboard_entry(
@@ -275,6 +282,55 @@ pub fn get_all_tags_info(
     state.tag_repo.get_all_with_counts().map_err(AppError::from)
 }
 
+#[derive(Clone, Debug)]
+pub struct GlobalTagEdit {
+    pub name: String,
+    persisted: crate::infrastructure::repository::tag_repo::GlobalTagRevision,
+    session: Vec<ClipboardEntry>,
+}
+
+fn session_tag_entries(session: &SessionHistory, name: &str) -> AppResult<Vec<ClipboardEntry>> {
+    let session = session.0.lock().map_err(|err| AppError::Internal(err.to_string()))?;
+    Ok(session.iter().filter(|entry| entry.tags.iter().any(|tag| tag == name)).cloned().collect())
+}
+
+pub fn global_tag_edit(state: &DbState, session: &SessionHistory, name: &str) -> AppResult<GlobalTagEdit> {
+    Ok(GlobalTagEdit {
+        name: name.to_owned(),
+        persisted: state.tag_repo.global_revision(name)?,
+        session: session_tag_entries(session, name)?,
+    })
+}
+
+pub fn apply_global_tag_edit(core: &crate::Core, edit: &GlobalTagEdit, rename_to: Option<&str>) -> AppResult<bool> {
+    if session_tag_entries(&core.session, &edit.name)? != edit.session {
+        return Err(AppError::Validation("编辑期间关联会话记录已改变，请刷新后重试。".into()));
+    }
+    if let Some(name) = rename_to {
+        core.db.tag_repo.rename_checked(&edit.persisted, name)?;
+    } else {
+        let directory = core.data_dir.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.clone();
+        core.db.tag_repo.delete_globally_checked(&edit.persisted, Some(&directory))?;
+        crate::services::clipboard::invalidate_capture_dedup();
+    }
+    let mut items = core.session.0.lock().map_err(|err| AppError::Internal(err.to_string()))?;
+    let mut conflict = false;
+    items.retain_mut(|entry| {
+        if !entry.tags.contains(&edit.name) { return true; }
+        if !edit.session.iter().any(|old| old == entry) {
+            conflict = true;
+            return true;
+        }
+        let Some(name) = rename_to else { return false; };
+        for tag in &mut entry.tags {
+            if *tag == edit.name { *tag = name.to_owned(); }
+        }
+        entry.tags = crate::database::clean_tags(&entry.tags);
+        true
+    });
+    Ok(conflict)
+}
+
 pub fn rename_tag_globally(
     core: &crate::Core,
     state: &DbState,
@@ -339,11 +395,10 @@ pub fn delete_tag_from_all(
 ) -> AppResult<()> {
     let data_dir = app_data.0.lock().unwrap();
     delete_tag_then_update_session(session, &tag_name, || {
-        state
-            .tag_repo
-            .delete_globally(&tag_name, Some(&data_dir))
-            .map_err(AppError::from)
-    })
+        state.tag_repo.delete_globally(&tag_name, Some(&data_dir)).map_err(AppError::from)
+    })?;
+    crate::services::clipboard::invalidate_capture_dedup();
+    Ok(())
 }
 
 pub fn create_new_tag(state: &DbState, tag_name: String) -> AppResult<()> {
@@ -431,7 +486,7 @@ mod tests {
             source_app_path: None,
             file_preview_exists: true,
         };
-        let session = SessionHistory(Mutex::new(VecDeque::from([entry])));
+        let session = SessionHistory(Mutex::new(VecDeque::from([entry]).into()));
         let failed = rename_tag_then_update_session(&session, "ordinary", "Password", || {
             Err(AppError::Internal("repository failed".to_string()))
         });
@@ -466,7 +521,7 @@ mod tests {
             source_app_path: None,
             file_preview_exists: true,
         };
-        let session = SessionHistory(Mutex::new(VecDeque::from([entry])));
+        let session = SessionHistory(Mutex::new(VecDeque::from([entry]).into()));
 
         let result = delete_tag_then_update_session(&session, "remove-me", || {
             Err(AppError::Internal("repository failed".to_string()))
