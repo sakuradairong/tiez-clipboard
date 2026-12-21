@@ -108,6 +108,7 @@ pub struct StartupSettings {
     pub quick_paste_modifier: String,
     pub quick_paste_when_edge_hidden: bool,
     pub sound_enabled: bool,
+    pub sound_paste_enabled: bool,
     pub hide_tray_icon: bool,
     pub edge_docking: bool,
     pub follow_mouse: bool,
@@ -220,6 +221,7 @@ pub fn load_settings(repo: &impl SettingsRepository) -> StartupSettings {
             .unwrap_or(Some("true".to_string()))
             .map(|v| v == "true")
             .unwrap_or(true),
+        sound_paste_enabled: repo.get("app.sound_paste_enabled").ok().flatten().is_none_or(|v| v == "true"),
         sound_enabled: repo
             .get("app.sound_enabled")
             .unwrap_or(Some("false".to_string()))
@@ -280,6 +282,7 @@ impl SettingsState {
     pub fn from_startup(s: &StartupSettings) -> Self {
         Self {
             capture_generation: Default::default(),
+            capture_notice_generation: Default::default(),
             deduplicate: AtomicBool::new(s.deduplicate),
             persistent: AtomicBool::new(s.persistent),
             file_server_auto_close: AtomicBool::new(s.auto_close_server),
@@ -314,6 +317,7 @@ impl SettingsState {
             quick_paste_modifier: std::sync::Mutex::new(s.quick_paste_modifier.clone()),
             quick_paste_when_edge_hidden: AtomicBool::new(s.quick_paste_when_edge_hidden),
             sound_enabled: AtomicBool::new(s.sound_enabled),
+            sound_paste_enabled: AtomicBool::new(s.sound_paste_enabled),
             hide_tray_icon: AtomicBool::new(s.hide_tray_icon),
             edge_docking: AtomicBool::new(s.edge_docking),
             follow_mouse: AtomicBool::new(s.follow_mouse),

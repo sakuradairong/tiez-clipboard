@@ -51,9 +51,9 @@ pub fn save_setting(
                 .store(value == "true", Ordering::Relaxed);
         }
         "app.sound_paste_enabled" => {
-            settings_state
-                .delete_after_paste
-                .store(value != "false", Ordering::Relaxed);
+            db_state.settings_repo.set(&key, &value)?;
+            settings_state.sound_paste_enabled.store(value == "true", Ordering::Relaxed);
+            return Ok(());
         }
         "app.persistent" => {
             return set_persistence(settings_state, db_state, value != "false");
@@ -70,9 +70,7 @@ pub fn save_setting(
                 .store(value != "false", Ordering::Relaxed);
         }
         "app.delete_after_paste" => {
-            settings_state
-                .delete_after_paste
-                .store(value == "true", Ordering::Relaxed);
+            return set_delete_after_paste(settings_state, db_state, value == "true");
         }
         "app.privacy_protection" => {
             return set_privacy_protection(settings_state, db_state, value == "true");
@@ -347,16 +345,23 @@ pub fn set_arrow_key_selection(state: &SettingsState, enabled: bool) -> AppResul
     Ok(())
 }
 
-pub fn set_persistence(state: &SettingsState, db_state: &DbState, enabled: bool) -> AppResult<()> {
-    {
-        let mut generation = state.capture_generation.write().map_err(|err| AppError::Internal(err.to_string()))?;
-        state.persistent.store(enabled, Ordering::Relaxed);
+fn save_capture_policy(
+    state: &SettingsState, db: &DbState, key: &str, value: &str, update: impl FnOnce(),
+) -> AppResult<()> {
+    db.settings_repo.set_capture_value(key, value, || {
+        let mut generation = state.capture_generation.write().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        update();
         *generation = generation.wrapping_add(1);
-    }
-    db_state
-        .settings_repo
-        .set("app.persistent", &enabled.to_string())
-        .map_err(AppError::from)
+        state.capture_notice_generation.store(*generation, Ordering::Release);
+        Ok(())
+    })?;
+    Ok(())
+}
+
+pub fn set_persistence(state: &SettingsState, db_state: &DbState, enabled: bool) -> AppResult<()> {
+    save_capture_policy(state, db_state, "app.persistent", &enabled.to_string(), || {
+        state.persistent.store(enabled, Ordering::Relaxed);
+    })
 }
 
 pub fn set_capture_files(
@@ -364,15 +369,9 @@ pub fn set_capture_files(
     db_state: &DbState,
     enabled: bool,
 ) -> AppResult<()> {
-    {
-        let mut generation = state.capture_generation.write().map_err(|err| AppError::Internal(err.to_string()))?;
+    save_capture_policy(state, db_state, "app.capture_files", &enabled.to_string(), || {
         state.capture_files.store(enabled, Ordering::Relaxed);
-        *generation = generation.wrapping_add(1);
-    }
-    db_state
-        .settings_repo
-        .set("app.capture_files", &enabled.to_string())
-        .map_err(AppError::from)
+    })
 }
 
 pub fn set_capture_rich_text(
@@ -380,15 +379,9 @@ pub fn set_capture_rich_text(
     db_state: &DbState,
     enabled: bool,
 ) -> AppResult<()> {
-    {
-        let mut generation = state.capture_generation.write().map_err(|err| AppError::Internal(err.to_string()))?;
+    save_capture_policy(state, db_state, "app.capture_rich_text", &enabled.to_string(), || {
         state.capture_rich_text.store(enabled, Ordering::Relaxed);
-        *generation = generation.wrapping_add(1);
-    }
-    db_state
-        .settings_repo
-        .set("app.capture_rich_text", &enabled.to_string())
-        .map_err(AppError::from)
+    })
 }
 
 pub fn set_auto_copy_file(
@@ -419,11 +412,9 @@ pub fn set_delete_after_paste(
     db_state: &DbState,
     enabled: bool,
 ) -> AppResult<()> {
+    db_state.settings_repo.set("app.delete_after_paste", &enabled.to_string())?;
     state.delete_after_paste.store(enabled, Ordering::Relaxed);
-    db_state
-        .settings_repo
-        .set("app.delete_after_paste", &enabled.to_string())
-        .map_err(AppError::from)
+    Ok(())
 }
 
 pub fn set_privacy_protection(
@@ -431,15 +422,9 @@ pub fn set_privacy_protection(
     db_state: &DbState,
     enabled: bool,
 ) -> AppResult<()> {
-    {
-        let mut generation = state.capture_generation.write().map_err(|err| AppError::Internal(err.to_string()))?;
+    save_capture_policy(state, db_state, "app.privacy_protection", &enabled.to_string(), || {
         state.privacy_protection.store(enabled, Ordering::Relaxed);
-        *generation = generation.wrapping_add(1);
-    }
-    db_state
-        .settings_repo
-        .set("app.privacy_protection", &enabled.to_string())
-        .map_err(AppError::from)
+    })
 }
 
 pub fn set_privacy_protection_kinds(
@@ -447,16 +432,10 @@ pub fn set_privacy_protection_kinds(
     db_state: &DbState,
     kinds: Vec<String>,
 ) -> AppResult<()> {
-    {
-        let mut generation = state.capture_generation.write().map_err(|err| AppError::Internal(err.to_string()))?;
-        *state.privacy_protection_kinds.lock().unwrap() = kinds.clone();
-        *generation = generation.wrapping_add(1);
-    }
     let serialized = kinds.join(",");
-    db_state
-        .settings_repo
-        .set("app.privacy_protection_kinds", &serialized)
-        .map_err(AppError::from)
+    save_capture_policy(state, db_state, "app.privacy_protection_kinds", &serialized, || {
+        *state.privacy_protection_kinds.lock().unwrap() = kinds;
+    })
 }
 
 pub fn set_privacy_protection_custom_rules(
@@ -469,15 +448,13 @@ pub fn set_privacy_protection_custom_rules(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>();
-    {
-        let mut generation = state.capture_generation.write().map_err(|err| AppError::Internal(err.to_string()))?;
-        *state.privacy_protection_custom_rules.lock().unwrap() = list;
-        *generation = generation.wrapping_add(1);
+    if list.iter().any(|pattern| regex::Regex::new(pattern).is_err()) {
+        return Err(AppError::Validation("隐私规则包含无效正则，已保留上一次设置。".into()));
     }
-    db_state
-        .settings_repo
-        .set("app.privacy_protection_custom_rules", &rules)
-        .map_err(AppError::from)
+    let serialized = rules.clone();
+    save_capture_policy(state, db_state, "app.privacy_protection_custom_rules", &serialized, || {
+        *state.privacy_protection_custom_rules.lock().unwrap() = list;
+    })
 }
 
 pub fn set_cleanup_rules(
@@ -485,15 +462,10 @@ pub fn set_cleanup_rules(
     db_state: &DbState,
     rules: String,
 ) -> AppResult<()> {
-    {
-        let mut generation = state.capture_generation.write().map_err(|err| AppError::Internal(err.to_string()))?;
-        *state.cleanup_rules.lock().unwrap() = rules.clone();
-        *generation = generation.wrapping_add(1);
-    }
-    db_state
-        .settings_repo
-        .set("app.cleanup_rules", &rules)
-        .map_err(AppError::from)
+    let serialized = rules.clone();
+    save_capture_policy(state, db_state, "app.cleanup_rules", &serialized, || {
+        *state.cleanup_rules.lock().unwrap() = rules;
+    })
 }
 
 pub fn set_app_cleanup_policies(
@@ -501,15 +473,10 @@ pub fn set_app_cleanup_policies(
     db_state: &DbState,
     policies: String,
 ) -> AppResult<()> {
-    {
-        let mut generation = state.capture_generation.write().map_err(|err| AppError::Internal(err.to_string()))?;
-        *state.app_cleanup_policies.lock().unwrap() = policies.clone();
-        *generation = generation.wrapping_add(1);
-    }
-    db_state
-        .settings_repo
-        .set("app.app_cleanup_policies", &policies)
-        .map_err(AppError::from)
+    let serialized = policies.clone();
+    save_capture_policy(state, db_state, "app.app_cleanup_policies", &serialized, || {
+        *state.app_cleanup_policies.lock().unwrap() = policies;
+    })
 }
 
 pub fn set_sound_enabled(

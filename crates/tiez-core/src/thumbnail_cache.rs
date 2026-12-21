@@ -24,10 +24,12 @@ pub struct Key {
     width: u32,
     height: u32,
     stamp: (u64, u128),
+    identity: u128,
+    source: Arc<File>,
 }
 
-fn stamp(path: &Path) -> Option<(u64, u128)> {
-    let metadata = fs::metadata(path).ok()?;
+fn stamp(file: &File) -> Option<(u64, u128)> {
+    let metadata = file.metadata().ok()?;
     let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?;
     metadata.is_file().then_some((metadata.len(), modified.as_nanos()))
 }
@@ -35,13 +37,24 @@ fn stamp(path: &Path) -> Option<(u64, u128)> {
 impl Key {
     pub fn new(id: i64, path: &Path, width: u32, height: u32) -> Option<Self> {
         if id <= 0 || !managed_file::managed_image_name(path) { return None; }
-        Some(Self { id, path: path.into(), width, height, stamp: stamp(path)? })
+        let parent = path.parent()?;
+        if parent.file_name()? != "attachments" { return None; }
+        let source = managed_file::open_image_source(parent, path).ok()?;
+        Some(Self {
+            id, path: path.into(), width, height, stamp: stamp(&source)?,
+            identity: managed_file::identity(&source).ok()?, source: Arc::new(source),
+        })
+    }
+
+    /// Decode from the handle that supplied the cache key and file identity.
+    pub fn source_for_decode(&self) -> Option<File> {
+        self.source.try_clone().ok()
     }
 
     fn file(&self, root: &Path) -> Option<PathBuf> {
         let (len, modified) = self.stamp;
         let name = self.path.file_name()?.to_str()?;
-        Some(root.join(format!("{}_{}_{len:x}_{modified:x}_{}x{}.card", self.id, name, self.width, self.height)))
+        Some(root.join(format!("{}_{}_{len:x}_{modified:x}_{:x}_{}x{}.card", self.id, name, self.identity, self.width, self.height)))
     }
 }
 
@@ -91,7 +104,7 @@ impl Core {
             let root = managed_file::directory(&cache.root).ok()?;
             if !make_room(cache, &destination, data.len() as u64).ok()? { return None; }
             let temporary = root.join(format!("{}.card.tmp", uuid::Uuid::new_v4()));
-            let mut file = File::create_new(&temporary).ok()?;
+            let mut file = managed_file::create_new(&root, &temporary).ok()?;
             let written = file.write_all(data).is_ok();
             drop(file);
 
@@ -121,10 +134,10 @@ impl Core {
 
     fn verify_card_source(&self, key: &Key) -> Option<()> {
         let root = self.data_dir.0.lock().ok()?.join("attachments");
-        let image = managed_file::open(&root, &key.path, OpenOptions::new().read(true)).ok()?;
-        let metadata = image.metadata().ok()?;
-        let modified = metadata.modified().ok()?.duration_since(UNIX_EPOCH).ok()?.as_nanos();
-        ((metadata.len(), modified) == key.stamp).then_some(())
+        let image = managed_file::open_image_source(&root, &key.path).ok()?;
+        (stamp(&key.source)? == key.stamp && stamp(&image)? == key.stamp
+            && managed_file::identity(&image).ok()? == key.identity).then_some(())
+
     }
 }
 
@@ -136,7 +149,14 @@ fn card_id(path: &Path) -> Option<i64> {
     if !managed_file::managed_image_name(Path::new(&image)) { return None; }
     u64::from_str_radix(parts.next()?, 16).ok()?;
     u128::from_str_radix(parts.next()?, 16).ok()?;
-    let (width, height) = parts.next()?.split_once('x')?;
+    let size_or_identity = parts.next()?;
+    let size = if size_or_identity.contains('x') {
+        size_or_identity
+    } else {
+        u128::from_str_radix(size_or_identity, 16).ok()?;
+        parts.next()?
+    };
+    let (width, height) = size.split_once('x')?;
     width.parse::<u32>().ok().filter(|value| *value > 0)?;
     height.parse::<u32>().ok().filter(|value| *value > 0)?;
     (parts.next().is_none() && path.extension()? == "card").then_some(id)
@@ -234,7 +254,9 @@ pub(crate) fn install(conn: &Connection, dir: &Path) -> rusqlite::Result<Arc<Car
         )).map_err(io::Error::other)?;
         for file in cache_files(&root)? {
             if let Some(id) = card_id(&file) {
-                if public.query_row([id], |row| row.get::<_, bool>(0)).map_err(io::Error::other)? {
+                let has_identity = file.file_stem().and_then(|stem| stem.to_str())
+                    .is_some_and(|stem| stem.split('_').count() == 7);
+                if has_identity && public.query_row([id], |row| row.get::<_, bool>(0)).map_err(io::Error::other)? {
                     entries.entry(id).or_default().insert(file);
                 } else {
                     managed_file::remove(&root, &file)?;

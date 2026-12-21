@@ -155,7 +155,23 @@ impl Drop for LockedClipboardBuffer {
     }
 }
 
-fn image_dimensions_allowed(width: usize, height: usize) -> bool {
+pub(crate) fn read_bounded_text() -> Result<Option<String>, ()> {
+    unsafe { read_text_locked(&OpenClipboardGuard::read().ok_or(())?) }
+}
+
+unsafe fn read_text_locked(clipboard: &OpenClipboardGuard) -> Result<Option<String>, ()> {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    const MAX_UTF16_BYTES: usize = 4 * 1024 * 1024;
+    if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() { return Ok(None); }
+    let memory = LockedClipboardBuffer::read(CF_UNICODETEXT, MAX_UTF16_BYTES, clipboard).ok_or(())?;
+    let bytes = memory.bytes();
+    let end = bytes.chunks_exact(2).position(|unit| unit == [0, 0]).ok_or(())?;
+    let units: Vec<_> = bytes[..end * 2].chunks_exact(2)
+        .map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect();
+    String::from_utf16(&units).map(Some).map_err(|_| ())
+}
+
+pub(crate) fn image_dimensions_allowed(width: usize, height: usize) -> bool {
     (1..=MAX_IMAGE_EDGE).contains(&width)
         && (1..=MAX_IMAGE_EDGE).contains(&height)
         && width.checked_mul(height).is_some_and(|pixels| pixels <= MAX_IMAGE_PIXELS)
@@ -346,11 +362,14 @@ const CF_HDROP: u32 = 15;
 
 /// Read a bounded DROPFILES list. Reject an incomplete double terminator.
 pub unsafe fn get_clipboard_files() -> Option<Vec<String>> {
+    get_files_locked(&OpenClipboardGuard::read()?)
+}
+
+unsafe fn get_files_locked(clipboard: &OpenClipboardGuard) -> Option<Vec<String>> {
     const MAX_FILES: usize = 512;
     const MAX_PATH_UNITS: usize = 32_767;
     const MAX_LIST_BYTES: usize = 1024 * 1024;
-    let clipboard = OpenClipboardGuard::read()?;
-    let locked = LockedClipboardBuffer::read(CF_HDROP, MAX_LIST_BYTES, &clipboard)?;
+    let locked = LockedClipboardBuffer::read(CF_HDROP, MAX_LIST_BYTES, clipboard)?;
     let bytes = locked.bytes();
     let offset = read_u32_le(bytes, 0)? as usize;
     let wide = read_u32_le(bytes, 16)? != 0;
@@ -370,7 +389,15 @@ pub unsafe fn get_clipboard_files() -> Option<Vec<String>> {
             let end = remaining.iter().position(|&byte| byte == 0)?;
             if end == 0 { break; }
             if end > MAX_PATH_UNITS || files.len() == MAX_FILES { return None; }
-            let path = std::str::from_utf8(&remaining[..end]).ok()?.to_owned();
+            use windows::Win32::Globalization::{MultiByteToWideChar, CP_ACP, MB_ERR_INVALID_CHARS};
+            let ansi = &remaining[..end];
+            let count = usize::try_from(MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, ansi, None)).ok()?;
+            if count == 0 || count > MAX_PATH_UNITS { return None; }
+            let mut utf16 = vec![0; count];
+            if MultiByteToWideChar(CP_ACP, MB_ERR_INVALID_CHARS, ansi, Some(&mut utf16)) as usize != count {
+                return None;
+            }
+            let path = String::from_utf16(&utf16).ok()?;
             remaining = &remaining[end + 1..];
             path
         };
@@ -436,7 +463,7 @@ unsafe fn write_clipboard(
     })();
     let closed = CloseClipboard();
     let sequence = get_clipboard_sequence_number();
-    let path = animation.as_mut().filter(|file| file.published).and_then(|file| file.keep(sequence));
+    let path = animation.as_ref().filter(|file| file.published).and_then(|file| file.path.to_str().map(str::to_owned));
     result?;
     closed.map_err(|_| "剪贴板格式已写入，但无法确认关闭，请重试。".to_string())?;
     if let Some(guard) = guard {
@@ -495,7 +522,7 @@ pub unsafe fn get_clipboard_raw_format(format_name: &str) -> Option<Vec<u8>> {
     let name: Vec<u16> = format_name.encode_utf16().chain(std::iter::once(0)).collect();
     let format = RegisterClipboardFormatW(windows::core::PCWSTR(name.as_ptr()));
     if format == 0 { return None; }
-    let budget = if named_image(format_name) { MAX_IMAGE_BYTES } else { MAX_NAMED_BYTES };
+    let budget = if named_image(format_name) { 16 * 1024 * 1024 } else { MAX_NAMED_BYTES };
     let locked = LockedClipboardBuffer::read(format, budget, &clipboard)?;
     let bytes = locked.bytes();
     named_data_allowed(format_name, bytes).then(|| bytes.to_vec())
@@ -582,75 +609,132 @@ pub unsafe fn set_clipboard_image_and_gif(
 struct PendingAnimation {
     root: std::path::PathBuf,
     path: std::path::PathBuf,
+    marker: std::path::PathBuf,
     published: bool,
 }
 
-struct PublishedAnimation {
-    root: std::path::PathBuf,
-    path: std::path::PathBuf,
-    sequence: u32,
-    replaced_at: Option<std::time::Instant>,
+fn animation_directory() -> std::io::Result<std::path::PathBuf> {
+    Ok(crate::managed_file::directory(&std::env::temp_dir())?.join("tiez-clipboard-animations"))
 }
 
-static ANIMATIONS: std::sync::Mutex<Vec<PublishedAnimation>> = std::sync::Mutex::new(Vec::new());
-
-pub(crate) fn retire_animations(sequence: u32) {
-    let Ok(mut files) = ANIMATIONS.lock() else { return; };
-    let now = std::time::Instant::now();
-    files.retain_mut(|file| {
-        if sequence == 0 || sequence == file.sequence { return true; }
-        let replaced = *file.replaced_at.get_or_insert(now);
-        if now.duration_since(replaced) < std::time::Duration::from_secs(120) { return true; }
-        matches!(crate::managed_file::remove(&file.root, &file.path),
-            Err(err) if err.kind() != std::io::ErrorKind::NotFound)
+pub(crate) fn start_animation_cleanup() {
+    static REAPER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+    REAPER.get_or_init(|| {
+        if std::thread::Builder::new().name("tiez-clipboard-animation-cleanup".into()).spawn(|| {
+            let mut unreferenced = std::collections::HashMap::new();
+            loop {
+                reap_animations(&mut unreferenced);
+                std::thread::sleep(std::time::Duration::from_secs(30));
+            }
+        }).is_err() {
+            eprintln!("Could not start clipboard animation cleanup.");
+        }
     });
+}
+
+fn reap_animations(unreferenced: &mut std::collections::HashMap<std::path::PathBuf, std::time::Instant>) {
+    use std::collections::HashSet;
+    use std::path::Path;
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    let Ok(root) = animation_directory().and_then(|path| crate::managed_file::directory(&path)) else { return; };
+    let Ok(entries) = std::fs::read_dir(&root) else { return; };
+    let markers: Vec<_> = entries.filter_map(Result::ok).filter_map(|entry| {
+        let marker = entry.path();
+        let name = marker.file_name()?.to_str()?.strip_suffix(".owned")?;
+        let (uuid, extension) = name.rsplit_once('.')?;
+        if !matches!(extension, "gif" | "webp") || uuid::Uuid::parse_str(uuid).ok()?.to_string() != uuid { return None; }
+        let meta = std::fs::symlink_metadata(&marker).ok()?;
+        if !meta.is_file() || crate::managed_file::is_reparse(&meta) || meta.len() != 0 { return None; }
+        Some((root.join(name), marker))
+    }).collect();
+    if markers.is_empty() {
+        unreferenced.clear();
+        return;
+    }
+    unsafe {
+        let Some(clipboard) = OpenClipboardGuard::read() else { unreferenced.clear(); return; };
+        let paths: Option<HashSet<_>> = if IsClipboardFormatAvailable(CF_HDROP).is_ok() {
+            get_files_locked(&clipboard).and_then(|files| files.into_iter()
+                .map(|file| Path::new(&file).canonicalize().ok()).collect())
+        } else {
+            Some(HashSet::new())
+        };
+        let (Some(paths), Ok(text)) = (paths, read_text_locked(&clipboard)) else { unreferenced.clear(); return; };
+        let text = text.map(|text| text.to_ascii_lowercase());
+        use windows::core::w;
+        use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+        let mut named = Vec::new();
+        for name in [w!("HTML Format"), w!("Rich Text Format"), w!("FileName"), w!("FileNameW")] {
+            let format = RegisterClipboardFormatW(name);
+            if format == 0 { unreferenced.clear(); return; }
+            if IsClipboardFormatAvailable(format).is_ok() {
+                let Some(locked) = LockedClipboardBuffer::read(format, MAX_NAMED_BYTES, &clipboard)
+                    else { unreferenced.clear(); return; };
+                named.push(locked);
+            }
+        }
+        let now = std::time::Instant::now();
+        // Work on a small number of owned files while holding the clipboard.
+        let mut removals = 0;
+        for (path, marker) in markers {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else { continue; };
+            let utf16: Vec<_> = name.encode_utf16().flat_map(u16::to_le_bytes).collect();
+            let mentioned = text.as_ref().is_some_and(|text| text.contains(name))
+                || named.iter().any(|format| {
+                    format.bytes().windows(name.len()).any(|part| part.eq_ignore_ascii_case(name.as_bytes()))
+                        || format.bytes().windows(utf16.len()).any(|part| part.eq_ignore_ascii_case(&utf16))
+                });
+            if mentioned || paths.contains(&path) {
+                unreferenced.remove(&path);
+                continue;
+            }
+            let since = *unreferenced.entry(path.clone()).or_insert(now);
+            if removals >= 8 || now.duration_since(since) < std::time::Duration::from_secs(120) { continue; }
+            removals += 1;
+            let removed = match crate::managed_file::remove(&root, &path) {
+                Ok(()) => true,
+                Err(err) => err.kind() == std::io::ErrorKind::NotFound,
+            };
+            if removed && crate::managed_file::remove(&root, &marker).is_ok() {
+                unreferenced.remove(&path);
+            }
+        }
+    }
 }
 
 impl PendingAnimation {
     fn new(bytes: &[u8], extension: &str) -> Result<Self, String> {
-        let parent = crate::managed_file::directory(&std::env::temp_dir()).map_err(|err| err.to_string())?;
-        let root = parent.join("tiez-clipboard-animations");
+        use std::io::Write;
+        let root = animation_directory().map_err(|err| err.to_string())?;
         match std::fs::create_dir(&root) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(err) => return Err(err.to_string()),
         }
         let root = crate::managed_file::directory(&root).map_err(|err| err.to_string())?;
-        let path = root.join(format!("{}.{extension}", uuid::Uuid::new_v4()));
-        let mut file = std::fs::File::create_new(&path).map_err(|err| err.to_string())?;
-        let pending = Self { root, path, published: false };
-        use std::io::Write;
+        let name = format!("{}.{extension}", uuid::Uuid::new_v4());
+        let path = root.join(&name);
+        let marker = root.join(format!("{name}.owned"));
+        let registration = crate::managed_file::create_new(&root, &marker).map_err(|err| err.to_string())?;
+        registration.sync_all().map_err(|err| err.to_string())?;
+        drop(registration);
+        let pending = Self { root, path, marker, published: false };
+        let mut file = crate::managed_file::create_new(&pending.root, &pending.path).map_err(|err| err.to_string())?;
         let written = file.write_all(bytes);
         drop(file);
         written.map_err(|err| err.to_string())?;
+        start_animation_cleanup();
         Ok(pending)
-    }
-
-    fn keep(&self, sequence: u32) -> Option<String> {
-        let path = self.path.to_str()?.to_owned();
-        if let Ok(mut files) = ANIMATIONS.lock() {
-            files.push(PublishedAnimation {
-                root: self.root.clone(), path: self.path.clone(), sequence,
-                replaced_at: None,
-            });
-        }
-        static REAPER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
-        REAPER.get_or_init(|| {
-            if std::thread::Builder::new().name("tiez-clipboard-animation-cleanup".into()).spawn(|| loop {
-                std::thread::sleep(std::time::Duration::from_secs(30));
-                retire_animations(get_clipboard_sequence_number());
-            }).is_err() {
-                eprintln!("Could not start clipboard animation cleanup.");
-            }
-        });
-        Some(path)
     }
 }
 
 impl Drop for PendingAnimation {
     fn drop(&mut self) {
         if !self.published {
-            let _ = crate::managed_file::remove(&self.root, &self.path);
+            let removed = crate::managed_file::remove(&self.root, &self.path);
+            if removed.is_ok() || matches!(removed, Err(err) if err.kind() == std::io::ErrorKind::NotFound) {
+                let _ = crate::managed_file::remove(&self.root, &self.marker);
+            }
         }
     }
 }
@@ -698,7 +782,6 @@ pub(crate) unsafe fn set_clipboard_image_with_formats(
     guard: Option<&dyn ClipboardWrite>,
 ) -> Result<Option<String>, String> {
     if let Some(guard) = guard { guard.check()?; }
-    retire_animations(get_clipboard_sequence_number());
     let mut formats = Vec::new();
     let animation = if let Some(bytes) = animated {
         let (extension, names): (&str, &[&str]) =

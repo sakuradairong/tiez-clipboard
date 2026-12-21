@@ -5,6 +5,7 @@ use std::sync::Mutex;
 
 pub struct SettingsState {
     pub(crate) capture_generation: std::sync::RwLock<u64>,
+    pub(crate) capture_notice_generation: std::sync::atomic::AtomicU64,
     pub deduplicate: AtomicBool,
     pub persistent: AtomicBool,
     pub file_server_auto_close: AtomicBool,
@@ -29,6 +30,7 @@ pub struct SettingsState {
     pub quick_paste_modifier: Mutex<String>,
     pub quick_paste_when_edge_hidden: AtomicBool,
     pub sound_enabled: AtomicBool,
+    pub sound_paste_enabled: AtomicBool,
     pub hide_tray_icon: AtomicBool,
     pub edge_docking: AtomicBool,
     pub follow_mouse: AtomicBool,
@@ -48,6 +50,60 @@ pub struct PasteQueueState {
 #[derive(Default)]
 pub struct PasteQueue(pub Mutex<PasteQueueState>);
 
-pub struct SessionHistory(pub Mutex<VecDeque<ClipboardEntry>>);
+pub struct SessionHistory(pub Mutex<SessionEntries>);
+
+#[derive(Default)]
+pub struct SessionEntries {
+    entries: VecDeque<ClipboardEntry>,
+    privacy_pending: std::collections::HashSet<i64>,
+}
+
+impl From<VecDeque<ClipboardEntry>> for SessionEntries {
+    fn from(entries: VecDeque<ClipboardEntry>) -> Self {
+        Self { entries, privacy_pending: Default::default() }
+    }
+}
+
+impl std::ops::Deref for SessionEntries {
+    type Target = VecDeque<ClipboardEntry>;
+    fn deref(&self) -> &Self::Target { &self.entries }
+}
+
+impl std::ops::DerefMut for SessionEntries {
+    fn deref_mut(&mut self) -> &mut Self::Target { &mut self.entries }
+}
+
+impl SessionEntries {
+    pub(crate) fn mark_privacy_pending(&mut self, id: i64) {
+        self.privacy_pending.insert(id);
+    }
+
+    pub(crate) fn is_privacy_pending(&self, id: i64) -> bool {
+        self.privacy_pending.contains(&id)
+    }
+
+    pub(crate) fn remove(&mut self, index: usize) -> Option<ClipboardEntry> {
+        let removed = self.entries.remove(index)?;
+        self.privacy_pending.remove(&removed.id);
+        Some(removed)
+    }
+
+    pub(crate) fn pop_front(&mut self) -> Option<ClipboardEntry> {
+        self.remove(0)
+    }
+
+    pub(crate) fn retain(&mut self, mut keep: impl FnMut(&ClipboardEntry) -> bool) {
+        self.retain_mut(|entry| keep(entry));
+    }
+
+    pub(crate) fn retain_mut(&mut self, mut keep: impl FnMut(&mut ClipboardEntry) -> bool) {
+        let privacy = &mut self.privacy_pending;
+        self.entries.retain_mut(|entry| {
+            if keep(entry) { return true; }
+            privacy.remove(&entry.id);
+            false
+        });
+    }
+}
 
 pub struct AppDataDir(pub Mutex<std::path::PathBuf>);
