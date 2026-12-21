@@ -1,13 +1,11 @@
 use crate::domain::models::ClipboardEntry;
+#[cfg(test)]
 use crate::services::local_image_resource::{clipboard_image_roots, read_local_image};
 use base64::{engine::general_purpose, Engine as _};
 use regex::Regex;
-use reqwest::header::CONTENT_TYPE;
 use serde::{Deserialize, Serialize};
-use std::io::Read;
-use std::path::Path;
 use std::sync::OnceLock;
-use std::time::Duration;
+#[cfg(test)]
 use urlencoding::decode;
 
 const HTML_PREVIEW_MAX_CHARS: usize = 5000;
@@ -20,8 +18,7 @@ pub const RICH_IMAGE_FALLBACK_PREFIX: &str = "<!--TIEZ_RICH_IMAGE:";
 pub const RICH_IMAGE_FALLBACK_SUFFIX: &str = "-->";
 pub const RICH_NAMED_FORMATS_PREFIX: &str = "<!--TIEZ_RICH_FORMATS:";
 pub const RICH_NAMED_FORMATS_SUFFIX: &str = "-->";
-const REMOTE_IMAGE_MAX_BYTES: usize = 16 * 1024 * 1024;
-const REMOTE_IMAGE_TIMEOUT_SECS: u64 = 4;
+const LOCAL_IMAGE_MAX_BYTES: usize = 16 * 1024 * 1024;
 
 #[derive(Serialize, Deserialize)]
 struct StoredNamedClipboardFormat {
@@ -29,6 +26,7 @@ struct StoredNamedClipboardFormat {
     data_base64: String,
 }
 
+#[cfg(test)]
 fn normalize_image_ext(ext: &str) -> Option<&'static str> {
     match ext.to_ascii_lowercase().as_str() {
         "png" => Some("png"),
@@ -38,26 +36,6 @@ fn normalize_image_ext(ext: &str) -> Option<&'static str> {
         "bmp" => Some("bmp"),
         _ => None,
     }
-}
-
-fn image_ext_from_mime(mime: &str) -> Option<&'static str> {
-    match mime {
-        "image/png" => Some("png"),
-        "image/jpeg" => Some("jpg"),
-        "image/gif" => Some("gif"),
-        "image/webp" => Some("webp"),
-        "image/bmp" => Some("bmp"),
-        _ => None,
-    }
-}
-
-fn image_ext_from_url(url: &str) -> Option<&'static str> {
-    let parsed = reqwest::Url::parse(url).ok()?;
-    let ext = Path::new(parsed.path())
-        .extension()
-        .and_then(|s| s.to_str())
-        .unwrap_or("");
-    normalize_image_ext(ext)
 }
 
 pub(crate) fn is_gif_signature(data: &[u8]) -> bool {
@@ -100,18 +78,6 @@ pub fn is_animated_webp_payload(data: &[u8]) -> bool {
     false
 }
 
-fn image_ext_from_bytes(bytes: &[u8]) -> Option<&'static str> {
-    let format = image::guess_format(bytes).ok()?;
-    match format {
-        image::ImageFormat::Png => Some("png"),
-        image::ImageFormat::Jpeg => Some("jpg"),
-        image::ImageFormat::Gif => Some("gif"),
-        image::ImageFormat::WebP => Some("webp"),
-        image::ImageFormat::Bmp => Some("bmp"),
-        _ => None,
-    }
-}
-
 fn image_mime_by_ext(ext: &str) -> &'static str {
     match ext {
         "jpg" => "image/jpeg",
@@ -120,169 +86,6 @@ fn image_mime_by_ext(ext: &str) -> &'static str {
         "bmp" => "image/bmp",
         _ => "image/png",
     }
-}
-
-fn normalize_remote_img_url(src: &str) -> Option<String> {
-    let trimmed = src.trim();
-    if trimmed.starts_with("http://") || trimmed.starts_with("https://") {
-        return Some(trimmed.to_string());
-    }
-    if trimmed.starts_with("//") {
-        return Some(format!("https:{}", trimmed));
-    }
-    None
-}
-
-fn fetch_remote_image(url: &str) -> Option<(Vec<u8>, &'static str)> {
-    static REMOTE_IMG_CLIENT: OnceLock<reqwest::blocking::Client> = OnceLock::new();
-
-    let client = REMOTE_IMG_CLIENT.get_or_init(|| {
-        reqwest::blocking::Client::builder()
-            .timeout(Duration::from_secs(REMOTE_IMAGE_TIMEOUT_SECS))
-            .redirect(reqwest::redirect::Policy::limited(8))
-            .build()
-            .unwrap_or_else(|_| reqwest::blocking::Client::new())
-    });
-
-    let resp = client.get(url).header("Accept", "image/*").send().ok()?;
-
-    if !resp.status().is_success() {
-        return None;
-    }
-
-    let content_len = resp.content_length().unwrap_or(0);
-    if content_len > REMOTE_IMAGE_MAX_BYTES as u64 {
-        return None;
-    }
-
-    let mime = resp
-        .headers()
-        .get(CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or("")
-        .split(';')
-        .next()
-        .unwrap_or("")
-        .trim()
-        .to_string();
-
-    let mut limited = resp.take((REMOTE_IMAGE_MAX_BYTES as u64) + 1);
-    let mut bytes = Vec::new();
-    if limited.read_to_end(&mut bytes).is_err() {
-        return None;
-    }
-    if bytes.is_empty() || bytes.len() > REMOTE_IMAGE_MAX_BYTES {
-        return None;
-    }
-
-    // Response headers and file extensions are only hints. Some animated GIFs
-    // are deliberately served as image/jpeg with a .jpg URL, so sniff bytes
-    // first or the animation will be flattened by later JPEG/bitmap fallbacks.
-    let ext = image_ext_from_bytes(&bytes)
-        .or_else(|| image_ext_from_mime(&mime))
-        .or_else(|| image_ext_from_url(url))?;
-
-    Some((bytes, ext))
-}
-
-fn normalize_html_image_src_candidate(src: &str) -> Option<String> {
-    let trimmed = src.trim();
-    if trimmed.is_empty() {
-        return None;
-    }
-
-    let normalized = if trimmed.starts_with("data:") {
-        trimmed.to_string()
-    } else {
-        let first_candidate = trimmed
-            .split(',')
-            .next()
-            .unwrap_or(trimmed)
-            .split_whitespace()
-            .next()
-            .unwrap_or(trimmed)
-            .trim();
-        first_candidate.replace("&amp;", "&")
-    };
-
-    if normalized.is_empty()
-        || normalized.starts_with("blob:")
-        || normalized.starts_with("javascript:")
-    {
-        return None;
-    }
-
-    Some(normalized)
-}
-
-fn looks_like_gif_image_src(src: &str) -> bool {
-    let lower = src.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
-    }
-
-    lower.starts_with("data:image/gif")
-        || lower.contains(".gif")
-        || lower.contains("format=gif")
-        || lower.contains("fm=gif")
-        || lower.contains("mime=image/gif")
-        || lower.contains("image/gif")
-}
-
-fn looks_like_webp_image_src(src: &str) -> bool {
-    let lower = src.trim().to_ascii_lowercase();
-    if lower.is_empty() {
-        return false;
-    }
-
-    lower.starts_with("data:image/webp")
-        || lower.contains(".webp")
-        || lower.contains("format=webp")
-        || lower.contains("fm=webp")
-        || lower.contains("mime=image/webp")
-        || lower.contains("image/webp")
-}
-
-fn looks_like_animated_image_src(src: &str) -> bool {
-    looks_like_gif_image_src(src) || looks_like_webp_image_src(src)
-}
-
-fn resolve_local_image_src_path(src: &str) -> Option<std::path::PathBuf> {
-    let is_local = src.starts_with("file://")
-        || (src.len() > 2
-            && src.chars().nth(1) == Some(':')
-            && (src.chars().nth(2) == Some('\\') || src.chars().nth(2) == Some('/')));
-    if !is_local {
-        return None;
-    }
-
-    let path_str = if src.starts_with("file://") {
-        let raw_path = src.trim_start_matches("file://");
-        if raw_path.starts_with('/') && raw_path.chars().nth(2) == Some(':') {
-            &raw_path[1..]
-        } else {
-            raw_path
-        }
-    } else {
-        src
-    };
-
-    let decoded_path = decode(path_str)
-        .map(|p| p.into_owned())
-        .unwrap_or(path_str.to_string());
-    let clean_path = decoded_path
-        .split('?')
-        .next()
-        .unwrap_or(&decoded_path)
-        .split('#')
-        .next()
-        .unwrap_or(&decoded_path);
-    let path = std::path::Path::new(clean_path);
-    if !path.exists() {
-        return None;
-    }
-
-    Some(path.to_path_buf())
 }
 
 fn animated_image_data_url_from_bytes(bytes: &[u8]) -> Option<String> {
@@ -298,98 +101,19 @@ fn animated_image_data_url_from_bytes(bytes: &[u8]) -> Option<String> {
     Some(format!("data:{};base64,{}", image_mime_by_ext(ext), b64))
 }
 
-fn image_data_url_from_bytes(bytes: &[u8]) -> Option<String> {
-    let ext = image_ext_from_bytes(bytes).or_else(|| {
-        if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-            Some("gif")
-        } else {
-            None
-        }
-    })?;
-
-    let b64 = general_purpose::STANDARD.encode(bytes);
-    Some(format!("data:{};base64,{}", image_mime_by_ext(ext), b64))
-}
-
-// Clipboard reads are process-wide. Keep only a weak reference so dropping the
-// runtime revokes access to its managed attachment directories.
-use crate::app_state::AppDataDir;
-use std::sync::{Arc, Mutex, Weak};
-static IMAGE_DIR: Mutex<Weak<AppDataDir>> = Mutex::new(Weak::new());
-
-pub(crate) fn set_image_data_dir(dir: &Arc<AppDataDir>) {
-    *IMAGE_DIR.lock().unwrap() = Arc::downgrade(dir);
-}
-
-fn current_clipboard_image_roots() -> Vec<std::path::PathBuf> {
-    if let Some(state) = IMAGE_DIR.lock().unwrap().upgrade() {
-        if let Ok(dir) = state.0.lock() {
-            return clipboard_image_roots(&dir);
-        }
+// Clipboard notifications may contain URLs or receiver-local paths. Only
+// materialize animation bytes that are already part of the clipboard payload.
+fn resolve_inline_animation(src: &str) -> Option<String> {
+    let (header, payload) = src.trim().split_once(',')?;
+    if !header.starts_with("data:image/") || !header.ends_with(";base64")
+        || header.len() > 64 || payload.len() > LOCAL_IMAGE_MAX_BYTES.div_ceil(3) * 4
+    {
+        return None;
     }
-    vec![std::env::temp_dir()]
-}
-
-fn resolve_image_src_to_data_url(src: &str) -> Option<String> {
-    let value = src.trim();
-    if value.starts_with("data:image/") {
-        return Some(value.to_string());
-    }
-
-    if let Some(path) = resolve_local_image_src_path(value) {
-        let resource = read_local_image(
-            &path,
-            &current_clipboard_image_roots(),
-            REMOTE_IMAGE_MAX_BYTES,
-        )?;
-        return image_data_url_from_bytes(&resource.bytes);
-    }
-
-    None
-}
-
-fn resolve_animated_image_src_to_data_url(
-    src: &str,
-    allow_unhinted_image_source: bool,
-) -> Option<String> {
-    let value = src.trim();
-    if value.starts_with("data:image/gif") {
-        return Some(value.to_string());
-    }
-
-    if value.starts_with("data:image/") {
-        let (header, payload) = value.split_once(',')?;
-        if header.to_ascii_lowercase().contains(";base64") {
-            let bytes = general_purpose::STANDARD.decode(payload).ok()?;
-            return animated_image_data_url_from_bytes(&bytes);
-        }
-    }
-
-    let has_animated_hint = looks_like_animated_image_src(value);
-
-    if let Some(path) = resolve_local_image_src_path(value) {
-        if !has_animated_hint && !allow_unhinted_image_source {
-            return None;
-        }
-        let resource = read_local_image(
-            &path,
-            &current_clipboard_image_roots(),
-            REMOTE_IMAGE_MAX_BYTES,
-        )?;
-        return animated_image_data_url_from_bytes(&resource.bytes);
-    }
-
-    if let Some(remote_url) = normalize_remote_img_url(value) {
-        // Probe ordinary image URLs too: a .jpg URL can contain GIF89a bytes.
-        // Avoid fetching arbitrary links that do not look like image sources.
-        if !has_animated_hint && !allow_unhinted_image_source {
-            return None;
-        }
-        let (bytes, _) = fetch_remote_image(&remote_url)?;
-        return animated_image_data_url_from_bytes(&bytes);
-    }
-
-    None
+    let bytes = general_purpose::STANDARD.decode(payload).ok()?;
+    if bytes.len() > LOCAL_IMAGE_MAX_BYTES { return None; }
+    crate::database::bounded_image_format(&bytes)?;
+    animated_image_data_url_from_bytes(&bytes)
 }
 
 /// Only discard HTML when it represents a single image, not a copied selection.
@@ -447,10 +171,7 @@ pub fn extract_animated_image_data_url_from_html(html: &str) -> Option<String> {
             let Some(raw_src) = caps.get(2).map(|m| m.as_str()) else {
                 continue;
             };
-            let Some(candidate) = normalize_html_image_src_candidate(raw_src) else {
-                continue;
-            };
-            if let Some(data_url) = resolve_animated_image_src_to_data_url(&candidate, true) {
+            if let Some(data_url) = resolve_inline_animation(raw_src) {
                 return Some(data_url);
             }
         }
@@ -480,11 +201,11 @@ pub fn extract_first_image_data_url_from_html(html: &str) -> Option<String> {
             let Some(raw_src) = caps.get(2).map(|m| m.as_str()) else {
                 continue;
             };
-            let Some(candidate) = normalize_html_image_src_candidate(raw_src) else {
-                continue;
-            };
-            if let Some(data_url) = resolve_image_src_to_data_url(&candidate) {
-                return Some(data_url);
+            let candidate = raw_src.trim();
+            if candidate.starts_with("data:image/")
+                && candidate.len() <= crate::database::MAX_ENCODED_IMAGE_BYTES.div_ceil(3) * 4 + 64
+            {
+                return Some(candidate.to_owned());
             }
         }
     }
@@ -493,8 +214,7 @@ pub fn extract_first_image_data_url_from_html(html: &str) -> Option<String> {
 }
 
 pub fn extract_animated_image_data_url_from_text(text: &str) -> Option<String> {
-    let candidate = normalize_html_image_src_candidate(text)?;
-    resolve_animated_image_src_to_data_url(&candidate, false)
+    resolve_inline_animation(text)
 }
 
 #[cfg(test)]
@@ -1446,15 +1166,12 @@ mod tests {
         normalize_clipboard_plain_text, parse_app_cleanup_policies, parse_cf_html,
         parse_cleanup_rules, split_rich_html_and_image_fallback, split_rich_html_and_named_formats,
         truncate_html_for_preview, AppCleanupPolicy, HTML_TRUNCATION_SUFFIX,
-        REMOTE_IMAGE_MAX_BYTES,
     };
     use base64::Engine;
     use std::fs;
-    use std::io::{Read, Write};
-    use std::net::TcpListener;
     use std::path::{Path, PathBuf};
     use std::thread;
-    use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+    use std::time::{SystemTime, UNIX_EPOCH};
 
     fn create_test_png_file(name: &str) -> PathBuf {
         let unique = SystemTime::now()
@@ -1484,45 +1201,6 @@ mod tests {
         } else {
             format!("file:///{}", raw)
         }
-    }
-
-    fn serve_image_once(
-        path: &str,
-        content_type: &str,
-        bytes: Vec<u8>,
-    ) -> (String, thread::JoinHandle<()>) {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        listener.set_nonblocking(true).unwrap();
-        let address = listener.local_addr().unwrap();
-        let content_type = content_type.to_string();
-        let handle = thread::spawn(move || {
-            let deadline = Instant::now() + Duration::from_secs(2);
-            loop {
-                match listener.accept() {
-                    Ok((mut stream, _)) => {
-                        let mut request = [0u8; 2048];
-                        let _ = stream.read(&mut request);
-                        let response = format!(
-                            "HTTP/1.1 200 OK\r\nContent-Type: {}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                            content_type,
-                            bytes.len()
-                        );
-                        stream.write_all(response.as_bytes()).unwrap();
-                        stream.write_all(&bytes).unwrap();
-                        return;
-                    }
-                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                        if Instant::now() >= deadline {
-                            return;
-                        }
-                        thread::sleep(Duration::from_millis(10));
-                    }
-                    Err(error) => panic!("test image server failed: {error}"),
-                }
-            }
-        });
-
-        (format!("http://{address}/{path}"), handle)
     }
 
     #[test]
@@ -1976,44 +1654,11 @@ mod tests {
     }
 
     #[test]
-    fn extract_animated_image_data_url_from_html_sniffs_gif_served_as_jpeg() {
-        let gif_bytes = base64::engine::general_purpose::STANDARD
-            .decode("R0lGODlhAQABAPAAAP///wAAACH5BAAAAAAALAAAAAABAAEAAAICRAEAOw==")
-            .unwrap();
-        let (url, server) = serve_image_once("animated.jpg", "image/jpeg", gif_bytes.clone());
-        let html = format!(r#"<div><img src="{url}" alt="animated jpg" /></div>"#);
-
-        let extracted = extract_animated_image_data_url_from_html(&html).unwrap();
-        server.join().unwrap();
-
-        assert!(extracted.starts_with("data:image/gif;base64,"));
-        let encoded = extracted.split_once(',').unwrap().1;
-        assert_eq!(
-            base64::engine::general_purpose::STANDARD
-                .decode(encoded)
-                .unwrap(),
-            gif_bytes
-        );
-    }
-
-    #[test]
-    fn remote_image_limit_covers_reported_gif_fixture() {
-        const REPORTED_GIF_BYTES: usize = 10_111_081;
-        assert!(REMOTE_IMAGE_MAX_BYTES >= REPORTED_GIF_BYTES);
-    }
-
-    #[test]
-    fn extract_animated_image_data_url_from_html_rejects_static_bytes_with_jpeg_hints() {
-        let png_bytes = base64::engine::general_purpose::STANDARD
-            .decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVQIHWP4////fwAJ+wP9KobjigAAAABJRU5ErkJggg==")
-            .unwrap();
-        let (url, server) = serve_image_once("static.jpg", "image/jpeg", png_bytes);
-        let html = format!(r#"<div><img src="{url}" alt="static jpg" /></div>"#);
-
-        let extracted = extract_animated_image_data_url_from_html(&html);
-        server.join().unwrap();
-
-        assert!(extracted.is_none());
+    fn extract_animated_image_data_url_from_html_keeps_network_reference() {
+        let html = r#"<img src="https://example.invalid/image.gif?private=fixture">"#;
+        assert!(extract_animated_image_data_url_from_html(html).is_none());
+        assert!(extract_animated_image_data_url_from_text(
+            "https://example.invalid/image.gif").is_none());
     }
 
     #[test]
@@ -2027,7 +1672,7 @@ mod tests {
     }
 
     #[test]
-    fn extract_first_image_data_url_from_html_reads_local_file_url() {
+    fn extract_first_image_data_url_from_html_preserves_local_file_reference() {
         let path = create_test_png_file("rich_local.png");
         let html = format!(
             r#"<div><img src="{}?v=1#preview" /></div>"#,
@@ -2036,10 +1681,7 @@ mod tests {
 
         let extracted = extract_first_image_data_url_from_html(&html);
 
-        assert!(extracted
-            .as_deref()
-            .map(|value| value.starts_with("data:image/png;base64,"))
-            .unwrap_or(false));
+        assert!(extracted.is_none());
 
         cleanup_test_path(&path);
     }
@@ -2613,7 +2255,7 @@ pub fn embed_local_images(html: &str, data_dir: &Path) -> String {
 
             let path = std::path::Path::new(clean_path);
             if let Some(resource) =
-                read_local_image(path, &clipboard_image_roots(data_dir), REMOTE_IMAGE_MAX_BYTES)
+                read_local_image(path, &clipboard_image_roots(data_dir), LOCAL_IMAGE_MAX_BYTES)
             {
                 let b64 = general_purpose::STANDARD.encode(&resource.bytes);
                 return format!(
@@ -2623,14 +2265,6 @@ pub fn embed_local_images(html: &str, data_dir: &Path) -> String {
             }
         }
 
-        if let Some(remote_url) = normalize_remote_img_url(src) {
-            if let Some((bytes, ext)) = fetch_remote_image(&remote_url) {
-                let b64 = general_purpose::STANDARD.encode(&bytes);
-                let mime = image_mime_by_ext(ext);
-                let data_url = format!("data:{};base64,{}", mime, b64);
-                return format!("{}{}{}", prefix, data_url, suffix);
-            }
-        }
         format!("{}{}{}", prefix, src, suffix)
     })
     .to_string()
@@ -2683,7 +2317,7 @@ pub fn process_local_images_in_html(html: &str, data_dir: &std::path::Path) -> S
             let path = std::path::Path::new(clean_path);
 
             if let Some(resource) =
-                read_local_image(path, &clipboard_image_roots(data_dir), REMOTE_IMAGE_MAX_BYTES)
+                read_local_image(path, &clipboard_image_roots(data_dir), LOCAL_IMAGE_MAX_BYTES)
             {
                 if let Some(file_src) = save_image_bytes_to_attachments(
                     &resource.bytes,
@@ -2695,15 +2329,6 @@ pub fn process_local_images_in_html(html: &str, data_dir: &std::path::Path) -> S
             }
         }
 
-        if let Some(remote_url) = normalize_remote_img_url(src) {
-            if let Some((bytes, ext)) = fetch_remote_image(&remote_url) {
-                if let Some(file_src) =
-                    save_image_bytes_to_attachments(&bytes, ext, &attachments_dir)
-                {
-                    return format!("{}{}{}", prefix, file_src, suffix);
-                }
-            }
-        }
         format!("{}{}{}", prefix, src, suffix)
     })
     .to_string()

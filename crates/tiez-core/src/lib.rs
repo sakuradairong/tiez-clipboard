@@ -117,7 +117,6 @@ impl Core {
             conn,
         });
         let data_dir = Arc::new(AppDataDir(Mutex::new(dir)));
-        services::clipboard::set_image_data_dir(&data_dir);
         Self {
             shutdown: Arc::default(),
             alignment_completed: Arc::new(std::sync::atomic::AtomicBool::new(true)),

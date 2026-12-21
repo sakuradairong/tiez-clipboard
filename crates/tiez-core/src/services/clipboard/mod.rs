@@ -15,7 +15,6 @@ use utils::*;
 pub(super) use utils::truncate_entry_for_ui;
 
 pub use utils::is_animated_webp_payload;
-pub(crate) use utils::set_image_data_dir;
 
 const SNIPPING_TOOL_SETTLE_DELAY_MS: u64 = 1200;
 const RICH_TEXT_RETRY_DELAYS_MS: [u64; 7] = [0, 40, 80, 140, 220, 360, 560];
@@ -149,15 +148,19 @@ fn resolve_animated_image_fallback(
         .or_else(read_text_image)
 }
 
+const EXTERNAL_IMAGE_BYTES: u64 = 16 * 1024 * 1024;
+
 pub(crate) fn bounded_file_image(path: &str, animated_only: bool) -> Option<(&'static str, Vec<u8>)> {
+    read_bounded_image_file(std::fs::File::open(path).ok()?, EXTERNAL_IMAGE_BYTES, animated_only)
+}
+
+pub(crate) fn read_bounded_image_file(
+    mut file: std::fs::File, max_bytes: u64, animated_only: bool,
+) -> Option<(&'static str, Vec<u8>)> {
     use std::io::Read;
-    const MAX_INPUT: u64 = 16 * 1024 * 1024;
-    // Limit the read handle even if the file grows after metadata was sampled.
-    let metadata = std::fs::metadata(path).ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_INPUT { return None; }
-    let mut file = std::fs::File::open(path).ok()?;
+    // Bound reads on the opened handle, including after a concurrent growth.
     let metadata = file.metadata().ok()?;
-    if !metadata.is_file() || metadata.len() > MAX_INPUT { return None; }
+    if !metadata.is_file() || metadata.len() > max_bytes { return None; }
     let mut header = [0; 64];
     let n = file.read(&mut header).ok()?;
     let format = image::guess_format(&header[..n]).ok()?;
@@ -171,8 +174,8 @@ pub(crate) fn bounded_file_image(path: &str, animated_only: bool) -> Option<(&'s
         _ => return None,
     };
     let mut bytes = header[..n].to_vec();
-    file.take(MAX_INPUT + 1 - n as u64).read_to_end(&mut bytes).ok()?;
-    if bytes.len() as u64 > MAX_INPUT || (animated_only && animated_image_mime(&bytes).is_none()) {
+    file.take(max_bytes + 1 - n as u64).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > max_bytes || (animated_only && animated_image_mime(&bytes).is_none()) {
         return None;
     }
     crate::database::bounded_image_format(&bytes)?;
@@ -181,9 +184,56 @@ pub(crate) fn bounded_file_image(path: &str, animated_only: bool) -> Option<(&'s
     Some((mime, bytes))
 }
 
+fn bounded_capture_image(path: &str, animated_only: bool) -> Option<(&'static str, Vec<u8>)> {
+    #[cfg(windows)]
+    let file = open_local_capture_file(std::path::Path::new(path))?;
+    #[cfg(not(windows))]
+    let file = std::fs::File::open(path).ok()?;
+    read_bounded_image_file(file, EXTERNAL_IMAGE_BYTES, animated_only)
+}
+
+#[cfg(windows)]
+pub(crate) fn open_local_capture_file(path: &std::path::Path) -> Option<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::path::{Component, PathBuf, Prefix};
+    use windows::Win32::Storage::FileSystem::{GetDriveTypeW, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_SHARE_READ};
+
+    let mut components = path.components();
+    let Some(Component::Prefix(prefix)) = components.next() else { return None; };
+    let (Prefix::Disk(disk) | Prefix::VerbatimDisk(disk)) = prefix.kind() else { return None; };
+    if components.next() != Some(Component::RootDir) { return None; }
+    let drive = [u16::from(disk), b':' as u16, b'\\' as u16, 0];
+    const DRIVE_FIXED: u32 = 3;
+    if unsafe { GetDriveTypeW(windows::core::PCWSTR(drive.as_ptr())) } != DRIVE_FIXED { return None; }
+
+    // Walk from the drive root and pin each verified parent before opening
+    // the next component. A junction, device or mapped drive is metadata only.
+    let mut verified = PathBuf::from(format!("{}:\\", char::from(disk)));
+    let mut parents = Vec::new();
+    let mut components = components.peekable();
+    while let Some(Component::Normal(name)) = components.next() {
+        let name_text = name.to_str()?;
+        if name_text.contains(':') || name_text.ends_with([' ', '.']) { return None; }
+        verified.push(name);
+        let leaf = components.peek().is_none();
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).share_mode(FILE_SHARE_READ.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0 | FILE_FLAG_BACKUP_SEMANTICS.0);
+        if !leaf { options.access_mode(FILE_READ_ATTRIBUTES.0); }
+        let file = options.open(&verified).ok()?;
+        let metadata = file.metadata().ok()?;
+        if crate::managed_file::is_reparse(&metadata) { return None; }
+        if leaf { return metadata.is_file().then_some(file); }
+        if !metadata.is_dir() { return None; }
+        parents.push(file);
+    }
+    None
+}
+
 fn single_gif_file_data_url(files: &[String]) -> Option<String> {
     let [path] = files else { return None; };
-    let (mime, bytes) = bounded_file_image(path, true)?;
+    let (mime, bytes) = bounded_capture_image(path, true)?;
     let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
     Some(format!("data:{mime};base64,{encoded}"))
 }

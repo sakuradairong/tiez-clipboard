@@ -196,7 +196,7 @@ impl PipelineStage for DiscoveryStage {
                 if f.len() == 1 {
                     let path = &f[0];
                     let lower = path.to_lowercase();
-                    if let Some((mime, bytes)) = super::bounded_file_image(path, false) {
+                    if let Some((mime, bytes)) = super::bounded_capture_image(path, false) {
                         let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
                         ("image".to_string(), format!("data:{mime};base64,{encoded}"), None)
                     } else if lower.ends_with(".mp4")
