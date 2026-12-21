@@ -97,21 +97,18 @@ pub async fn paste_next_step(core: &crate::Core) {
     };
 
     if let Some(id) = id_opt {
-        // 2. Get Content (DB Lock acquired here, safe because Queue lock is released)
-        let content_opt = if id < 0 {
-            let s = session.0.lock().unwrap();
-            s.iter().find(|i| i.id == id).map(|i| {
-                (
-                    i.content.clone(),
-                    i.content_type.clone(),
-                    i.html_content.clone(),
-                )
-            })
+        let delete_after_use = core.settings.delete_after_paste.load(std::sync::atomic::Ordering::Relaxed);
+        let delete_version = (delete_after_use && id > 0)
+            .then(|| db_state.repo.paste_version(id).ok().flatten()).flatten();
+        let session_version = if id < 0 {
+            session.0.lock().ok().and_then(|items| items.iter().find(|entry| entry.id == id).cloned())
         } else {
-            db_state
-                .repo
-                .get_entry_content_with_html(id)
-                .unwrap_or(None)
+            None
+        };
+        let content_opt = if id < 0 {
+            session_version.as_ref().map(|entry| (entry.content.clone(), entry.content_type.clone(), entry.html_content.clone()))
+        } else {
+            db_state.repo.get_entry_content_with_html(id).unwrap_or(None)
         };
 
         if let Some((content, c_type, html_content)) = content_opt {
@@ -149,16 +146,6 @@ pub async fn paste_next_step(core: &crate::Core) {
             };
 
             // Send paste keystroke using centralized logic
-            // We measure Alt state BEFORE sending keys to know if we should restore it
-            let alt_was_down = {
-                #[cfg(target_os = "windows")]
-                unsafe {
-                    (windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState(0x12) as i16) < 0
-                }
-                #[cfg(not(target_os = "windows"))]
-                false
-            };
-
             let paste_result = crate::services::clipboard_ops::send_paste_keystroke(
                 &paste_method,
                 Some(&content),
@@ -167,32 +154,6 @@ pub async fn paste_next_step(core: &crate::Core) {
 
             // Settle time
             std::thread::sleep(std::time::Duration::from_millis(20));
-
-            // Restore Alt state if it was physically held down
-            // This is crucial for sequential paste flow (holding Alt while tapping V)
-            if alt_was_down {
-                #[cfg(target_os = "windows")]
-                unsafe {
-                    use windows::Win32::UI::Input::KeyboardAndMouse::{
-                        SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, VK_MENU,
-                    };
-                    let alt_restore = INPUT {
-                        r#type: INPUT_KEYBOARD,
-                        Anonymous: INPUT_0 {
-                            ki: KEYBDINPUT {
-                                wVk: VK_MENU,
-                                dwFlags:
-                                    windows::Win32::UI::Input::KeyboardAndMouse::KEYBD_EVENT_FLAGS(
-                                        0,
-                                    ),
-                                ..Default::default()
-                            },
-                        },
-                    };
-                    SendInput(&[alt_restore], std::mem::size_of::<INPUT>() as i32);
-                    println!("[DEBUG] Restored Alt key state for continuous sequential paste");
-                }
-            }
 
             let queue_result = {
                 let mut queue = state.0.lock().unwrap();
@@ -204,48 +165,9 @@ pub async fn paste_next_step(core: &crate::Core) {
                 return;
             }
 
-            // Perform deletion if delete_after_paste is enabled
-            let mut actual_delete = {
-                let settings_state = &core.settings;
-                settings_state
-                    .delete_after_paste
-                    .load(std::sync::atomic::Ordering::Relaxed)
-            };
-
-            if actual_delete && id > 0 {
-                if let Ok(Some(entry)) = db_state.repo.get_entry_by_id(id) {
-                    if entry.is_pinned || !entry.tags.is_empty() {
-                        actual_delete = false;
-                    }
-                }
-            }
-
-            if actual_delete {
-                // Remove from session history first
-                {
-                    let mut s = session.0.lock().unwrap();
-                    if let Some(pos) = s.iter().position(|i| i.id == id) {
-                        s.remove(pos);
-                    }
-                }
-
-                if id > 0 {
-                    // Persistent item: Delete from DB (and cleanup file)
-                    let app_data = &core.data_dir;
-                    let data_dir = app_data.0.lock().unwrap();
-                    if db_state.repo.delete(id, Some(&data_dir)).is_ok() {
-                        core.host.publish(crate::Event::ClipboardRemoved(id));
-                    }
-                } else {
-                    // Session item only
-                    core.host.publish(crate::Event::ClipboardRemoved(id));
-                }
-            } else {
-                // If not deleting, increment use count
-                if id > 0 {
-                    let _ = db_state.repo.increment_use_count(id);
-                }
-            }
+            let _ = crate::services::clipboard_ops::handle_post_paste_actions(
+                core, db_state, id, delete_after_use, Some(false), delete_version.as_ref(), session_version.as_ref(),
+            );
 
             // Emit event to update UI queue state
             core.host.publish(crate::Event::QueueItemPasted(id));
