@@ -34,6 +34,7 @@ pub enum OpRequest {
     ReorderPins { orders: Vec<(i64, i64)> },
     Delete { id: i64 },
     ClearHistory,
+    CardThumbnail(crate::thumbnails::DiskRequest),
     /// `get_all_tags_info` + `TagRepository::get_colors` in one reply.
     TagsInfo,
     SaveSetting { key: String, value: String },
@@ -154,6 +155,10 @@ fn worker_loop(
     runtime: &'static tokio::runtime::Runtime,
 ) {
     while let Ok(req) = rx.recv() {
+        if let OpRequest::CardThumbnail(request) = req {
+            request.run(&core);
+            continue;
+        }
         if let OpRequest::Ext(crate::extensions::Request::Ocr { id, force }) = req {
             crate::extensions::start_ocr(core.clone(), runtime, id, force, ui_tx.clone());
             continue;
@@ -174,6 +179,7 @@ fn handle(
     requeue: &Sender<OpRequest>,
 ) -> OpReply {
     match req {
+        OpRequest::CardThumbnail(_) => unreachable!("handled by the worker loop"),
         OpRequest::ManageTag { old, name } => {
             let name = name.trim().to_string();
             let result = if name.is_empty() || name.chars().count() > 80 || name.chars().any(char::is_control) {

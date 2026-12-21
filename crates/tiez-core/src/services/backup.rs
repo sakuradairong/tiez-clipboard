@@ -472,6 +472,7 @@ pub fn apply_pending_restore(data_dir: &Path) -> Result<(), Box<dyn std::error::
     }
 
     let rollback = data_dir.join(format!("restore-rollback-{}", now_ms()));
+    crate::thumbnail_cache::purge_for_restore(data_dir)?;
     fs::create_dir_all(&rollback)?;
     let managed_paths = [
         DATABASE_NAME,

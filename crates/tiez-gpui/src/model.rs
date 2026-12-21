@@ -462,9 +462,10 @@ impl PanelModel {
             _activation_sub: Some(activation_sub),
             _input_sub: Some(input_sub),
         };
-        this.scroll.set_scroll_handler(cx.listener(|m, ev: &gpui::ListScrollEvent, _, cx| {
+        this.scroll.set_scroll_handler(cx.listener(|m, ev: &gpui::ListScrollEvent, window, cx| {
             m.hover_preview_ended(cx);
             m.load_more_near(ev.visible_range.end, cx);
+            m.check_thumbnail_visibility(window, cx);
         }));
         // Custom background: decode once at startup when usable.
         this.refresh_background_image(cx);
@@ -1083,6 +1084,7 @@ impl PanelModel {
                     cx.notify();
                     return;
                 }
+                self.thumbnails.invalidate(old_id, None, cx);
                 if new_id != old_id {
                     if let Some(row) = self.row_positions.remove(&old_id) { self.row_positions.insert(new_id, row); }
                     for row in &mut self.list_rows { if row.id == old_id { row.id = new_id; } }
@@ -2039,6 +2041,7 @@ impl PanelModel {
         self.editing_panel = false;
         self.shared.focused.store(false, std::sync::atomic::Ordering::SeqCst);
         self.visible = false;
+        self.thumbnails.cancel_outside(|_| false);
         self.hover_preview_ended(cx);
         cx.notify();
     }
@@ -2064,6 +2067,23 @@ impl PanelModel {
     // Thumbnails (lazy, background decode)
     // ------------------------------------------------------------------
 
+    pub(crate) fn check_thumbnail_visibility(&self, window: &Window, cx: &mut Context<Self>) {
+        if !self.thumbnails.has_pending() { return; }
+        cx.defer_in(window, |model, _, _| {
+            let viewport = model.scroll.viewport_bounds();
+            model.thumbnails.cancel_outside(|(id, detail)| {
+                if !model.visible || model.settings_open || model.desktop.open || model.desktop.quitting
+                    || model.extensions.lane.is_some() { return false; }
+                if detail {
+                    matches!(model.overlay, Overlay::Detail { entry_id, .. } if entry_id == id)
+                } else {
+                    model.row_positions.get(&id).and_then(|&row| model.scroll.bounds_for_item(row))
+                        .is_some_and(|bounds| bounds.intersects(&viewport))
+                }
+            });
+        });
+    }
+
     pub(crate) fn thumbnail(&mut self, entry_index: usize, detail: bool, window: &Window, cx: &mut Context<Self>)
         -> Option<Option<Arc<gpui::RenderImage>>>
     {
@@ -2082,10 +2102,14 @@ impl PanelModel {
             return Some(result);
         }
         let key = crate::thumbnails::Key { path: entry.content.clone(), width, height, external: entry.is_external };
-        if self.visible && self.thumbnails.begin(id, &key) {
-            let job = cx.background_spawn(async move { crate::thumbnails::decode_card(&key) });
+        let public_id = (!detail && entry.id > 0 && entry.is_external && !tiez_core::database::has_sensitive_tag(&entry.tags))
+            .then_some(entry.id);
+        if self.visible {
+            let cancelled = self.thumbnails.begin(id, &key)?;
+            let executor = cx.background_executor().clone();
+            let ops = self.ops_tx.clone();
             cx.spawn(async move |this, cx| {
-                let decoded = job.await;
+                let decoded = crate::thumbnails::load_card(key, public_id, cancelled, ops, executor).await;
                 let _ = this.update(cx, |this, cx| {
                     this.thumbnails.finish(id, decoded, cx);
                     if this.visible { cx.notify(); }
@@ -2185,6 +2209,7 @@ impl PanelModel {
     pub fn set_aux_quitting(&mut self, quitting: bool, cx: &mut Context<Self>) {
         self.settings_writes_enabled.store(!quitting, std::sync::atomic::Ordering::SeqCst);
         if quitting {
+            self.thumbnails.cancel_outside(|_| false);
             self.hover_preview_ended(cx);
             self.settings_open = false;
             self.tools_open = false;
