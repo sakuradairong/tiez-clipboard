@@ -1470,10 +1470,14 @@ impl ClipboardRepository for SqliteClipboardRepository {
                     WHERE ia.ocr_text LIKE '%' || ?1 || '%' OR ia.qr_codes LIKE '%' || ?1 || '%'";
                 let matches = if expression.is_some() {
                     format!("ch.id IN (
-                        SELECT found.id FROM (
-                            SELECT rowid AS id FROM tiez_search.tiez_postings WHERE tiez_postings MATCH ?3
-                            UNION ALL SELECT id FROM tiez_search.tiez_scan
-                        ) found JOIN clipboard_history ch ON ch.id = found.id
+                        SELECT ch.id FROM tiez_search.tiez_postings
+                        CROSS JOIN clipboard_history ch ON ch.id = tiez_postings.rowid
+                        WHERE tiez_postings MATCH ?3 AND ({body_matches})
+                        UNION ALL
+                        SELECT ch.id FROM (
+                            SELECT id FROM tiez_search.tiez_scan
+                            UNION ALL SELECT id FROM tiez_search.tiez_dirty
+                        ) found CROSS JOIN clipboard_history ch ON ch.id = found.id
                         WHERE {body_matches}
                         UNION ALL {tag_candidates}
                         UNION ALL {analysis_candidates}
@@ -1545,7 +1549,9 @@ impl ClipboardRepository for SqliteClipboardRepository {
                 let mut cursor_id = i64::MAX;
                 let batch_size = 500;
                 let legacy_encrypted = if index_ready {
-                    "SELECT id FROM tiez_search.tiez_scan WHERE legacy_encrypted".to_owned()
+                    format!("SELECT id FROM tiez_search.tiez_scan WHERE legacy_encrypted
+                        UNION ALL SELECT ch.id FROM tiez_search.tiez_dirty dirty
+                        CROSS JOIN clipboard_history ch ON ch.id = dirty.id WHERE {ENCRYPTED_HISTORY_CANDIDATE}")
                 } else {
                     format!("SELECT id FROM clipboard_history WHERE {ENCRYPTED_HISTORY_CANDIDATE}")
                 };
