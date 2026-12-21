@@ -2002,13 +2002,15 @@ impl PanelModel {
             self.paste_target = target;
             self.thumbnails.on_summon(cx);
         }
-        #[cfg(windows)]
         win32::show_panel_near_cursor(
             win32::HWND(hwnd as *mut _),
             self.width as i32,
             self.height as i32,
             false,
         );
+        // SetWindowPos updates the platform size and swap chain synchronously.
+        // GPUI's resize callback cannot reborrow the App during this update.
+        window.bounds_changed(cx);
         self.visible = true;
         // Fresh summon: reset the previous search (TieZ keeps the query only
         // while the panel stays open).

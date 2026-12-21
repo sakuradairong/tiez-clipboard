@@ -444,6 +444,7 @@ struct PanelFrame {
     drag: Option<PanelDrag>,
     region_corners: bool,
     native_sizing: bool,
+    size_messages: u32,
 }
 
 fn panel_dpi_pixels(hwnd: HWND, logical: f32) -> i32 {
@@ -580,7 +581,7 @@ pub fn install_panel_frame(hwnd: HWND) {
         let region_corners = configure_panel_corners(hwnd);
         if region_corners { update_panel_region(hwnd); }
         let state = Box::into_raw(Box::new(PanelFrame {
-            drag: None, region_corners, native_sizing: false,
+            drag: None, region_corners, native_sizing: false, size_messages: 0,
         }));
         if !SetWindowSubclass(hwnd, Some(panel_frame_proc), 0x54495a, state as usize).as_bool() {
             drop(Box::from_raw(state));
@@ -645,18 +646,47 @@ unsafe extern "system" fn panel_frame_proc(
             WM_NCLBUTTONUP if resize_cursor(wparam.0 as u32).is_some() => return LRESULT(0),
             WM_ENTERSIZEMOVE => { (*state).native_sizing = true; }
             WM_EXITSIZEMOVE => { (*state).native_sizing = false; }
-            WM_SIZE | WM_DPICHANGED => {
+            WM_SIZE => {
+                (*state).size_messages = (*state).size_messages.wrapping_add(1);
                 let result = DefSubclassProc(hwnd, msg, wparam, lparam);
                 if (*state).region_corners { update_panel_region(hwnd); }
-                if msg == WM_DPICHANGED {
-                    // GPUI owns suggested-DPI placement. Rebase passive resizing
-                    // afterwards so the next timer does not undo that placement.
-                    if let Some(PanelDrag::Resize { hit, .. }) = (*state).drag {
-                        let mut cursor = POINT::default();
-                        let mut rect = RECT::default();
-                        if GetCursorPos(&mut cursor).is_ok() && GetWindowRect(hwnd, &mut rect).is_ok() {
-                            (*state).drag = Some(PanelDrag::Resize { hit, cursor, rect });
+                return result;
+            }
+            WM_DPICHANGED => {
+                let size_messages = (*state).size_messages;
+                let result = DefSubclassProc(hwnd, msg, wparam, lparam);
+                // GPUI updates its DPI before applying the suggested bounds,
+                // then reads the client dimensions in WM_SIZE. If Windows kept
+                // the physical client size, it may omit that notification.
+                if (*state).size_messages == size_messages && !IsIconic(hwnd).as_bool() {
+                    let mut client = RECT::default();
+                    if GetClientRect(hwnd, &mut client).is_ok() {
+                        let (width, height) = (
+                            u16::try_from(client.right - client.left),
+                            u16::try_from(client.bottom - client.top),
+                        );
+                        if let (Ok(width), Ok(height)) = (width, height) {
+                            let reason = if IsZoomed(hwnd).as_bool() {
+                                SIZE_MAXIMIZED
+                            } else {
+                                SIZE_RESTORED
+                            };
+                            let dimensions = (u32::from(height) << 16) | u32::from(width);
+                            DefSubclassProc(
+                                hwnd, WM_SIZE, windows::Win32::Foundation::WPARAM(reason as usize),
+                                windows::Win32::Foundation::LPARAM(dimensions as isize),
+                            );
                         }
+                    }
+                }
+                if (*state).region_corners { update_panel_region(hwnd); }
+                // Rebase passive resizing so the next timer keeps GPUI's
+                // suggested-DPI placement.
+                if let Some(PanelDrag::Resize { hit, .. }) = (*state).drag {
+                    let mut cursor = POINT::default();
+                    let mut rect = RECT::default();
+                    if GetCursorPos(&mut cursor).is_ok() && GetWindowRect(hwnd, &mut rect).is_ok() {
+                        (*state).drag = Some(PanelDrag::Resize { hit, cursor, rect });
                     }
                 }
                 return result;
