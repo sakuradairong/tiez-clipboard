@@ -56,19 +56,13 @@ pub fn save_setting(
                 .store(value != "false", Ordering::Relaxed);
         }
         "app.persistent" => {
-            settings_state
-                .persistent
-                .store(value != "false", Ordering::Relaxed);
+            return set_persistence(settings_state, db_state, value != "false");
         }
         "app.capture_files" => {
-            settings_state
-                .capture_files
-                .store(value != "false", Ordering::Relaxed);
+            return set_capture_files(settings_state, db_state, value != "false");
         }
         "app.capture_rich_text" => {
-            settings_state
-                .capture_rich_text
-                .store(value == "true", Ordering::Relaxed);
+            return set_capture_rich_text(settings_state, db_state, value == "true");
         }
         "app.silent_start" => {
             settings_state
@@ -81,10 +75,15 @@ pub fn save_setting(
                 .store(value == "true", Ordering::Relaxed);
         }
         "app.privacy_protection" => {
-            settings_state
-                .privacy_protection
-                .store(value == "true", Ordering::Relaxed);
+            return set_privacy_protection(settings_state, db_state, value == "true");
         }
+        "app.privacy_protection_kinds" =>
+            return set_privacy_protection_kinds(settings_state, db_state,
+                value.split(',').map(str::trim).filter(|item| !item.is_empty()).map(str::to_owned).collect()),
+        "app.privacy_protection_custom_rules" =>
+            return set_privacy_protection_custom_rules(settings_state, db_state, value),
+        "app.cleanup_rules" => return set_cleanup_rules(settings_state, db_state, value),
+        "app.app_cleanup_policies" => return set_app_cleanup_policies(settings_state, db_state, value),
         "app.edge_docking" => {
             settings_state
                 .edge_docking
@@ -349,7 +348,11 @@ pub fn set_arrow_key_selection(state: &SettingsState, enabled: bool) -> AppResul
 }
 
 pub fn set_persistence(state: &SettingsState, db_state: &DbState, enabled: bool) -> AppResult<()> {
-    state.persistent.store(enabled, Ordering::Relaxed);
+    {
+        let mut generation = state.capture_generation.write().map_err(|err| AppError::Internal(err.to_string()))?;
+        state.persistent.store(enabled, Ordering::Relaxed);
+        *generation = generation.wrapping_add(1);
+    }
     db_state
         .settings_repo
         .set("app.persistent", &enabled.to_string())
@@ -361,7 +364,11 @@ pub fn set_capture_files(
     db_state: &DbState,
     enabled: bool,
 ) -> AppResult<()> {
-    state.capture_files.store(enabled, Ordering::Relaxed);
+    {
+        let mut generation = state.capture_generation.write().map_err(|err| AppError::Internal(err.to_string()))?;
+        state.capture_files.store(enabled, Ordering::Relaxed);
+        *generation = generation.wrapping_add(1);
+    }
     db_state
         .settings_repo
         .set("app.capture_files", &enabled.to_string())
@@ -373,7 +380,11 @@ pub fn set_capture_rich_text(
     db_state: &DbState,
     enabled: bool,
 ) -> AppResult<()> {
-    state.capture_rich_text.store(enabled, Ordering::Relaxed);
+    {
+        let mut generation = state.capture_generation.write().map_err(|err| AppError::Internal(err.to_string()))?;
+        state.capture_rich_text.store(enabled, Ordering::Relaxed);
+        *generation = generation.wrapping_add(1);
+    }
     db_state
         .settings_repo
         .set("app.capture_rich_text", &enabled.to_string())
@@ -420,7 +431,11 @@ pub fn set_privacy_protection(
     db_state: &DbState,
     enabled: bool,
 ) -> AppResult<()> {
-    state.privacy_protection.store(enabled, Ordering::Relaxed);
+    {
+        let mut generation = state.capture_generation.write().map_err(|err| AppError::Internal(err.to_string()))?;
+        state.privacy_protection.store(enabled, Ordering::Relaxed);
+        *generation = generation.wrapping_add(1);
+    }
     db_state
         .settings_repo
         .set("app.privacy_protection", &enabled.to_string())
@@ -432,8 +447,11 @@ pub fn set_privacy_protection_kinds(
     db_state: &DbState,
     kinds: Vec<String>,
 ) -> AppResult<()> {
-    let mut guard = state.privacy_protection_kinds.lock().unwrap();
-    *guard = kinds.clone();
+    {
+        let mut generation = state.capture_generation.write().map_err(|err| AppError::Internal(err.to_string()))?;
+        *state.privacy_protection_kinds.lock().unwrap() = kinds.clone();
+        *generation = generation.wrapping_add(1);
+    }
     let serialized = kinds.join(",");
     db_state
         .settings_repo
@@ -451,8 +469,11 @@ pub fn set_privacy_protection_custom_rules(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>();
-    let mut guard = state.privacy_protection_custom_rules.lock().unwrap();
-    *guard = list;
+    {
+        let mut generation = state.capture_generation.write().map_err(|err| AppError::Internal(err.to_string()))?;
+        *state.privacy_protection_custom_rules.lock().unwrap() = list;
+        *generation = generation.wrapping_add(1);
+    }
     db_state
         .settings_repo
         .set("app.privacy_protection_custom_rules", &rules)
@@ -464,8 +485,11 @@ pub fn set_cleanup_rules(
     db_state: &DbState,
     rules: String,
 ) -> AppResult<()> {
-    let mut guard = state.cleanup_rules.lock().unwrap();
-    *guard = rules.clone();
+    {
+        let mut generation = state.capture_generation.write().map_err(|err| AppError::Internal(err.to_string()))?;
+        *state.cleanup_rules.lock().unwrap() = rules.clone();
+        *generation = generation.wrapping_add(1);
+    }
     db_state
         .settings_repo
         .set("app.cleanup_rules", &rules)
@@ -477,8 +501,11 @@ pub fn set_app_cleanup_policies(
     db_state: &DbState,
     policies: String,
 ) -> AppResult<()> {
-    let mut guard = state.app_cleanup_policies.lock().unwrap();
-    *guard = policies.clone();
+    {
+        let mut generation = state.capture_generation.write().map_err(|err| AppError::Internal(err.to_string()))?;
+        *state.app_cleanup_policies.lock().unwrap() = policies.clone();
+        *generation = generation.wrapping_add(1);
+    }
     db_state
         .settings_repo
         .set("app.app_cleanup_policies", &policies)

@@ -2302,6 +2302,12 @@ pub fn detect_content_type(text: &str) -> String {
     "text".to_string()
 }
 
+const PRIVACY_SCAN_BYTES: usize = 32 * 1024;
+
+pub(super) fn privacy_scan_complete(text: &str) -> bool {
+    text.len() <= PRIVACY_SCAN_BYTES && !text.trim_start().starts_with("data:")
+}
+
 pub fn contains_sensitive_info(text: &str, kinds: &[String], custom_rules: &[String]) -> bool {
     static PHONE_RE: OnceLock<Regex> = OnceLock::new();
     static IDCARD_RE: OnceLock<Regex> = OnceLock::new();
@@ -2310,9 +2316,8 @@ pub fn contains_sensitive_info(text: &str, kinds: &[String], custom_rules: &[Str
 
     static URL_RE: OnceLock<Regex> = OnceLock::new();
 
-    if text.len() > 5000 || text.starts_with("data:") {
-        return false;
-    }
+    let inspected = text.floor_char_boundary(text.len().min(PRIVACY_SCAN_BYTES));
+    let text = &text[..inspected];
 
     let has_kind = |k: &str| kinds.iter().any(|t| t == k);
 

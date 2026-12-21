@@ -16,28 +16,44 @@ use windows::Win32::UI::WindowsAndMessaging::{
     WNDCLASSW,
 };
 
-pub fn listen_clipboard(callback: Arc<dyn Fn() + Send + Sync + 'static>) {
-    #[cfg(target_os = "windows")]
-    {
-        // Never perform clipboard reads from the window procedure itself.
-        // Some delayed-rendering providers (notably 32-bit WPS) re-enter their
-        // own message loop while serving clipboard formats and can crash when
-        // the listener blocks WM_CLIPBOARDUPDATE. A bounded worker also merges
-        // bursts of format-update notifications into one processing pass.
-        let (notify_tx, notify_rx) = std::sync::mpsc::sync_channel::<()>(1);
-        std::thread::spawn(move || {
+#[cfg(target_os = "windows")]
+pub(crate) fn listen_clipboard(
+    generation: impl Fn() -> Option<u64> + Send + Sync + 'static,
+    callback: impl Fn(u32, u64) + Send + 'static,
+    status: impl Fn(Option<String>) + Clone + Send + 'static,
+) {
+    let (notify_tx, notify_rx) = std::sync::mpsc::sync_channel::<()>(1);
+    let latest = Arc::new(std::sync::Mutex::new(None::<(u32, u64)>));
+    let pending = latest.clone();
+    let reader_status = status.clone();
+    std::thread::spawn(move || {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             while notify_rx.recv().is_ok() {
-                callback();
+                let notification = pending.lock().unwrap().take();
+                if let Some((sequence, generation)) = notification {
+                    callback(sequence, generation);
+                }
             }
-        });
-        let notifier: Arc<dyn Fn() + Send + Sync + 'static> = Arc::new(move || {
+        }));
+        if result.is_err() {
+            reader_status(Some("剪贴板读取线程异常停止。".into()));
+        }
+    });
+    let notifier: Arc<dyn Fn() + Send + Sync + 'static> = Arc::new(move || {
+        if crate::CLIPBOARD_MONITOR_PAUSED.load(std::sync::atomic::Ordering::Acquire) { return; }
+        let sequence = crate::infrastructure::windows_api::win_clipboard::get_clipboard_sequence_number();
+        let Some(generation) = generation() else { return; };
+        if let Ok(mut pending) = latest.lock() {
+            *pending = Some((sequence, generation));
             let _ = notify_tx.try_send(());
-        });
-
+        }
+    });
         std::thread::spawn(move || {
             unsafe {
-                let instance =
-                    windows::Win32::System::LibraryLoader::GetModuleHandleW(None).unwrap();
+                let Ok(instance) = windows::Win32::System::LibraryLoader::GetModuleHandleW(None) else {
+                    status(Some("剪贴板监听初始化失败。".into()));
+                    return;
+                };
                 let window_class = "TieZClipboardListener";
                 let window_class_w: Vec<u16> = window_class
                     .encode_utf16()
@@ -69,10 +85,8 @@ pub fn listen_clipboard(callback: Arc<dyn Fn() + Send + Sync + 'static>) {
                 ) {
                     Ok(hwnd) => hwnd,
                     Err(e) => {
-                        eprintln!(
-                            "[ERROR] Failed to create clipboard listener window: {:?}",
-                            e
-                        );
+                        eprintln!("Clipboard listener window failed: {e}");
+                        status(Some("剪贴板监听窗口创建失败。".into()));
                         return;
                     }
                 };
@@ -84,24 +98,30 @@ pub fn listen_clipboard(callback: Arc<dyn Fn() + Send + Sync + 'static>) {
 
                 if let Err(e) = AddClipboardFormatListener(hwnd) {
                     eprintln!("[ERROR] Failed to add clipboard listener: {:?}", e);
+                    SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                     let _ = Box::from_raw(ptr);
+                    let _ = windows::Win32::UI::WindowsAndMessaging::DestroyWindow(hwnd);
+                    status(Some("系统剪贴板监听注册失败。".into()));
                     return;
                 }
 
-                println!(">>> [CLIPBOARD] Windows event-driven listener started.");
+                status(None);
 
                 let mut msg = MSG::default();
-                while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                     DispatchMessageW(&msg);
                 }
 
                 let _ = RemoveClipboardFormatListener(hwnd);
-                // Cleanup callback
+                SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
                 let _ = Box::from_raw(ptr);
+                status(Some("系统剪贴板监听已停止。".into()));
             }
         });
-    }
+}
 
+#[cfg(not(target_os = "windows"))]
+pub fn listen_clipboard(callback: Arc<dyn Fn() + Send + Sync + 'static>) {
     #[cfg(target_os = "macos")]
     std::thread::spawn(move || {
         use objc2::rc::autoreleasepool;

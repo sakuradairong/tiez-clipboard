@@ -279,6 +279,7 @@ pub fn load_settings(repo: &impl SettingsRepository) -> StartupSettings {
 impl SettingsState {
     pub fn from_startup(s: &StartupSettings) -> Self {
         Self {
+            capture_generation: Default::default(),
             deduplicate: AtomicBool::new(s.deduplicate),
             persistent: AtomicBool::new(s.persistent),
             file_server_auto_close: AtomicBool::new(s.auto_close_server),
