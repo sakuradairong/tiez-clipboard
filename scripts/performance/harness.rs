@@ -238,9 +238,22 @@ pub(super) fn run(mode: std::ffi::OsString) {
     let start = Instant::now();
     let fixture = PathBuf::from(std::env::var_os("TIEZ_PERF_FIXTURE").expect("fixture path"));
     if mode == "seed" { seed(&fixture); return; }
-    assert_eq!(mode, "measure");
     let out = PathBuf::from(std::env::var_os("TIEZ_PERF_OUTPUT").expect("output directory"));
     let mut samples = Samples::new(&out.join("samples.csv"));
+    if mode == "measure_tag" {
+        let core = Core::open(out.join("fixture"), Arc::new(QuietHost)).unwrap();
+        samples.time("core_open", 0, start);
+        for sample in 0..16 {
+            let since = Instant::now();
+            let rows = core.search("fixture-tag".into(), 500, true).unwrap();
+            samples.time("search_tag", sample, since);
+            samples.record("search_tag_rows", sample, "rows", rows.len() as f64);
+            std::hint::black_box(rows);
+        }
+        samples.memory("after_search", 0);
+        return;
+    }
+    assert_eq!(mode, "measure");
     static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
     let runtime = RUNTIME.get_or_init(|| tokio::runtime::Builder::new_multi_thread().enable_all().build().unwrap());
     let (tx, rx) = smol::channel::unbounded();

@@ -7,6 +7,7 @@ param(
     [string]$CargoTarget,
     [ValidateSet(12000, 100000, 500000)]
     [int[]]$Rows = @(12000),
+    [switch]$TagOnly,
     [ValidateRange(3, 20)]
     [int]$Repeats = 5
 )
@@ -38,6 +39,7 @@ $environment = [ordered]@{
     target = 'x86_64-pc-windows-msvc'
     repeatsPerBuild = $Repeats
     fixtureRows = 0
+    tagOnly = [bool]$TagOnly
     fixtureImageWidth = 3840
     fixtureImageHeight = 2160
     viewportLogical = '362x752'
@@ -177,7 +179,8 @@ $all = foreach ($round in 1..$Repeats) {
         New-Item -ItemType Directory -Path $dbDir -Force | Out-Null
         Copy-Item -LiteralPath (Join-Path $fixture 'clipboard.db') -Destination (Join-Path $dbDir 'clipboard.db')
         Write-Host "Measuring $FixtureRows rows, round $round, $variant"
-        Invoke-PerformanceProcess $builds[$variant] measure $run
+        $measureMode = if ($TagOnly) { 'measure_tag' } else { 'measure' }
+        Invoke-PerformanceProcess $builds[$variant] $measureMode $run
         $samples = Join-Path $run 'samples.csv'
         if (!(Test-Path -LiteralPath $samples -PathType Leaf)) { throw "Missing samples: $samples" }
         foreach ($sample in Import-Csv -LiteralPath $samples) {
