@@ -589,26 +589,25 @@ impl SqliteClipboardRepository {
         }
 
         if entry.id > 0 && cleaned_tags.is_empty() {
-            if let Ok(existing_tags_json) = conn.query_row(
+            let existing_tags_json = conn.query_row(
                 "SELECT tags FROM clipboard_history WHERE id = ?1",
                 params![entry.id],
-                |row| row.get::<_, String>(0),
-            ) {
-                if let Ok(existing_tags) = serde_json::from_str::<Vec<String>>(&existing_tags_json)
-                {
-                    for tag in existing_tags {
-                        let t = tag.trim();
-                        if t.is_empty() {
-                            continue;
-                        }
-                        let t_owned = t.to_string();
-                        if seen.insert(t_owned.clone()) {
-                            cleaned_tags.push(t_owned);
-                        }
+                |row| row.get::<_, Option<String>>(0),
+            ).map_err(|error| match error {
+                rusqlite::Error::QueryReturnedNoRows => {
+                    format!("clipboard entry {} was not found for update", entry.id)
+                }
+                error => error.to_string(),
+            })?;
+            if let Some(json) = existing_tags_json {
+                let existing_tags = serde_json::from_str::<Vec<String>>(&json)
+                    .map_err(|_| "could not read the existing clipboard tags".to_owned())?;
+                for tag in existing_tags {
+                    let trimmed = tag.trim();
+                    if !trimmed.is_empty() && seen.insert(trimmed.to_owned()) {
+                        cleaned_tags.push(trimmed.to_owned());
                     }
                 }
-            } else {
-                return Err("could not read the existing clipboard tags".into());
             }
         }
 
