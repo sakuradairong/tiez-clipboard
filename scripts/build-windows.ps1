@@ -2,6 +2,8 @@
 [CmdletBinding()]
 param(
     [string]$MakeNsis = $env:TIEZ_MAKENSIS,
+    [ValidatePattern('^[a-z0-9]+(?:-[a-z0-9]+)*$')]
+    [string]$ArtifactSuffix,
     [switch]$Package
 )
 
@@ -28,10 +30,16 @@ try {
     if (-not (Test-Path -LiteralPath $binary -PathType Leaf)) { throw 'Missing release executable.' }
     $outDir = Join-Path $repo 'artifacts/windows'
     New-Item -ItemType Directory -Force -Path $outDir | Out-Null
-    Copy-Item -LiteralPath $binary -Destination (Join-Path $outDir "TieZ-GPUI-$version-windows-x64.exe")
+    $artifactName = if ($ArtifactSuffix) { "TieZ-GPUI-$version-$ArtifactSuffix" } else { "TieZ-GPUI-$version" }
+    $portable = Join-Path $outDir "$artifactName-windows-x64.exe"
+    $installer = Join-Path $outDir "$artifactName-windows-x64-setup.exe"
+    $licenses = if ($ArtifactSuffix) { Join-Path $outDir "DEPENDENCY-LICENSES-$ArtifactSuffix.txt" } else { Join-Path $outDir 'DEPENDENCY-LICENSES.txt' }
+    if ($ArtifactSuffix -and ((Test-Path -LiteralPath $portable) -or
+            ($Package -and ((Test-Path -LiteralPath $installer) -or (Test-Path -LiteralPath $licenses))))) {
+        throw 'Use a fresh artifact suffix.'
+    }
+    Copy-Item -LiteralPath $binary -Destination $portable
     if ($Package) {
-        $installer = Join-Path $outDir "TieZ-GPUI-$version-windows-x64-setup.exe"
-        $licenses = Join-Path $outDir 'DEPENDENCY-LICENSES.txt'
         & (Join-Path $PSScriptRoot 'collect-licenses.ps1') -OutputPath $licenses
         # /NOCONFIG prevents an external nsisconf.nsh from injecting compile-time commands.
         & $MakeNsis '/NOCONFIG' '/V3' "/DVERSION=$version" "/DREPO=$repo" "/DAPP_EXE=$binary" "/DOUTPUT=$installer" "/DDEPENDENCY_LICENSES=$licenses" (Join-Path $repo 'packaging/windows/tiez-gpui.nsi')
