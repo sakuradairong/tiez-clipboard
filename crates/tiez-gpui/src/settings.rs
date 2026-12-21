@@ -225,6 +225,13 @@ pub struct SettingsModel {
 }
 
 impl SettingsModel {
+    pub(crate) fn input_is_composing(&self, window: &Window, cx: &gpui::App) -> bool {
+        [&self.accent_input, &self.preset_input, &self.backup_input].into_iter().any(|input| {
+            let input = input.read(cx);
+            input.focus_handle(cx).is_focused(window) && input.is_composing()
+        })
+    }
+
     pub fn new(
         window: &mut Window,
         cx: &mut Context<Self>,
@@ -741,7 +748,7 @@ impl Render for SettingsModel {
         }
         if self.section == Some(Section::Advanced) {
             root = root.child(section_title("高级设置"))
-                .child(self.render_toggle_row("app.privacy_protection", "采集时保护敏感内容", self.val_bool("app.privacy_protection"), cx))
+                .child(self.render_toggle_row("app.privacy_protection", "采集时保护敏感内容，超出检查范围的文本仅保留在本次会话", self.val_bool("app.privacy_protection"), cx))
                 .child(div().text_size(px(12.)).child("沿用 Core 已有隐私采集规则；不会改写已保存的历史。应用独立策略、技术信息记录、自定义正则清洗编辑器尚未迁移，原设置保留。"))
                 .child(self.lane_card("advanced-emoji", "表情与收藏", crate::extensions::Lane::Emoji, cx))
                 .child(nav_card("advanced-desktop", "桌面与更新", "", cx.listener(|m, _, _, _| { let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenDesktopSettings)); }), cx))
