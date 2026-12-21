@@ -1427,9 +1427,17 @@ impl ClipboardRepository for SqliteClipboardRepository {
 
             // 1) SQL search for non-sensitive (plaintext) entries
             let sql_non_sensitive = if tag_only {
+                // When enough tags match, walking the timestamp index can
+                // satisfy LIMIT without loading every candidate's payload.
+                let enough_tags = limit > 0 && conn.prepare_cached(
+                    "SELECT EXISTS(SELECT 1 FROM entry_tags WHERE tag LIKE '%' || ?1 || '%'
+                                   LIMIT 1 OFFSET ?2)"
+                ).and_then(|mut stmt| stmt.query_row(params![term, limit - 1], |row| row.get::<_, bool>(0)))
+                    .map_err(|e| e.to_string())?;
+                let index = if enough_tags { "INDEXED BY idx_clipboard_history_timestamp" } else { "" };
                 format!(
                     "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.timestamp, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path
-                     FROM clipboard_history ch
+                     FROM clipboard_history ch {index}
                      WHERE ch.id NOT IN (
                          SELECT entry_id FROM entry_tags WHERE tag COLLATE NOCASE IN {}
                      )
