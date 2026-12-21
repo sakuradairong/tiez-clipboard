@@ -253,9 +253,10 @@ use crate::infrastructure::windows_api::window_tracker::PasteTarget;
 #[cfg(target_os = "windows")]
 #[derive(Clone, Debug)]
 pub struct PanelPaste {
-    pub target: PasteTarget,
-    pub panel: usize,
-    pub cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    target: PasteTarget,
+    panel: usize,
+    sequence: std::sync::Arc<std::sync::atomic::AtomicU32>,
+    cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -263,6 +264,13 @@ type PanelPaste = ();
 
 #[cfg(target_os = "windows")]
 impl PanelPaste {
+    pub fn new(
+        target: PasteTarget, panel: usize, sequence: u32,
+        cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> Self {
+        Self { target, panel, sequence: std::sync::Arc::new(sequence.into()), cancelled }
+    }
+
     fn validate(&self, valid: bool) -> AppResult<()> {
         if valid && !self.cancelled.load(Ordering::Acquire) {
             Ok(())
@@ -271,6 +279,34 @@ impl PanelPaste {
                 "目标窗口或输入焦点已改变，未继续粘贴。请在目标窗口重新唤出面板。".into(),
             ))
         }
+    }
+
+    fn validate_input(&self) -> AppResult<()> {
+        use windows::Win32::System::DataExchange::GetClipboardOwner;
+        use crate::infrastructure::windows_api::win_clipboard::ClipboardWrite;
+
+        self.check().map_err(AppError::Validation)?;
+        self.validate(unsafe { GetClipboardOwner() }.ok() == Some(self.owner()))
+    }
+}
+
+#[cfg(target_os = "windows")]
+impl crate::infrastructure::windows_api::win_clipboard::ClipboardWrite for PanelPaste {
+    fn owner(&self) -> windows::Win32::Foundation::HWND {
+        windows::Win32::Foundation::HWND(self.panel as _)
+    }
+
+    fn check(&self) -> Result<(), String> {
+        self.validate(self.target.is_foreground()).map_err(|e| e.to_string())?;
+        let sequence = crate::infrastructure::windows_api::win_clipboard::get_clipboard_sequence_number();
+        if sequence == 0 || sequence != self.sequence.load(Ordering::Acquire) {
+            return Err("系统剪贴板已变化，未继续粘贴。".into());
+        }
+        Ok(())
+    }
+
+    fn written(&self, sequence: u32) {
+        self.sequence.store(sequence, Ordering::Release);
     }
 }
 
@@ -316,7 +352,7 @@ pub(crate) async fn copy_to_clipboard_for_panel(
     let mut html_content: Option<String> = None;
     #[cfg(target_os = "windows")]
     if let Some(destination) = &panel_paste {
-        destination.validate(destination.target.allows_current_focus(destination.panel))?;
+        destination.validate(destination.target.is_foreground())?;
     }
 
     // 0. Resolve full content if ID is provided and content is placeholder/truncated
@@ -358,7 +394,7 @@ pub(crate) async fn copy_to_clipboard_for_panel(
     if paste {
         #[cfg(target_os = "windows")]
         if let Some(destination) = &panel_paste {
-            destination.validate(destination.target.allows_current_focus(destination.panel))?;
+            destination.validate(destination.target.is_foreground())?;
         }
         remember_recent_paste(
             core,
@@ -375,12 +411,13 @@ pub(crate) async fn copy_to_clipboard_for_panel(
     }
 
     // 2. Copy to system clipboard
-    prepare_clipboard_payload(
+    prepare_clipboard_payload_for_panel(
         &content,
         &current_type,
         html_content.as_deref(),
         paste_with_format
             .unwrap_or(current_type == "rich_text" && html_content.as_deref().is_some()),
+        panel_paste.as_ref(),
     )
     .await.map_err(|error| {
         if paste {
@@ -740,6 +777,16 @@ pub async fn prepare_clipboard_payload(
     html_content: Option<&str>,
     paste_with_format: bool,
 ) -> AppResult<()> {
+    prepare_clipboard_payload_for_panel(content, content_type, html_content, paste_with_format, None).await
+}
+
+async fn prepare_clipboard_payload_for_panel(
+    content: &str,
+    content_type: &str,
+    html_content: Option<&str>,
+    paste_with_format: bool,
+    panel_paste: Option<&PanelPaste>,
+) -> AppResult<()> {
     let (content_hash, current_time) = calculate_content_hash(content);
     let rich_alt_hash = if paste_with_format {
         html_content
@@ -761,6 +808,7 @@ pub async fn prepare_clipboard_payload(
         paste_with_format,
         content_hash,
         current_time,
+        panel_paste,
     )
     .await
 }
@@ -772,7 +820,10 @@ async fn copy_content_to_system_clipboard(
     paste_with_format: bool,
     content_hash: u64,
     current_time: u64,
+    panel_paste: Option<&PanelPaste>,
 ) -> AppResult<()> {
+    #[cfg(target_os = "windows")]
+    let guard = panel_paste.map(|paste| paste as &dyn crate::infrastructure::windows_api::win_clipboard::ClipboardWrite);
     match content_type {
         "image" | "video" | "file" => {
             if content_hash == 0 {
@@ -786,7 +837,7 @@ async fn copy_content_to_system_clipboard(
                     // For image type with local path, read pixels for better compatibility with chat apps
                     let bytes = std::fs::read(content).map_err(AppError::from)?;
                     let (primary_hash, secondary_hash, visual_hash) =
-                        copy_image_bytes_to_clipboard(bytes, current_time)?;
+                        copy_image_bytes_to_clipboard(bytes, current_time, panel_paste)?;
                     crate::LAST_APP_SET_HASH.store(primary_hash, Ordering::SeqCst);
                     crate::LAST_APP_SET_HASH_ALT.store(secondary_hash, Ordering::SeqCst);
                     crate::LAST_APP_SET_IMAGE_VISUAL_HASH.store(visual_hash, Ordering::SeqCst);
@@ -795,6 +846,7 @@ async fn copy_content_to_system_clipboard(
                     unsafe {
                         crate::infrastructure::windows_api::win_clipboard::set_clipboard_files(
                             content.lines().map(str::to_string).collect(),
+                            guard,
                         )
                         .map_err(AppError::from)?;
                     }
@@ -822,15 +874,12 @@ async fn copy_content_to_system_clipboard(
                     .map_err(|e| AppError::Internal(format!("Base64 解码失败: {}", e)))?;
 
                 let (primary_hash, secondary_hash, visual_hash) =
-                    copy_image_bytes_to_clipboard(bytes, current_time)?;
+                    copy_image_bytes_to_clipboard(bytes, current_time, panel_paste)?;
                 crate::LAST_APP_SET_HASH.store(primary_hash, Ordering::SeqCst);
                 crate::LAST_APP_SET_HASH_ALT.store(secondary_hash, Ordering::SeqCst);
                 crate::LAST_APP_SET_IMAGE_VISUAL_HASH.store(visual_hash, Ordering::SeqCst);
             } else {
-                let mut clipboard = arboard::Clipboard::new().map_err(AppError::from)?;
-                clipboard
-                    .set_text(content.to_string())
-                    .map_err(AppError::from)?;
+                copy_text_with_retry(content, panel_paste).await?;
             }
         }
         ct if ct == "rich_text" || (paste_with_format && html_content.is_some()) => {
@@ -884,35 +933,35 @@ async fn copy_content_to_system_clipboard(
 
                         if let Some(bytes) = rich_image_bytes {
                             let (primary_hash, secondary_hash, visual_hash) =
-                                copy_image_bytes_to_clipboard(bytes, current_time)?;
+                                copy_image_bytes_to_clipboard(bytes, current_time, panel_paste)?;
                             crate::LAST_APP_SET_HASH.store(primary_hash, Ordering::SeqCst);
                             crate::LAST_APP_SET_HASH_ALT.store(secondary_hash, Ordering::SeqCst);
                             crate::LAST_APP_SET_IMAGE_VISUAL_HASH
                                 .store(visual_hash, Ordering::SeqCst);
                             unsafe {
-                                crate::infrastructure::windows_api::win_clipboard::append_clipboard_text_and_html(content, &cf_html)
+                                crate::infrastructure::windows_api::win_clipboard::append_clipboard_text_and_html(content, &cf_html, guard)
                                     .map_err(AppError::from)?;
-                                crate::infrastructure::windows_api::win_clipboard::append_named_clipboard_formats(&preserved_named_formats)
+                                crate::infrastructure::windows_api::win_clipboard::append_named_clipboard_formats(&preserved_named_formats, guard)
                                     .map_err(AppError::from)?;
                             }
                         } else {
                             unsafe {
-                                crate::infrastructure::windows_api::win_clipboard::set_clipboard_text_and_html(content, &cf_html)
+                                crate::infrastructure::windows_api::win_clipboard::set_clipboard_text_and_html(content, &cf_html, guard)
                                 .map_err(AppError::from)?;
-                                crate::infrastructure::windows_api::win_clipboard::append_named_clipboard_formats(&preserved_named_formats)
+                                crate::infrastructure::windows_api::win_clipboard::append_named_clipboard_formats(&preserved_named_formats, guard)
                                 .map_err(AppError::from)?;
                             }
                         }
                     }
                 } else {
-                    copy_text_with_retry(content).await?;
+                    copy_text_with_retry(content, panel_paste).await?;
                 }
             } else {
-                copy_text_with_retry(content).await?;
+                copy_text_with_retry(content, panel_paste).await?;
             }
         }
         _ => {
-            copy_text_with_retry(content).await?;
+            copy_text_with_retry(content, panel_paste).await?;
         }
     }
 
@@ -1052,7 +1101,11 @@ fn should_attach_png_clipboard_format(is_animated: bool) -> bool {
     !is_animated
 }
 
-fn copy_image_bytes_to_clipboard(bytes: Vec<u8>, current_time: u64) -> AppResult<(u64, u64, u64)> {
+fn copy_image_bytes_to_clipboard(
+    bytes: Vec<u8>, current_time: u64, panel_paste: Option<&PanelPaste>,
+) -> AppResult<(u64, u64, u64)> {
+    #[cfg(not(target_os = "windows"))]
+    let _ = panel_paste;
     let is_animated = is_animated_clipboard_image_bytes(&bytes);
 
     let (width, height, raw_bytes) = {
@@ -1115,6 +1168,7 @@ fn copy_image_bytes_to_clipboard(bytes: Vec<u8>, current_time: u64) -> AppResult
             },
             if is_animated { Some(&bytes) } else { None },
             png_payload,
+            panel_paste.map(|paste| paste as &dyn crate::infrastructure::windows_api::win_clipboard::ClipboardWrite),
         )
         .map_err(AppError::from)?
     };
@@ -1144,7 +1198,15 @@ fn copy_image_bytes_to_clipboard(bytes: Vec<u8>, current_time: u64) -> AppResult
     Ok((gif_hash.unwrap_or(png_hash), pixel_hash, visual_hash))
 }
 
-async fn copy_text_with_retry(content: &str) -> AppResult<()> {
+async fn copy_text_with_retry(content: &str, panel_paste: Option<&PanelPaste>) -> AppResult<()> {
+    #[cfg(target_os = "windows")]
+    if let Some(destination) = panel_paste {
+        return unsafe {
+            crate::infrastructure::windows_api::win_clipboard::set_clipboard_text(content, destination)
+        }.map_err(AppError::Validation);
+    }
+    #[cfg(not(target_os = "windows"))]
+    let _ = panel_paste;
     println!("[DEBUG] Copying text to clipboard: {} chars", content.len());
     let mut retries = 3;
     while retries > 0 {
@@ -1219,8 +1281,7 @@ async fn perform_paste_action(
     let result = (|| {
         #[cfg(target_os = "windows")]
         if let Some(destination) = panel_paste {
-            destination.validate(destination.target.allows_current_focus(destination.panel))?;
-            destination.validate(destination.target.restore(destination.panel))?;
+            destination.validate_input()?;
         }
         send_paste_keystroke_guarded(&paste_method, content, Some(content_type), panel_paste)
     })();
@@ -1232,8 +1293,6 @@ async fn perform_paste_action(
     // Hide after paste if not pinned
     if panel_paste.is_none() {
         hide_window_after_paste(core).await;
-    } else if !core.host.panel_pinned() {
-        core.host.hide_panel(true);
     }
 
     // Handle post-paste actions
@@ -1415,21 +1474,47 @@ fn send_paste_keystroke_guarded(
         ];
         let send = |inputs: &[INPUT], pending: &mut Vec<PasteKey>| {
             if let Some(destination) = destination {
-                destination.validate(destination.target.is_foreground())?;
+                destination.validate_input()?;
             }
             send_paste_inputs(inputs, pending)
         };
         let mut pending_keys = Vec::new();
-        send(&release_modifiers, &mut pending_keys)?;
-
-        std::thread::sleep(std::time::Duration::from_millis(50));
-
         let can_type = matches!(content_type, Some("text" | "code" | "url" | "rich_text"));
         let effective_method = if method == "game_mode" && !can_type {
             "ctrl_v"
         } else {
             method
         };
+
+        if destination.is_some() && matches!(effective_method, "ctrl_v" | "shift_insert") {
+            let (modifier, key, key_flags) = if effective_method == "ctrl_v" {
+                (VK_CONTROL, VK_V, Default::default())
+            } else {
+                (VK_SHIFT, VK_INSERT, KEYEVENTF_EXTENDEDKEY)
+            };
+            let scan = |key: windows::Win32::UI::Input::KeyboardAndMouse::VIRTUAL_KEY, flags| INPUT {
+                r#type: INPUT_KEYBOARD,
+                Anonymous: INPUT_0 { ki: KEYBDINPUT {
+                    wScan: MapVirtualKeyW(key.0 as u32, MAPVK_VK_TO_VSC) as u16,
+                    dwFlags: KEYEVENTF_SCANCODE | flags,
+                    ..Default::default()
+                } },
+            };
+            let mut inputs = release_modifiers.to_vec();
+            inputs.extend([
+                scan(modifier, Default::default()), scan(key, key_flags),
+                scan(key, key_flags | KEYEVENTF_KEYUP), scan(modifier, KEYEVENTF_KEYUP),
+            ]);
+            let result = send(&inputs, &mut pending_keys);
+            if !pending_keys.is_empty() {
+                let _ = send_paste_inputs(&paste_key_cleanup_inputs(&pending_keys), &mut Vec::new());
+            }
+            return result;
+        }
+        send(&release_modifiers, &mut pending_keys)?;
+        if destination.is_none() {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+        }
 
         let injection_result = (|| -> AppResult<()> {
             if effective_method == "ctrl_v" {

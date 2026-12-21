@@ -297,7 +297,7 @@ impl State {
                 // The tray menu temporarily owns foreground. Give it back
                 // only if the menu is still the active window after dismissal.
                 if GetForegroundWindow() == hwnd {
-                    if let Some(target) = target { target.restore(hwnd.0 as usize); }
+                    if let Some(target) = target { target.restore_from_panel(hwnd.0 as usize); }
                 }
                 UiEvent::Summon(target)
             }
