@@ -12,6 +12,7 @@ mod shutdown;
 pub mod relocate;
 pub mod services;
 pub mod startup;
+pub mod thumbnail_cache;
 
 use app_state::{AppDataDir, PasteQueue, SessionHistory, SettingsState};
 use database::{ClipboardEntry, DbState};
@@ -59,6 +60,7 @@ pub struct Core {
     encryption: EncryptionQueue,
     shutdown: Arc<shutdown::WriteLifecycle>,
     alignment_completed: Arc<std::sync::atomic::AtomicBool>,
+    thumbnail_cache: bool,
 }
 
 impl Core {
@@ -69,9 +71,17 @@ impl Core {
             eprintln!(">>> [RESTORE] Restore was not applied: {error}");
         }
         let conn = database::init_db(&dir.join("clipboard.db").to_string_lossy())?;
+        let thumbnail_cache = match thumbnail_cache::install(&conn, &dir) {
+            Ok(()) => true,
+            Err(error) => {
+                eprintln!("Thumbnail cache unavailable: {error}");
+                false
+            }
+        };
         let conn = Arc::new(Mutex::new(conn));
         let settings = startup::load_settings(&SqliteSettingsRepository::new(conn.clone()));
         let mut core = Self::from_connection(conn, dir, &settings, host);
+        core.thumbnail_cache = thumbnail_cache;
         core.alignment_completed = services::sensitive_align::spawn_sensitive_alignment(core.db.clone());
         #[cfg(not(feature = "portable"))]
         infrastructure::repository::search_index::spawn(&core.db, &core.shutdown);
@@ -109,6 +119,7 @@ impl Core {
         Self {
             shutdown: Arc::default(),
             alignment_completed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
+            thumbnail_cache: false,
             encryption: init_encryption_queue(db.clone()),
             db,
             data_dir,

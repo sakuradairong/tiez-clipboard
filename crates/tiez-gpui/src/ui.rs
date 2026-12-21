@@ -20,6 +20,7 @@ pub fn render_panel(
     window: &mut Window,
     cx: &mut Context<PanelModel>,
 ) -> impl IntoElement {
+    model.check_thumbnail_visibility(window, cx);
     let theme = cx.theme();
     let (background, foreground, border) = (theme.background, theme.foreground, theme.border);
 
