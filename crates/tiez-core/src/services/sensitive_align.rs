@@ -1,126 +1,69 @@
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::thread;
 use std::time::Duration;
-use std::sync::atomic::{AtomicBool, Ordering};
 
-use crate::database::{DbState, ENCRYPT_PREFIX, SENSITIVE_TAGS};
+use crate::database::{known_history_tags_sql, sensitive_history_tags_sql, DbState};
 use crate::infrastructure::repository::settings_repo::SettingsRepository;
 
+const ALIGNMENT_SETTING: &str = "db.sensitive_alignment_v2_done";
+
 pub fn spawn_sensitive_alignment(db_state: Arc<DbState>) -> Arc<AtomicBool> {
-    let completed = Arc::new(AtomicBool::new(false));
-    let signal = completed.clone();
+    let worker_finished = Arc::new(AtomicBool::new(false));
+    let signal = worker_finished.clone();
     thread::spawn(move || {
-        run_alignment(db_state);
+        if run_alignment(db_state).is_err() {
+            eprintln!("Sensitive clipboard alignment incomplete; will retry on startup.");
+        }
+        // The shutdown barrier needs to know whether this worker is still writing.
         signal.store(true, Ordering::Release);
     });
-    completed
+    worker_finished
 }
 
-fn run_alignment(db_state: Arc<DbState>) {
-    let done = db_state
-        .settings_repo
-        .get("db.sensitive_alignment_done")
-        .unwrap_or(None)
-        .unwrap_or_else(|| "false".to_string());
-    if done == "true" {
-        return;
+fn run_alignment(db_state: Arc<DbState>) -> Result<(), String> {
+    if db_state.settings_repo.get(ALIGNMENT_SETTING).map_err(|err| err.to_string())?.as_deref() == Some("true") {
+        return Ok(());
     }
-
-    let sensitive_tags_sql = {
-        let parts: Vec<String> = SENSITIVE_TAGS
-            .iter()
-            .map(|t| format!("'{}'", t.replace('\'', "''")))
-            .collect();
-        format!("({})", parts.join(","))
-    };
-
-    let mut cursor_ts = i64::MAX;
-    let mut cursor_id = i64::MAX;
-    let batch_size = 200;
-
+    let sql = format!(
+        "SELECT ch.id, NOT COALESCE({}, 0) OR {} FROM clipboard_history ch
+         WHERE ch.id > ?1 ORDER BY ch.id LIMIT 256",
+        known_history_tags_sql(), sensitive_history_tags_sql(),
+    );
+    let mut cursor = i64::MIN;
+    let mut failed = false;
     loop {
-        let conn_guard = match db_state.conn.lock() {
-            Ok(c) => c,
-            Err(_) => {
-                thread::sleep(Duration::from_millis(50));
-                continue;
-            }
+        let batch = {
+            let conn = db_state.conn.lock().map_err(|err| err.to_string())?;
+            let mut query = conn.prepare_cached(&sql).map_err(|err| err.to_string())?;
+            let rows = query.query_map([cursor], |row| Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?)))
+                .map_err(|err| err.to_string())?;
+            rows.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())?
         };
-
-        let sql = format!(
-            "SELECT ch.id, ch.timestamp, ch.content, ch.preview, ch.html_content,
-                    EXISTS (
-                        SELECT 1 FROM entry_tags se
-                        WHERE se.entry_id = ch.id
-                          AND se.tag COLLATE NOCASE IN {}
-                    ) AS is_sensitive
-             FROM clipboard_history ch
-             WHERE (ch.timestamp < ?1) OR (ch.timestamp = ?1 AND ch.id < ?2)
-             ORDER BY ch.timestamp DESC, ch.id DESC
-             LIMIT ?3",
-            sensitive_tags_sql
-        );
-
-        let mut batch: Vec<(i64, i64, String, String, Option<String>, bool)> = Vec::new();
-        {
-            let mut stmt = match conn_guard.prepare(&sql) {
-                Ok(s) => s,
-                Err(_) => break,
-            };
-
-            let rows = match stmt.query_map([cursor_ts, cursor_id, batch_size], |row| {
-                let id: i64 = row.get(0)?;
-                let ts: i64 = row.get(1)?;
-                let content: String = row.get(2)?;
-                let preview: String = row.get(3)?;
-                let html: Option<String> = row.get(4)?;
-                let is_sensitive: i32 = row.get(5)?;
-                Ok((id, ts, content, preview, html, is_sensitive == 1))
-            }) {
-                Ok(r) => r,
-                Err(_) => break,
-            };
-
-            for row in rows {
-                if let Ok(item) = row {
-                    batch.push(item);
+        let Some(&(last, _)) = batch.last() else { break; };
+        cursor = last;
+        for (id, needs_protection) in batch {
+            if !needs_protection { continue; }
+            let conn = db_state.conn.lock().map_err(|err| err.to_string())?;
+            let result = (|| -> Result<(), String> {
+                let tx = conn.unchecked_transaction().map_err(|err| err.to_string())?;
+                let still_protected: bool = tx.query_row(
+                    &format!("SELECT EXISTS (SELECT 1 FROM clipboard_history ch WHERE ch.id = ?1
+                        AND (NOT COALESCE({}, 0) OR {}))",
+                        known_history_tags_sql(), sensitive_history_tags_sql()),
+                    [id], |row| row.get(0),
+                ).map_err(|err| err.to_string())?;
+                if still_protected {
+                    tx.execute("DELETE FROM clipboard_image_analysis WHERE entry_id = ?1", [id])
+                        .map_err(|err| err.to_string())?;
+                    db_state.repo.encrypt_entry_with_conn(&tx, id)?;
                 }
-            }
+                tx.commit().map_err(|err| err.to_string())
+            })();
+            failed |= result.is_err();
         }
-
-        if batch.is_empty() {
-            break;
-        }
-
-        for (id, _ts, content, preview, html, is_sensitive) in batch.iter() {
-            let content_encrypted = content.starts_with(ENCRYPT_PREFIX);
-            let preview_encrypted = preview.starts_with(ENCRYPT_PREFIX);
-            let html_encrypted = html
-                .as_ref()
-                .map(|h| h.starts_with(ENCRYPT_PREFIX))
-                .unwrap_or(false);
-
-            if *is_sensitive
-                && (!content_encrypted || !preview_encrypted || (html.is_some() && !html_encrypted))
-            {
-                let _ = db_state.repo.encrypt_entry_with_conn(&conn_guard, *id);
-            } else if !*is_sensitive && (content_encrypted || preview_encrypted || html_encrypted) {
-                let _ = db_state.repo.decrypt_entry_with_conn(&conn_guard, *id);
-            }
-        }
-
-        if let Some((id, ts, _, _, _, _)) = batch.last() {
-            cursor_ts = *ts;
-            cursor_id = *id;
-        } else {
-            break;
-        }
-
-        drop(conn_guard);
-        thread::sleep(Duration::from_millis(50));
+        thread::sleep(Duration::from_millis(2));
     }
-
-    let _ = db_state
-        .settings_repo
-        .set("db.sensitive_alignment_done", "true");
+    if failed { return Err("One or more protected entries could not be aligned".into()); }
+    db_state.settings_repo.set(ALIGNMENT_SETTING, "true").map_err(|err| err.to_string())
 }

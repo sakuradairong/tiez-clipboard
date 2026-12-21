@@ -5,6 +5,8 @@ use rusqlite::{params, Connection, Result};
 
 pub(super) const ENCRYPTED_HISTORY_CANDIDATE: &str =
     "(content LIKE 'dpapi:%' OR preview LIKE 'dpapi:%' OR html_content LIKE 'dpapi:%')";
+// Partial-index upper bound only. Cleanup verifies both tag copies and
+// ciphertext separately before counting eligible rows or deleting them.
 pub(super) const PRUNABLE_HISTORY: &str = "is_pinned = 0 AND (tags = '[]' OR tags IS NULL)";
 
 pub fn run_migrations(conn: &Connection) -> Result<()> {
