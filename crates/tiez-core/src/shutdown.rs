@@ -18,6 +18,10 @@ impl Drop for WriteGuard {
 }
 
 impl WriteLifecycle {
+    pub(crate) fn has_active_work(&self) -> bool {
+        self.active.load(Ordering::Acquire) != 0
+    }
+
     pub(crate) fn begin(self: &Arc<Self>) -> Option<WriteGuard> {
         self.active.fetch_add(1, Ordering::SeqCst);
         let guard = WriteGuard(self.clone());
