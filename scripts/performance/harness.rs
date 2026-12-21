@@ -67,6 +67,13 @@ fn seed(root: &Path) {
     let fixture_rows = fixture_rows();
     std::fs::create_dir_all(root).unwrap();
     let mut db = tiez_core::database::init_db(root.join("clipboard.db").to_str().unwrap()).unwrap();
+    if round3() {
+        // The original database opens at the schema immediately before the
+        // second-round partial indexes. Both revisions receive a copy.
+        db.execute_batch("DROP INDEX IF EXISTS idx_clipboard_history_encrypted;
+            DROP INDEX IF EXISTS idx_clipboard_history_prunable;
+            DELETE FROM schema_migrations WHERE version = 16;").unwrap();
+    }
     let images: Vec<_> = (0..8u32).map(|n| {
         let path = root.join(format!("card-{n}.png"));
         let image = image::RgbImage::from_fn(3840, 2160, |x, y| {
@@ -92,7 +99,9 @@ fn seed(root: &Path) {
             let text = if let Some(index) = image_index {
                 images[index].clone()
             } else {
-                format!("synthetic row {id} {} {plain}", if id % 1543 == 0 { "needle-fragment" } else { "" })
+                let sparse = if id % 1543 == 0 { "needle-fragment" } else { "" };
+                let chinese = if round3() && id % 1879 == 0 { "隔离稀疏标记" } else { "" };
+                format!("synthetic row {id} {sparse}{chinese} {plain}")
             };
             let tagged = id % 37 == 0;
             let tags = if tagged { "[\"fixture-tag\"]" } else { "[]" };
@@ -107,6 +116,10 @@ fn seed(root: &Path) {
         VALUES ('db.sensitive_alignment_done','true'), ('app.color_mode','dark')", []).unwrap();
     tx.commit().unwrap();
     db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
+}
+
+fn round3() -> bool {
+    std::env::var_os("TIEZ_PERF_ROUND3").is_some_and(|value| value == "1")
 }
 
 fn fixture_rows() -> i64 {
@@ -130,6 +143,11 @@ fn capture_samples(capture: &Core, label: &str, samples: &mut Samples, wal: Opti
     capture.save_setting("app.persistent_limit".into(), "12000".into()).unwrap();
     capture.settings.persistent.store(true, Ordering::Relaxed);
     capture.settings.deduplicate.store(true, Ordering::Relaxed);
+    if round3() && wal.is_some() {
+        wait_search_index(capture);
+        let conn = capture.db.conn.lock().unwrap();
+        tiez_core::performance_capture_timing::install_wal_timer(&conn);
+    }
     let time_metric = format!("{label}_batch_100");
     let cpu_metric = format!("{label}_cpu_100");
     let body = "Synthetic capture payload 中文 abc\n".repeat(64);
@@ -150,7 +168,9 @@ fn capture_samples(capture: &Core, label: &str, samples: &mut Samples, wal: Opti
         insert_batch(batch);
         samples.time(&time_metric, batch, since);
         samples.record(&cpu_metric, batch, "ms", (cpu_ticks() - cpu) as f64 / 1e4);
-        for (phase, (duration, calls)) in tiez_core::performance_capture_timing::end() {
+        let mut timings = tiez_core::performance_capture_timing::end();
+        if round3() && wal.is_some() { timings.entry("auto_checkpoint").or_default(); }
+        for (phase, (duration, calls)) in timings {
             samples.record(&format!("{label}_{phase}"), batch, "ms", duration.as_secs_f64() * 1e3);
             samples.record(&format!("{label}_{phase}_calls"), batch, "calls", calls as f64);
         }
@@ -163,6 +183,11 @@ fn capture_samples(capture: &Core, label: &str, samples: &mut Samples, wal: Opti
         "SELECT COUNT(*) FROM clipboard_history", [], |row| row.get(0)).unwrap();
     samples.record(&format!("{label}_rows"), 0, "rows", rows as f64);
     if wal.is_some() {
+        if round3() {
+            let (duration, calls) = tiez_core::performance_capture_timing::background_totals();
+            samples.record("capture_disk_background_checkpoint_total", 0, "ms", duration.as_secs_f64() * 1e3);
+            samples.record("capture_disk_background_checkpoint_calls", 0, "calls", calls as f64);
+        }
         let since = Instant::now();
         let (_, frames, checkpointed): (i64, i64, i64) = capture.db.conn.lock().unwrap().query_row(
             "PRAGMA wal_checkpoint(PASSIVE)", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))
@@ -183,7 +208,42 @@ fn capture_samples(capture: &Core, label: &str, samples: &mut Samples, wal: Opti
     }
 }
 
-fn core_samples(core: &Core, fixture: &Path, capture_dir: PathBuf, samples: &mut Samples) {
+fn wait_search_index(core: &Core) {
+    let start = Instant::now();
+    while !fixture_index_ready(core) {
+        assert!(start.elapsed() < Duration::from_secs(180), "FTS index did not become ready");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn measure_cards(fixture: &Path, samples: &mut Samples, hot: bool) {
+    let root = PathBuf::from(std::env::var_os("TIEZ_PERF_CARD_DIR").expect("isolated card directory"));
+    let attachments = root.join("attachments");
+    let core = Core::open(root, Arc::new(QuietHost)).unwrap();
+    if !hot {
+        std::fs::create_dir_all(&attachments).unwrap();
+        let conn = core.db.conn.lock().unwrap();
+        for id in 1..=12 {
+            let path = attachments.join(format!("img_{id:x}.png"));
+            std::fs::copy(fixture.join(format!("card-{}.png", (id - 1) % 8)), &path).unwrap();
+            conn.execute("INSERT INTO clipboard_history
+                (id, content_type, content, source_app, timestamp, preview, is_external)
+                VALUES (?1, 'image', ?2, 'Synthetic Editor', ?1, 'Synthetic card', 1)",
+                rusqlite::params![id, path.to_str().unwrap()]).unwrap();
+        }
+    }
+    let metric = if hot { "card_after_restart" } else { "card_first_decode" };
+    for id in 1..=12 {
+        let path = attachments.join(format!("img_{id:x}.png"));
+        let since = Instant::now();
+        let (image, hit) = paint_persistent_card(&core, id, path.to_str().unwrap());
+        samples.time(metric, (id - 1) as usize, since);
+        samples.record(&format!("{metric}_hits"), (id - 1) as usize, "hits", f64::from(u8::from(hit)));
+        std::hint::black_box(image.expect("managed card decoded"));
+    }
+}
+
+fn core_samples(core: &Core, fixture: &Path, capture_dir: PathBuf, index_start: Instant, samples: &mut Samples) {
     let path = fixture.join("card-0.png");
     let path = path.to_str().unwrap();
     for i in 0..12 {
@@ -195,12 +255,23 @@ fn core_samples(core: &Core, fixture: &Path, capture_dir: PathBuf, samples: &mut
             f64::from(i32::from(image_size.width)) * f64::from(i32::from(image_size.height)) * 4.0);
         std::hint::black_box(image);
     }
-    for (name, term, tags) in [
+    let mut searches = vec![
         ("search_sparse", "needle-fragment", false),
         ("search_tag", "fixture-tag", true),
         ("search_no_match", "不存在的合成查询", false),
-    ] {
-        for i in 0..16 {
+    ];
+    if round3() {
+        searches.extend([
+            ("search_chinese", "隔离稀疏标记", false),
+            ("search_short_one", "中", false),
+            ("search_short_two", "中文", false),
+        ]);
+        if !fixture_index_ready(core) { wait_search_index(core); }
+        samples.time("search_index_observed_ready", 0, index_start);
+        samples.memory("index_ready", 0);
+    }
+    for (name, term, tags) in searches {
+        for i in 0..if round3() { 7 } else { 16 } {
             let since = Instant::now();
             let rows = core.search(term.into(), 500, tags).unwrap();
             samples.time(name, i, since);
@@ -232,6 +303,7 @@ fn core_samples(core: &Core, fixture: &Path, capture_dir: PathBuf, samples: &mut
     let memory = Core::from_connection(conn, capture_dir, &settings, Arc::new(QuietHost));
     capture_samples(&memory, "capture_memory", samples, None);
     samples.memory("after_capture", 0);
+    if round3() { measure_cards(fixture, samples, false); }
 }
 
 pub(super) fn run(mode: std::ffi::OsString) {
@@ -240,6 +312,7 @@ pub(super) fn run(mode: std::ffi::OsString) {
     if mode == "seed" { seed(&fixture); return; }
     let out = PathBuf::from(std::env::var_os("TIEZ_PERF_OUTPUT").expect("output directory"));
     let mut samples = Samples::new(&out.join("samples.csv"));
+    if mode == "measure_hot" { measure_cards(&fixture, &mut samples, true); return; }
     if mode == "measure_tag" {
         let core = Core::open(out.join("fixture"), Arc::new(QuietHost)).unwrap();
         samples.time("core_open", 0, start);
@@ -261,6 +334,14 @@ pub(super) fn run(mode: std::ffi::OsString) {
     let since = Instant::now();
     let core = Core::open(out.join("fixture"), Arc::new(crate::PanelHost::new(tx.clone(), shared.clone()))).unwrap();
     samples.time("core_open", 0, since);
+    let index_start = Instant::now();
+    // Observe indexing independently of drawing. Measure steady-state idle
+    // after this separate startup phase has finished.
+    let index_core = core.clone();
+    let index = round3().then(|| std::thread::spawn(move || {
+        wait_search_index(&index_core);
+        index_start.elapsed()
+    }));
     let (ops_tx, ops_rx) = crate::ops::channel();
     crate::ops::spawn_worker(core.clone(), ops_tx.clone(), ops_rx, tx.clone(), runtime);
     gpui_platform::application().with_assets(crate::ui::UiAssets).with_quit_mode(gpui::QuitMode::Explicit).run(move |cx| {
@@ -297,6 +378,11 @@ pub(super) fn run(mode: std::ffi::OsString) {
             samples.time("initial_history_ready", 0, start);
             while let Ok(msg) = rx.try_recv() {
                 handle.update(cx, |panel, window, cx| panel.handle_ui_msg(msg, window, cx)).unwrap();
+            }
+            if let Some(index) = index {
+                let duration = cx.background_executor().spawn(async move { index.join().unwrap() }).await;
+                samples.record("search_index_ready", 0, "ms", duration.as_secs_f64() * 1e3);
+                samples.memory("index_ready_before_idle", 0);
             }
             let idle_start = Instant::now();
             let cpu = cpu_ticks();
@@ -356,7 +442,7 @@ pub(super) fn run(mode: std::ffi::OsString) {
             }
             // Core paths use synthetic file data on the benchmark worker.
             let samples = cx.background_executor().spawn(async move {
-                core_samples(&core, &fixture, out.join("capture"), &mut samples);
+                core_samples(&core, &fixture, out.join("capture"), index_start, &mut samples);
                 samples
             }).await;
             drop(samples);

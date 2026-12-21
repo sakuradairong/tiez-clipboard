@@ -8,6 +8,7 @@ param(
     [ValidateSet(12000, 100000, 500000)]
     [int[]]$Rows = @(12000),
     [switch]$TagOnly,
+    [switch]$Round3,
     [ValidateRange(3, 20)]
     [int]$Repeats = 5
 )
@@ -25,6 +26,8 @@ if (-not $CargoTarget) { $CargoTarget = Join-Path $root 'target' }
 $target = [IO.Path]::GetFullPath($CargoTarget)
 $env:CARGO_TARGET_DIR = $target
 $env:CARGO_NET_OFFLINE = 'true'
+$env:TIEZ_PERF_ROUND3 = if ($Round3) { '1' } else { '0' }
+if ($Round3 -and $TagOnly) { throw 'Round 3 uses the full scenario.' }
 if ($env:RUSTFLAGS -or $env:CARGO_ENCODED_RUSTFLAGS -or $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS) {
     throw 'Unset Rust flag overrides for the baseline and optimized builds.'
 }
@@ -40,6 +43,7 @@ $environment = [ordered]@{
     repeatsPerBuild = $Repeats
     fixtureRows = 0
     tagOnly = [bool]$TagOnly
+    round3 = [bool]$Round3
     fixtureImageWidth = 3840
     fixtureImageHeight = 2160
     viewportLogical = '362x752'
@@ -94,6 +98,14 @@ let _limit_timer = crate::performance_capture_timing::scope("limit");
                 if let Ok(deleted_ids) = db_state
 '@
     $repoSource = Join-Path $core 'infrastructure/repository/clipboard_repo.rs'
+    $checkpoint = Join-Path $core 'wal_checkpoint.rs'
+    if (Test-Path -LiteralPath $checkpoint) {
+        Replace-Source $checkpoint 'let _ = conn.query_row("PRAGMA main.wal_checkpoint(PASSIVE)", [], |_| Ok(()));' @'
+crate::performance_capture_timing::background_checkpoint(|| {
+                        let _ = conn.query_row("PRAGMA main.wal_checkpoint(PASSIVE)", [], |_| Ok(()));
+                    });
+'@
+    }
     Replace-Source $repoSource 'Ok(value) => match conn.execute_batch(&format!("RELEASE SAVEPOINT {SAVEPOINT};")) {' @'
 Ok(value) => match {
             let _timer = crate::performance_capture_timing::scope("release");
@@ -119,13 +131,39 @@ fn production_main() {
 '@
     if (!$mainText.Contains('fn main() {')) { throw "Missing Windows binary entry in $variant." }
     [IO.File]::WriteAllText($main, $mainText.Replace('fn main() {', $entry))
-    $decode = if (Test-Path -LiteralPath (Join-Path $src 'thumbnails.rs')) {
+    $hasCache = Test-Path -LiteralPath (Join-Path $core 'thumbnail_cache.rs')
+    $decode = if ($hasCache) {
+        'crate::thumbnails::decode_card(&crate::thumbnails::Key { path: path.into(), width: 512, height: 100, external: false }, &std::sync::atomic::AtomicBool::new(false))'
+    } elseif (Test-Path -LiteralPath (Join-Path $src 'thumbnails.rs')) {
         'crate::thumbnails::decode_card(&crate::thumbnails::Key { path: path.into(), width: 512, height: 100, external: false })'
     } else {
         'crate::ui::decode_thumbnail(path)'
     }
     [IO.File]::AppendAllText((Join-Path $src 'performance_harness.rs'),
         "`nfn paint_card_fixture(path: &str) -> Option<std::sync::Arc<gpui::RenderImage>> { $decode }`n")
+    $indexReady = if (Test-Path -LiteralPath (Join-Path $core 'infrastructure/repository/search_index.rs')) {
+        'core.db.conn.lock().unwrap().query_row("SELECT ready FROM tiez_search.tiez_progress", [], |row| row.get(0)).unwrap_or(false)'
+    } else { 'true' }
+    [IO.File]::AppendAllText((Join-Path $src 'performance_harness.rs'),
+        "`nfn fixture_index_ready(_core: &Core) -> bool { $($indexReady.Replace('core.db','_core.db')) }`n")
+    $paintPersistent = if ($hasCache) {
+        @'
+let cancelled = std::sync::atomic::AtomicBool::new(false);
+    let card = crate::thumbnails::Key { path: path.into(), width: 512, height: 100, external: true };
+    let key = tiez_core::thumbnail_cache::Key::new(_id, Path::new(path), card.width, card.height).unwrap();
+    if let Some(image) = _core.read_card_thumbnail(&key, &cancelled)
+        .and_then(|bytes| crate::thumbnails::card_from_bytes(&card, bytes)) {
+        return (Some(image), true);
+    }
+    let image = crate::thumbnails::decode_card(&card, &cancelled);
+    if let Some(bytes) = image.as_deref().and_then(crate::thumbnails::card_bytes) {
+        _core.write_card_thumbnail(&key, &bytes, &cancelled);
+    }
+    (image, false)
+'@
+    } else { '(paint_card_fixture(path), false)' }
+    [IO.File]::AppendAllText((Join-Path $src 'performance_harness.rs'),
+        "`nfn paint_persistent_card(_core: &Core, _id: i64, path: &str) -> (Option<Arc<gpui::RenderImage>>, bool) { $paintPersistent }`n")
     $page = if ([IO.File]::ReadAllText((Join-Path $core 'panel.rs')).Contains('pub fn history_from(')) {
         'core.history_from(101, None, (i32::from(anchor.is_pinned), anchor.pinned_order, anchor.timestamp, anchor.id)).unwrap()'
     } else {
@@ -180,10 +218,17 @@ $all = foreach ($round in 1..$Repeats) {
         Copy-Item -LiteralPath (Join-Path $fixture 'clipboard.db') -Destination (Join-Path $dbDir 'clipboard.db')
         Write-Host "Measuring $FixtureRows rows, round $round, $variant"
         $measureMode = if ($TagOnly) { 'measure_tag' } else { 'measure' }
+        $env:TIEZ_PERF_CARD_DIR = Join-Path $run 'card-cache'
         Invoke-PerformanceProcess $builds[$variant] $measureMode $run
         $samples = Join-Path $run 'samples.csv'
         if (!(Test-Path -LiteralPath $samples -PathType Leaf)) { throw "Missing samples: $samples" }
-        foreach ($sample in Import-Csv -LiteralPath $samples) {
+        $inputs = @($samples)
+        if ($Round3) {
+            $hot = (New-Item -ItemType Directory -Path (Join-Path $run 'hot')).FullName
+            Invoke-PerformanceProcess $builds[$variant] measure_hot $hot
+            $inputs += Join-Path $hot 'samples.csv'
+        }
+        foreach ($sample in Import-Csv -LiteralPath $inputs) {
             [pscustomobject]@{
                 variant = $variant
                 round = $round
@@ -196,11 +241,21 @@ $all = foreach ($round in 1..$Repeats) {
     }
 }
 $all | Export-Csv -LiteralPath (Join-Path $Directory 'samples.csv') -NoTypeInformation
+if ($Round3) {
+    foreach ($group in ($all | Where-Object { $_.metric -match '^search_.*_rows$' } | Group-Object metric)) {
+        $counts = @($group.Group.value | Sort-Object -Unique)
+        if ($counts.Count -ne 1) { throw "Search result counts differ for $FixtureRows rows, $($group.Name): $counts" }
+    }
+    $optimizedHot = @($all | Where-Object { $_.variant -eq 'optimized' -and $_.metric -eq 'card_after_restart_hits' })
+    if ($optimizedHot.Count -ne 12 * $Repeats -or @($optimizedHot | Where-Object value -NE 1).Count) {
+        throw "The optimized image cache did not hit across processes for $FixtureRows rows."
+    }
+}
 
 $summary = foreach ($variant in @('baseline', 'optimized')) {
     $all | Where-Object variant -EQ $variant | Group-Object metric | ForEach-Object {
         $name = $_.Name
-        $subsets = if ($name -eq 'card_decode' -or $name -match '^((search_|page_)|capture_(disk|memory)_(batch|cpu|discovery|transformation|validation|persistence|distribution|db_lock|save|release|limit|dedup_query))' -and $_.Group[0].unit -eq 'ms') {
+        $subsets = if ($name -eq 'card_decode' -or $name -match '^((search_|page_)|capture_(disk|memory)_(batch|cpu|discovery|transformation|validation|persistence|distribution|db_lock|save|release|limit|dedup_query|auto_checkpoint|background_checkpoint))' -and $_.Group[0].unit -eq 'ms') {
             @(
                 @{ stage = 'first-in-process'; items = @($_.Group | Where-Object sample -EQ 0) }
                 @{ stage = 'warm'; items = @($_.Group | Where-Object sample -GT 0) }

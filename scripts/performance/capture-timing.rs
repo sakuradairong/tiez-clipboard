@@ -1,5 +1,6 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
 type Timings = BTreeMap<&'static str, (Duration, usize)>;
@@ -35,4 +36,39 @@ impl Drop for Scope {
             });
         }
     }
+}
+
+pub fn install_wal_timer(conn: &rusqlite::Connection) {
+    use rusqlite::ffi;
+    use std::ffi::{c_char, c_int, c_void};
+
+    unsafe extern "C" fn auto_checkpoint(
+        _: *mut c_void, db: *mut ffi::sqlite3, name: *const c_char, frames: c_int,
+    ) -> c_int {
+        // Mirror this bundled SQLite revision's default threshold and passive
+        // operation, with a separate timer nested in the commit timer.
+        if frames >= 1000 {
+            let _timer = scope("auto_checkpoint");
+            unsafe { ffi::sqlite3_wal_checkpoint(db, name) };
+        }
+        ffi::SQLITE_OK
+    }
+
+    let threshold: i32 = conn.pragma_query_value(None, "wal_autocheckpoint", |row| row.get(0)).unwrap();
+    assert_eq!(threshold, 1000);
+    unsafe { ffi::sqlite3_wal_hook(conn.handle(), Some(auto_checkpoint), std::ptr::null_mut()) };
+}
+
+static BACKGROUND_NS: AtomicU64 = AtomicU64::new(0);
+static BACKGROUND_CALLS: AtomicU64 = AtomicU64::new(0);
+
+pub fn background_checkpoint(run: impl FnOnce()) {
+    let start = Instant::now();
+    run();
+    BACKGROUND_NS.fetch_add(start.elapsed().as_nanos() as u64, Ordering::Relaxed);
+    BACKGROUND_CALLS.fetch_add(1, Ordering::Relaxed);
+}
+
+pub fn background_totals() -> (Duration, u64) {
+    (Duration::from_nanos(BACKGROUND_NS.load(Ordering::Relaxed)), BACKGROUND_CALLS.load(Ordering::Relaxed))
 }
