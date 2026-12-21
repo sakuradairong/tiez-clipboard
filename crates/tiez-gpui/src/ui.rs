@@ -371,7 +371,7 @@ fn render_card(model: &mut PanelModel, row: usize, window: &Window, cx: &mut Con
     let thumbnail = if is_image { model.thumbnail(index, false, window, cx) } else { None };
     let entry = &model.entries[index];
     let theme = cx.theme().clone();
-    let selected = row == model.selected;
+    let selected = model.selection_ready() && row == model.selected;
     let layout = for_entry(entry, model.item_font_size, model.tag_font_size);
     let id = entry.id;
     let pinned = entry.is_pinned;
