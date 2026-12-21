@@ -286,7 +286,10 @@ impl PanelPaste {
         use crate::infrastructure::windows_api::win_clipboard::ClipboardWrite;
 
         self.check().map_err(AppError::Validation)?;
-        self.validate(unsafe { GetClipboardOwner() }.ok() == Some(self.owner()))
+        if unsafe { GetClipboardOwner() }.ok() != Some(self.owner()) {
+            return Err(AppError::Validation("系统剪贴板已变化，未继续粘贴。".into()));
+        }
+        Ok(())
     }
 }
 
@@ -297,7 +300,10 @@ impl crate::infrastructure::windows_api::win_clipboard::ClipboardWrite for Panel
     }
 
     fn check(&self) -> Result<(), String> {
-        self.validate(self.target.is_foreground()).map_err(|e| e.to_string())?;
+        self.validate(self.target.is_foreground()).map_err(|err| match err {
+            AppError::Validation(message) => message,
+            other => other.to_string(),
+        })?;
         let sequence = crate::infrastructure::windows_api::win_clipboard::get_clipboard_sequence_number();
         if sequence == 0 || sequence != self.sequence.load(Ordering::Acquire) {
             return Err("系统剪贴板已变化，未继续粘贴。".into());
@@ -355,6 +361,10 @@ pub(crate) async fn copy_to_clipboard_for_panel(
         destination.validate(destination.target.is_foreground())?;
     }
 
+    let delete_version = (delete_after_use && id > 0)
+        .then(|| state.repo.paste_version(id).ok().flatten()).flatten();
+    let mut session_version = None;
+
     // 0. Resolve full content if ID is provided and content is placeholder/truncated
     let mut current_type = content_type;
     if id != 0 {
@@ -373,6 +383,7 @@ pub(crate) async fn copy_to_clipboard_for_panel(
             // Fetch from Session
             let session_items = session.0.lock().unwrap();
             if let Some(item) = session_items.iter().find(|i| i.id == id) {
+                if delete_after_use { session_version = Some(item.clone()); }
                 content = item.content.clone();
                 html_content = item.html_content.clone();
                 current_type = item.content_type.clone();
@@ -433,6 +444,8 @@ pub(crate) async fn copy_to_clipboard_for_panel(
             html_content.as_deref(),
             move_to_top,
             panel_paste.as_ref(),
+            delete_version.as_ref(),
+            session_version.as_ref(),
         )
         .await?;
     }
@@ -578,6 +591,8 @@ pub async fn paste_content_transiently(
         Some(&content),
         &current_type,
         html_content.as_deref(),
+        None,
+        None,
         None,
         None,
     )
@@ -832,14 +847,15 @@ async fn copy_content_to_system_clipboard(
                 crate::LAST_APP_SET_HASH.store(1, Ordering::SeqCst);
             }
 
-            if !content.starts_with("data:")
-                && (content.starts_with('/') || content.contains(":\\"))
-            {
+            let image_path = content_type == "image" && std::path::Path::new(content).is_absolute();
+            let file_paths = content_type != "image" && !content.is_empty()
+                && content.lines().all(|line| std::path::Path::new(line).is_absolute());
+            if image_path || file_paths {
                 if content_type == "image" {
                     // For image type with local path, read pixels for better compatibility with chat apps
                     let bytes = std::fs::read(content).map_err(AppError::from)?;
                     let (primary_hash, secondary_hash, visual_hash) =
-                        copy_image_bytes_to_clipboard(bytes, current_time, panel_paste)?;
+                        copy_image_bytes_to_clipboard(bytes, current_time, panel_paste, None)?;
                     if panel_paste.is_none() {
                         record_image_copy(primary_hash, secondary_hash, visual_hash);
                     }
@@ -850,7 +866,7 @@ async fn copy_content_to_system_clipboard(
                             content.lines().map(str::to_string).collect(),
                             guard,
                         )
-                        .map_err(AppError::from)?;
+                        .map_err(AppError::Validation)?;
                     }
 
                     #[cfg(not(target_os = "windows"))]
@@ -876,7 +892,7 @@ async fn copy_content_to_system_clipboard(
                     .map_err(|e| AppError::Internal(format!("Base64 解码失败: {}", e)))?;
 
                 let (primary_hash, secondary_hash, visual_hash) =
-                    copy_image_bytes_to_clipboard(bytes, current_time, panel_paste)?;
+                    copy_image_bytes_to_clipboard(bytes, current_time, panel_paste, None)?;
                 if panel_paste.is_none() {
                     record_image_copy(primary_hash, secondary_hash, visual_hash);
                 }
@@ -935,24 +951,19 @@ async fn copy_content_to_system_clipboard(
 
                         if let Some(bytes) = rich_image_bytes {
                             let (primary_hash, secondary_hash, visual_hash) =
-                                copy_image_bytes_to_clipboard(bytes, current_time, panel_paste)?;
+                                copy_image_bytes_to_clipboard(bytes, current_time, panel_paste,
+                                    Some((content, &cf_html, &preserved_named_formats)))?;
                             if panel_paste.is_none() {
                                 record_image_copy(primary_hash, secondary_hash, visual_hash);
                             }
-                            unsafe {
-                                crate::infrastructure::windows_api::win_clipboard::append_clipboard_text_and_html(content, &cf_html, guard)
-                                    .map_err(AppError::from)?;
-                                crate::infrastructure::windows_api::win_clipboard::append_named_clipboard_formats(&preserved_named_formats, guard)
-                                    .map_err(AppError::from)?;
-                            }
                         } else {
                             unsafe {
-                                crate::infrastructure::windows_api::win_clipboard::set_clipboard_text_and_html(content, &cf_html, guard)
-                                .map_err(AppError::from)?;
-                                crate::infrastructure::windows_api::win_clipboard::append_named_clipboard_formats(&preserved_named_formats, guard)
-                                .map_err(AppError::from)?;
+                                crate::infrastructure::windows_api::win_clipboard::set_clipboard_text_and_html(
+                                    content, &cf_html, &preserved_named_formats, guard,
+                                ).map_err(AppError::Validation)?;
                             }
                         }
+
                     }
                 } else {
                     copy_text_with_retry(content, panel_paste).await?;
@@ -1110,7 +1121,10 @@ fn should_attach_png_clipboard_format(is_animated: bool) -> bool {
 
 fn copy_image_bytes_to_clipboard(
     bytes: Vec<u8>, current_time: u64, panel_paste: Option<&PanelPaste>,
+    text: Option<(&str, &str, &[crate::infrastructure::windows_api::win_clipboard::NamedClipboardFormat])>,
 ) -> AppResult<(u64, u64, u64)> {
+    #[cfg(not(windows))]
+    let _ = text;
     let is_animated = is_animated_clipboard_image_bytes(&bytes);
 
     let (width, height, raw_bytes) = {
@@ -1175,9 +1189,10 @@ fn copy_image_bytes_to_clipboard(
             },
             if is_animated { Some(&bytes) } else { None },
             png_payload,
+            text,
             panel_paste.map(|paste| paste as &dyn crate::infrastructure::windows_api::win_clipboard::ClipboardWrite),
         )
-        .map_err(AppError::from)?
+        .map_err(AppError::Validation)?
     };
 
     #[cfg(not(target_os = "windows"))]
@@ -1251,6 +1266,8 @@ async fn perform_paste_action(
     html_content: Option<&str>,
     move_to_top: Option<bool>,
     panel_paste: Option<&PanelPaste>,
+    delete_version: Option<&(i64, i64, String, i64)>,
+    session_version: Option<&crate::domain::models::ClipboardEntry>,
 ) -> AppResult<()> {
     println!(
         "[DEBUG] perform_paste_action: pinned={}",
@@ -1308,7 +1325,7 @@ async fn perform_paste_action(
     }
 
     // Handle post-paste actions
-    handle_post_paste_actions(core, state, id, delete_after_use, move_to_top)?;
+    handle_post_paste_actions(core, state, id, delete_after_use, move_to_top, delete_version, session_version)?;
 
     // Play sound if enabled
     play_paste_sound_if_enabled(core);
@@ -1431,59 +1448,17 @@ fn send_paste_keystroke_guarded(
             VK_INSERT, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_V,
         };
 
-        // 1. Ensure all modifiers are released (including SHIFT, WIN, ALT, CTRL)
-        let release_modifiers = [
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_LWIN,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        ..Default::default()
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_RWIN,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        ..Default::default()
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_MENU,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        ..Default::default()
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_SHIFT,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        ..Default::default()
-                    },
-                },
-            },
-            INPUT {
-                r#type: INPUT_KEYBOARD,
-                Anonymous: INPUT_0 {
-                    ki: KEYBDINPUT {
-                        wVk: VK_CONTROL,
-                        dwFlags: KEYEVENTF_KEYUP,
-                        ..Default::default()
-                    },
-                },
-            },
-        ];
+        use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        // Do not synthesize releases for keys the user still holds.
+        let modifiers = [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN];
+        for delay in [0, 15, 30, 45] {
+            if delay > 0 { std::thread::sleep(std::time::Duration::from_millis(delay)); }
+            if let Some(destination) = destination { destination.validate_input()?; }
+            if !modifiers.iter().any(|key| GetAsyncKeyState(i32::from(key.0)) < 0) { break; }
+            if delay == 45 {
+                return Err(AppError::Validation("请松开 Ctrl、Shift、Alt 或 Windows 键，再重试粘贴。".into()));
+            }
+        }
         let send = |inputs: &[INPUT], pending: &mut Vec<PasteKey>| {
             if let Some(destination) = destination {
                 destination.validate_input()?;
@@ -1512,18 +1487,16 @@ fn send_paste_keystroke_guarded(
                     ..Default::default()
                 } },
             };
-            let mut inputs = release_modifiers.to_vec();
-            inputs.extend([
+            let inputs = [
                 scan(modifier, Default::default()), scan(key, key_flags),
                 scan(key, key_flags | KEYEVENTF_KEYUP), scan(modifier, KEYEVENTF_KEYUP),
-            ]);
+            ];
             let result = send(&inputs, &mut pending_keys);
             if !pending_keys.is_empty() {
                 let _ = send_paste_inputs(&paste_key_cleanup_inputs(&pending_keys), &mut Vec::new());
             }
             return result;
         }
-        send(&release_modifiers, &mut pending_keys)?;
         if destination.is_none() {
             std::thread::sleep(std::time::Duration::from_millis(50));
         }
@@ -1906,38 +1879,42 @@ fn send_linux_paste_keystroke(method: &str) -> AppResult<()> {
     )))
 }
 
-fn handle_post_paste_actions(
+pub(crate) fn handle_post_paste_actions(
     core: &crate::Core,
     state: &DbState,
     id: i64,
     delete_after_use: bool,
     move_to_top: Option<bool>,
+    delete_version: Option<&(i64, i64, String, i64)>,
+    session_version: Option<&crate::domain::models::ClipboardEntry>,
 ) -> AppResult<()> {
-    let mut actual_delete = delete_after_use;
-    if actual_delete && id > 0 {
-        if let Ok(Some(entry)) = state.repo.get_entry_by_id(id) {
-            if entry.is_pinned || !entry.tags.is_empty() {
-                actual_delete = false;
+    if delete_after_use && id < 0 {
+        if let (Some(version), Ok(mut items)) = (session_version, core.session.0.lock()) {
+            if let Some(index) = items.iter().position(|entry| entry.id == id
+                && entry == version && !entry.is_pinned && entry.tags.is_empty())
+            {
+                items.remove(index);
+                crate::services::clipboard::invalidate_capture_dedup();
+                core.host.publish(crate::Event::ClipboardRemoved(id));
+            }
+        }
+        return Ok(());
+    }
+    if delete_after_use && id > 0 {
+        if let (Some(version), Ok(data_dir)) = (delete_version, core.data_dir.0.lock()) {
+            match state.repo.delete_after_paste(id, version, &data_dir) {
+                Ok(true) => {
+                    crate::services::clipboard::invalidate_capture_dedup();
+                    core.host.publish(crate::Event::ClipboardRemoved(id));
+                    core.host.publish(crate::Event::SyncRequested);
+                    return Ok(());
+                }
+                Ok(false) => {}
+                Err(_) => eprintln!("Post-paste deletion was skipped because the row could not be verified."),
             }
         }
     }
-
-    if actual_delete {
-        // Handle session items cleanup
-        if id < 0 {
-            let session = &core.session;
-            let mut session_items = session.0.lock().unwrap();
-            session_items.retain(|item| item.id != id);
-        }
-
-        // Cleanup file if needed
-        let app_data = &core.data_dir;
-        let data_dir = app_data.0.lock().unwrap();
-
-        if state.repo.delete(id, Some(&data_dir)).is_ok() {
-            core.host.publish(crate::Event::ClipboardRemoved(id));
-        }
-    } else if id > 0 {
+    if id > 0 {
         let _ = state.repo.increment_use_count(id);
 
         let should_move_to_top = match move_to_top {

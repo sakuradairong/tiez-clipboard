@@ -121,6 +121,10 @@ impl Drop for OpenClipboardGuard {
     }
 }
 
+pub(crate) fn readable_now() -> bool {
+    unsafe { OpenClipboardGuard::read().is_some() }
+}
+
 struct LockedClipboardBuffer {
     handle: HGLOBAL,
     bytes: *const u8,
@@ -159,7 +163,8 @@ fn image_dimensions_allowed(width: usize, height: usize) -> bool {
 
 fn named_image(name: &str) -> bool {
     matches!(name.to_ascii_lowercase().as_str(),
-        "png" | "image/png" | "jfif" | "jpeg" | "image/jpeg" | "gif" | "image/gif" | "webp" | "image/webp")
+        "png" | "image/png" | "jfif" | "jpeg" | "image/jpeg" | "gif" | "image/gif"
+            | "animated gif" | "graphics interchange format" | "webp" | "image/webp")
 }
 
 fn named_data_allowed(name: &str, bytes: &[u8]) -> bool {
@@ -208,10 +213,6 @@ impl Drop for ClipboardBuffer {
             let _ = unsafe { GlobalFree(Some(self.0)) };
         }
     }
-}
-
-unsafe fn set_named_clipboard_format_bytes(format_id: u32, data: &[u8]) -> Result<(), String> {
-    ClipboardBuffer::new(data, false)?.publish(format_id)
 }
 
 struct DibLayout {
@@ -384,56 +385,92 @@ pub(crate) trait ClipboardWrite: Sync {
     fn written(&self, sequence: u32);
 }
 
-unsafe fn write_clipboard<T>(
+type ClipboardFormats = Vec<(u32, ClipboardBuffer)>;
+
+struct TemporaryClipboardOwner(HWND);
+
+impl TemporaryClipboardOwner {
+    unsafe fn new() -> Result<Self, String> {
+        use windows::core::w;
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, HWND_MESSAGE};
+        CreateWindowExW(Default::default(), w!("STATIC"), w!(""), Default::default(),
+            0, 0, 0, 0, Some(HWND_MESSAGE), None, None, None)
+            .map(Self).map_err(|_| "无法建立剪贴板写入窗口。".into())
+    }
+}
+
+impl Drop for TemporaryClipboardOwner {
+    fn drop(&mut self) {
+        let _ = unsafe { windows::Win32::UI::WindowsAndMessaging::DestroyWindow(self.0) };
+    }
+}
+
+unsafe fn write_clipboard(
     guard: Option<&dyn ClipboardWrite>,
-    write: impl FnOnce() -> Result<T, String>,
-) -> Result<T, String> {
-    OpenClipboard(guard.map(ClipboardWrite::owner)).map_err(|e| e.to_string())?;
-    let result = (|| {
-        if let Some(guard) = guard {
-            guard.check()?;
+    formats: ClipboardFormats,
+    animation: Option<PendingAnimation>,
+) -> Result<Option<String>, String> {
+    let fallback_owner = if guard.is_none() { Some(TemporaryClipboardOwner::new()?) } else { None };
+    let owner = guard.map(ClipboardWrite::owner).or_else(|| fallback_owner.as_ref().map(|owner| owner.0));
+    let mut opened = false;
+    for delay in [0, 8, 16, 32] {
+        if delay > 0 { std::thread::sleep(std::time::Duration::from_millis(delay)); }
+        if let Some(guard) = guard { guard.check()?; }
+        if OpenClipboard(owner).is_ok() {
+            opened = true;
+            break;
         }
-        write()
+    }
+    if !opened { return Err("系统剪贴板正被占用，请稍后重试。".into()); }
+    let mut animation = animation;
+    let result = (|| {
+        if let Some(guard) = guard { guard.check()?; }
+        EmptyClipboard().map_err(|_| "无法清空系统剪贴板。".to_string())?;
+        for (format, payload) in formats {
+            payload.publish(format).map_err(|_| "系统剪贴板只写入了部分格式，请重新复制或粘贴。".to_string())?;
+            if format == CF_HDROP {
+                if let Some(file) = animation.as_mut() { file.published = true; }
+            }
+        }
+        Ok::<(), String>(())
     })();
-    let closed = CloseClipboard().map_err(|e| e.to_string());
-    let result = result?;
-    closed?;
+    let closed = CloseClipboard();
+    let sequence = get_clipboard_sequence_number();
+    let path = animation.as_mut().filter(|file| file.published).and_then(|file| file.keep(sequence));
+    result?;
+    closed.map_err(|_| "剪贴板格式已写入，但无法确认关闭，请重试。".to_string())?;
     if let Some(guard) = guard {
         use windows::Win32::System::DataExchange::GetClipboardOwner;
-
-        // Closing can publish synthesized formats (for example, text variants).
-        // Use the committed sequence, but reject a clipboard replaced after close.
-        let sequence = get_clipboard_sequence_number();
-        if sequence == 0
-            || GetClipboardOwner().ok() != Some(guard.owner())
+        if sequence == 0 || GetClipboardOwner().ok() != Some(guard.owner())
             || get_clipboard_sequence_number() != sequence
         {
             return Err("系统剪贴板已变化，未继续粘贴。".into());
         }
         guard.written(sequence);
     }
-    Ok(result)
+    Ok(path)
 }
 
-/// Set files to Windows clipboard (CF_HDROP).
-pub(crate) unsafe fn set_clipboard_files(
-    paths: Vec<String>, guard: Option<&dyn ClipboardWrite>,
-) -> Result<(), String> {
-    // DROPFILES header, followed by a double-null-terminated UTF-16 path list.
+unsafe fn files_payload(paths: impl IntoIterator<Item = String>) -> Result<ClipboardBuffer, String> {
     let mut buffer = vec![0; 20];
     buffer[0] = 20; // pFiles
     buffer[16] = 1; // fWide
     for path in paths {
+        if path.is_empty() || path.contains('\0') { return Err("剪贴板文件路径无效。".into()); }
         for unit in path.encode_utf16().chain(Some(0)) {
             buffer.extend(unit.to_le_bytes());
         }
     }
+    if buffer.len() == 20 { return Err("剪贴板没有可用的文件路径。".into()); }
     buffer.extend([0, 0]);
-    let payload = ClipboardBuffer::new(&buffer, false)?;
-    write_clipboard(guard, || {
-        EmptyClipboard().map_err(|e| e.to_string())?;
-        payload.publish(CF_HDROP)
-    })
+    ClipboardBuffer::new(&buffer, false)
+}
+
+pub(crate) unsafe fn set_clipboard_files(
+    paths: Vec<String>, guard: Option<&dyn ClipboardWrite>,
+) -> Result<(), String> {
+    let formats = vec![(CF_HDROP, files_payload(paths)?)];
+    write_clipboard(guard, formats, None).map(drop)
 }
 
 pub fn get_clipboard_sequence_number() -> u32 {
@@ -489,212 +526,135 @@ pub unsafe fn get_named_clipboard_formats(
     formats
 }
 
-unsafe fn set_clipboard_text_and_html_inner(
-    text: &str,
-    cf_html: Option<&str>,
-    clear_existing: bool,
-    guard: Option<&dyn ClipboardWrite>,
+unsafe fn named_payload(
+    formats: &mut ClipboardFormats, name: &str, bytes: &[u8], nul: bool,
 ) -> Result<(), String> {
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
+    let name: Vec<u16> = name.encode_utf16().chain(Some(0)).collect();
+    let id = RegisterClipboardFormatW(windows::core::PCWSTR(name.as_ptr()));
+    if id == 0 { return Err("无法注册要写入的剪贴板格式。".into()); }
+    if !formats.iter().any(|(format, _)| *format == id) {
+        formats.push((id, ClipboardBuffer::new(bytes, nul)?));
+    }
+    Ok(())
+}
 
-    let wide: Vec<_> = text.encode_utf16().chain(Some(0)).collect();
-    let text_bytes = std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2);
-    let text_payload = ClipboardBuffer::new(text_bytes, false)?;
-    let html_payload = if let Some(html) = cf_html {
-        let format = RegisterClipboardFormatW(windows::core::w!("HTML Format"));
-        if format == 0 {
-            return Err("RegisterClipboardFormatW failed".to_string());
+unsafe fn add_text(
+    formats: &mut ClipboardFormats, text: &str, html: Option<(&str, &[NamedClipboardFormat])>,
+) -> Result<(), String> {
+    let unicode: Vec<_> = text.encode_utf16().chain(Some(0)).flat_map(u16::to_le_bytes).collect();
+    formats.push((CF_UNICODETEXT, ClipboardBuffer::new(&unicode, false)?));
+    if let Some((html, preserved)) = html {
+        named_payload(formats, "HTML Format", html.as_bytes(), true)?;
+        for format in preserved {
+            if !format.data.is_empty() && !format.name.contains('\0') {
+                named_payload(formats, &format.name, &format.data, false)?;
+            }
         }
-        Some((format, ClipboardBuffer::new(html.as_bytes(), true)?))
-    } else {
-        None
-    };
-    write_clipboard(guard, || {
-        if clear_existing {
-            EmptyClipboard().map_err(|e| e.to_string())?;
-        }
-        text_payload.publish(CF_UNICODETEXT)?;
-        if let Some((format, html)) = html_payload {
-            html.publish(format)?;
-        }
-        Ok(())
-    })
+    }
+    Ok(())
 }
 
 pub(crate) unsafe fn set_clipboard_text(text: &str, guard: &dyn ClipboardWrite) -> Result<(), String> {
-    set_clipboard_text_and_html_inner(text, None, true, Some(guard))
+    let mut formats = Vec::new();
+    add_text(&mut formats, text, None)?;
+    write_clipboard(Some(guard), formats, None).map(drop)
 }
 
-/// Set Unicode text and CF_HTML, replacing existing clipboard formats.
 pub(crate) unsafe fn set_clipboard_text_and_html(
-    text: &str, cf_html: &str, guard: Option<&dyn ClipboardWrite>,
+    text: &str, html: &str, named: &[NamedClipboardFormat], guard: Option<&dyn ClipboardWrite>,
 ) -> Result<(), String> {
-    set_clipboard_text_and_html_inner(text, Some(cf_html), true, guard)
+    let mut formats = Vec::new();
+    add_text(&mut formats, text, Some((html, named)))?;
+    write_clipboard(guard, formats, None).map(drop)
 }
 
-/// Append/override Unicode text and CF_HTML while keeping existing non-text formats (e.g. image/DIB).
-pub(crate) unsafe fn append_clipboard_text_and_html(
-    text: &str, cf_html: &str, guard: Option<&dyn ClipboardWrite>,
-) -> Result<(), String> {
-    set_clipboard_text_and_html_inner(text, Some(cf_html), false, guard)
-}
-
-/// Append registered clipboard formats while keeping existing data intact.
-pub(crate) unsafe fn append_named_clipboard_formats(
-    formats: &[NamedClipboardFormat],
-    guard: Option<&dyn ClipboardWrite>,
-) -> Result<(), String> {
-    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
-
-    if formats.is_empty() {
-        return Ok(());
-    }
-
-    write_clipboard(guard, || {
-        for format in formats {
-            if format.name.trim().is_empty() {
-                continue;
-            }
-
-            let name_w: Vec<u16> = format
-                .name
-                .encode_utf16()
-                .chain(std::iter::once(0))
-                .collect();
-            let format_id = RegisterClipboardFormatW(windows::core::PCWSTR(name_w.as_ptr()));
-            if format_id == 0 {
-                continue;
-            }
-
-            set_named_clipboard_format_bytes(format_id, &format.data)?;
-        }
-
-        Ok(())
-    })
-}
-
-/// Set image (DIB) and optionally a raw format (like GIF) to clipboard in one go
 pub unsafe fn set_clipboard_image_and_gif(
-    image: ImageData,
-    raw_format_name: Option<&str>,
-    raw_data: Option<&[u8]>,
+    image: ImageData, raw_format_name: Option<&str>, raw_data: Option<&[u8]>,
 ) -> Result<(), String> {
-    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
-
-    if OpenClipboard(None).is_err() {
-        return Err("Cannot open clipboard".into());
+    let mut formats = vec![(CF_DIB, dib_payload(image)?)];
+    if let Some((name, data)) = raw_format_name.zip(raw_data) {
+        named_payload(&mut formats, name, data, false)?;
     }
-
-    let result = (|| {
-        let _ = EmptyClipboard();
-
-        // 1. Set Raw Format (e.g. "GIF")
-        if let (Some(primary_name), Some(data)) = (raw_format_name, raw_data) {
-            let names = if primary_name == "GIF" {
-                vec![
-                    "GIF",
-                    "Animated GIF",
-                    "gif",
-                    "image/gif",
-                    "Graphics Interchange Format",
-                ]
-            } else {
-                vec![primary_name]
-            };
-
-            for name in names {
-                let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-                let format_id = RegisterClipboardFormatW(windows::core::PCWSTR(name_w.as_ptr()));
-                if format_id != 0 {
-                    if let Ok(h_global) = GlobalAlloc(GHND, data.len()) {
-                        let p_mem = GlobalLock(h_global);
-                        if !p_mem.is_null() {
-                            std::ptr::copy_nonoverlapping(
-                                data.as_ptr(),
-                                p_mem as *mut u8,
-                                data.len(),
-                            );
-                            let _ = GlobalUnlock(h_global);
-                            let _ = SetClipboardData(
-                                format_id,
-                                Some(windows::Win32::Foundation::HANDLE(h_global.0 as _)),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        // 2. Set CF_DIB
-        // DIB data is BITMAPINFOHEADER + Pixel Data (BGRA, bottom-up)
-        let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
-        let pixel_data_size = image.width * image.height * 4;
-        let total_size = header_size + pixel_data_size;
-
-        let h_global = GlobalAlloc(GHND, total_size).map_err(|e| e.to_string())?;
-        let p_mem = GlobalLock(h_global);
-        if p_mem.is_null() {
-            return Err("GlobalLock failed".to_string());
-        }
-
-        let header = BITMAPINFOHEADER {
-            bi_size: header_size as u32,
-            bi_width: image.width as i32,
-            bi_height: image.height as i32, // Top-down if positive in some contexts, but CF_DIB is usually bottom-up
-            bi_planes: 1,
-            bi_bit_count: 32,
-            bi_compression: 0, // BI_RGB
-            bi_size_image: pixel_data_size as u32,
-            bi_x_pels_per_meter: 0,
-            bi_y_pels_per_meter: 0,
-            bi_clr_used: 0,
-            bi_clr_important: 0,
-        };
-
-        // Write header
-        std::ptr::copy_nonoverlapping(
-            &header as *const _ as *const u8,
-            p_mem as *mut u8,
-            header_size,
-        );
-
-        // Write pixel data (Convert RGBA to BGRA and flip vertically for DIB)
-        let p_pixels = p_mem.add(header_size) as *mut u8;
-        for y in 0..image.height {
-            let src_y = image.height - 1 - y; // Flip vertically
-            let src_offset = src_y * image.width * 4;
-            let dst_offset = y * image.width * 4;
-
-            for x in 0..image.width {
-                let s = src_offset + x * 4;
-                let d = dst_offset + x * 4;
-                // RGBA -> BGRA
-                *p_pixels.add(d) = image.bytes[s + 2]; // B
-                *p_pixels.add(d + 1) = image.bytes[s + 1]; // G
-                *p_pixels.add(d + 2) = image.bytes[s]; // R
-                *p_pixels.add(d + 3) = image.bytes[s + 3]; // A
-            }
-        }
-
-        let _ = GlobalUnlock(h_global);
-        if SetClipboardData(
-            CF_DIB,
-            Some(windows::Win32::Foundation::HANDLE(h_global.0 as _)),
-        )
-        .is_err()
-        {
-            return Err("SetClipboardData (CF_DIB) failed".to_string());
-        }
-
-        Ok(())
-    })();
-
-    let _ = CloseClipboard();
-    result
+    write_clipboard(None, formats, None).map(drop)
 }
 
-/// Local sniff for animated WebP so this Win32 module does not depend on the
-/// clipboard service. Matches VP8X animation bit / ANIM / ANMF; rejects VP8/VP8L.
+struct PendingAnimation {
+    root: std::path::PathBuf,
+    path: std::path::PathBuf,
+    published: bool,
+}
+
+struct PublishedAnimation {
+    root: std::path::PathBuf,
+    path: std::path::PathBuf,
+    sequence: u32,
+    replaced_at: Option<std::time::Instant>,
+}
+
+static ANIMATIONS: std::sync::Mutex<Vec<PublishedAnimation>> = std::sync::Mutex::new(Vec::new());
+
+pub(crate) fn retire_animations(sequence: u32) {
+    let Ok(mut files) = ANIMATIONS.lock() else { return; };
+    let now = std::time::Instant::now();
+    files.retain_mut(|file| {
+        if sequence == 0 || sequence == file.sequence { return true; }
+        let replaced = *file.replaced_at.get_or_insert(now);
+        if now.duration_since(replaced) < std::time::Duration::from_secs(120) { return true; }
+        matches!(crate::managed_file::remove(&file.root, &file.path),
+            Err(err) if err.kind() != std::io::ErrorKind::NotFound)
+    });
+}
+
+impl PendingAnimation {
+    fn new(bytes: &[u8], extension: &str) -> Result<Self, String> {
+        let parent = crate::managed_file::directory(&std::env::temp_dir()).map_err(|err| err.to_string())?;
+        let root = parent.join("tiez-clipboard-animations");
+        match std::fs::create_dir(&root) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(err) => return Err(err.to_string()),
+        }
+        let root = crate::managed_file::directory(&root).map_err(|err| err.to_string())?;
+        let path = root.join(format!("{}.{extension}", uuid::Uuid::new_v4()));
+        let mut file = std::fs::File::create_new(&path).map_err(|err| err.to_string())?;
+        let pending = Self { root, path, published: false };
+        use std::io::Write;
+        let written = file.write_all(bytes);
+        drop(file);
+        written.map_err(|err| err.to_string())?;
+        Ok(pending)
+    }
+
+    fn keep(&self, sequence: u32) -> Option<String> {
+        let path = self.path.to_str()?.to_owned();
+        if let Ok(mut files) = ANIMATIONS.lock() {
+            files.push(PublishedAnimation {
+                root: self.root.clone(), path: self.path.clone(), sequence,
+                replaced_at: None,
+            });
+        }
+        static REAPER: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        REAPER.get_or_init(|| {
+            if std::thread::Builder::new().name("tiez-clipboard-animation-cleanup".into()).spawn(|| loop {
+                std::thread::sleep(std::time::Duration::from_secs(30));
+                retire_animations(get_clipboard_sequence_number());
+            }).is_err() {
+                eprintln!("Could not start clipboard animation cleanup.");
+            }
+        });
+        Some(path)
+    }
+}
+
+impl Drop for PendingAnimation {
+    fn drop(&mut self) {
+        if !self.published {
+            let _ = crate::managed_file::remove(&self.root, &self.path);
+        }
+    }
+}
+
 fn is_animated_webp_clipboard_bytes(data: &[u8]) -> bool {
     if data.len() < 12 || !data.starts_with(b"RIFF") || data[8..12] != *b"WEBP" {
         return false;
@@ -732,200 +692,71 @@ fn is_animated_webp_clipboard_bytes(data: &[u8]) -> bool {
 /// would otherwise paste a static frame instead of the animation.
 pub(crate) unsafe fn set_clipboard_image_with_formats(
     image: ImageData,
-    gif_data: Option<&[u8]>,
-    png_data: Option<&[u8]>,
+    animated: Option<&[u8]>,
+    png: Option<&[u8]>,
+    text: Option<(&str, &str, &[NamedClipboardFormat])>,
     guard: Option<&dyn ClipboardWrite>,
 ) -> Result<Option<String>, String> {
-    use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
-
-    let animated_kind = gif_data.and_then(|bytes| {
-        if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
-            Some("gif")
-        } else if is_animated_webp_clipboard_bytes(bytes) {
-            Some("webp")
-        } else {
-            None
+    if let Some(guard) = guard { guard.check()?; }
+    retire_animations(get_clipboard_sequence_number());
+    let mut formats = Vec::new();
+    let animation = if let Some(bytes) = animated {
+        let (extension, names): (&str, &[&str]) =
+            if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+                ("gif", &["GIF", "Animated GIF", "image/gif", "Graphics Interchange Format"])
+            } else if is_animated_webp_clipboard_bytes(bytes) {
+                ("webp", &["image/webp", "WebP"])
+            } else {
+                return Err("动图格式无效。".into());
+            };
+        for name in names {
+            named_payload(&mut formats, name, bytes, false)?;
         }
-    });
-
-    // Create temp file first (before opening clipboard)
-    let gif_temp_path: Option<String> = if let (Some(animated_bytes), Some(ext)) =
-        (gif_data, animated_kind)
-    {
-        let temp_dir = std::env::temp_dir();
-        let filename = format!(
-            "TieZ_Clip_{}.{}",
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .unwrap_or_default()
-                .as_millis(),
-            ext
-        );
-        let path = temp_dir.join(filename);
-        if std::fs::write(&path, animated_bytes).is_ok() {
-            path.to_str().map(|s| s.to_string())
-        } else {
-            None
-        }
+        Some(PendingAnimation::new(bytes, extension)?)
     } else {
         None
     };
+    if let Some(png) = png {
+        named_payload(&mut formats, "PNG", png, false)?;
+        named_payload(&mut formats, "image/png", png, false)?;
+    }
+    if let Some((text, html, named)) = text {
+        add_text(&mut formats, text, Some((html, named)))?;
+    }
+    formats.push((CF_DIB, dib_payload(image)?));
+    if let Some(file) = &animation {
+        let path = file.path.to_str().ok_or_else(|| "动图临时文件路径无效。".to_string())?;
+        formats.push((CF_HDROP, files_payload([path.to_owned()])?));
+    }
+    write_clipboard(guard, formats, animation)
+}
 
-    write_clipboard(guard, || {
-        EmptyClipboard().map_err(|e| e.to_string())?;
-
-        // 1. Set CF_HDROP for animated GIF/WebP (WeChat/QQ need a file path)
-        if let Some(ref path) = gif_temp_path {
-            let mut buffer: Vec<u16> = Vec::new();
-            buffer.extend(path.encode_utf16());
-            buffer.push(0);
-            buffer.push(0); // Double null terminator
-
-            let dropfiles_size = 20;
-            let buffer_size = buffer.len() * 2;
-            let total_size = dropfiles_size + buffer_size;
-
-            if let Ok(h_global) = GlobalAlloc(GHND, total_size) {
-                let p_mem = GlobalLock(h_global);
-                if !p_mem.is_null() {
-                    // Write DROPFILES struct
-                    *(p_mem as *mut u32) = 20; // pFiles offset
-                    *(p_mem.add(16) as *mut i32) = 1; // fWide = true
-
-                    // Write file path
-                    let p_files = p_mem.add(20) as *mut u16;
-                    std::ptr::copy_nonoverlapping(buffer.as_ptr(), p_files, buffer.len());
-
-                    let _ = GlobalUnlock(h_global);
-                    let _ = SetClipboardData(
-                        CF_HDROP,
-                        Some(windows::Win32::Foundation::HANDLE(h_global.0 as _)),
-                    );
-                }
-            }
+unsafe fn dib_payload(image: ImageData) -> Result<ClipboardBuffer, String> {
+    if !image_dimensions_allowed(image.width, image.height)
+        || image.bytes.len() != image.width * image.height * 4
+    {
+        return Err("图片尺寸超出剪贴板预算。".into());
+    }
+    let header = BITMAPINFOHEADER {
+        bi_size: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+        bi_width: image.width as i32,
+        bi_height: image.height as i32,
+        bi_planes: 1,
+        bi_bit_count: 32,
+        bi_compression: 0,
+        bi_size_image: image.bytes.len() as u32,
+        bi_x_pels_per_meter: 0,
+        bi_y_pels_per_meter: 0,
+        bi_clr_used: 0,
+        bi_clr_important: 0,
+    };
+    let header = std::slice::from_raw_parts(std::ptr::from_ref(&header).cast::<u8>(), header.bi_size as usize);
+    let mut dib = Vec::with_capacity(header.len() + image.bytes.len());
+    dib.extend_from_slice(header);
+    for row in image.bytes.chunks_exact(image.width * 4).rev() {
+        for pixel in row.chunks_exact(4) {
+            dib.extend([pixel[2], pixel[1], pixel[0], pixel[3]]);
         }
-
-        // 2. Set animated GIF/WebP formats only when the payload kind is known
-        if let (Some(animated_bytes), Some(kind)) = (gif_data, animated_kind) {
-            let format_names: &[&str] = match kind {
-                "webp" => &["image/webp", "WebP", "webp"],
-                "gif" => &[
-                    "GIF",
-                    "Animated GIF",
-                    "gif",
-                    "image/gif",
-                    "Graphics Interchange Format",
-                ],
-                _ => &[],
-            };
-
-            for name in format_names {
-                let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-                let format_id = RegisterClipboardFormatW(windows::core::PCWSTR(name_w.as_ptr()));
-                if format_id != 0 {
-                    if let Ok(h_global) = GlobalAlloc(GHND, animated_bytes.len()) {
-                        let p_mem = GlobalLock(h_global);
-                        if !p_mem.is_null() {
-                            std::ptr::copy_nonoverlapping(
-                                animated_bytes.as_ptr(),
-                                p_mem as *mut u8,
-                                animated_bytes.len(),
-                            );
-                            let _ = GlobalUnlock(h_global);
-                            let _ = SetClipboardData(
-                                format_id,
-                                Some(windows::Win32::Foundation::HANDLE(h_global.0 as _)),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        // 3. Set PNG format (if available) - many apps prefer PNG over DIB
-        if let Some(png_bytes) = png_data {
-            let png_format_names = ["PNG", "image/png"];
-
-            for name in png_format_names {
-                let name_w: Vec<u16> = name.encode_utf16().chain(std::iter::once(0)).collect();
-                let format_id = RegisterClipboardFormatW(windows::core::PCWSTR(name_w.as_ptr()));
-                if format_id != 0 {
-                    if let Ok(h_global) = GlobalAlloc(GHND, png_bytes.len()) {
-                        let p_mem = GlobalLock(h_global);
-                        if !p_mem.is_null() {
-                            std::ptr::copy_nonoverlapping(
-                                png_bytes.as_ptr(),
-                                p_mem as *mut u8,
-                                png_bytes.len(),
-                            );
-                            let _ = GlobalUnlock(h_global);
-                            let _ = SetClipboardData(
-                                format_id,
-                                Some(windows::Win32::Foundation::HANDLE(h_global.0 as _)),
-                            );
-                        }
-                    }
-                }
-            }
-        }
-
-        // 4. Set CF_DIB (universal fallback)
-        let header_size = std::mem::size_of::<BITMAPINFOHEADER>();
-        let pixel_data_size = image.width * image.height * 4;
-        let total_size = header_size + pixel_data_size;
-
-        let h_global = GlobalAlloc(GHND, total_size).map_err(|e| e.to_string())?;
-        let p_mem = GlobalLock(h_global);
-        if p_mem.is_null() {
-            return Err("GlobalLock failed".to_string());
-        }
-
-        let header = BITMAPINFOHEADER {
-            bi_size: header_size as u32,
-            bi_width: image.width as i32,
-            bi_height: image.height as i32,
-            bi_planes: 1,
-            bi_bit_count: 32,
-            bi_compression: 0,
-            bi_size_image: pixel_data_size as u32,
-            bi_x_pels_per_meter: 0,
-            bi_y_pels_per_meter: 0,
-            bi_clr_used: 0,
-            bi_clr_important: 0,
-        };
-
-        std::ptr::copy_nonoverlapping(
-            &header as *const _ as *const u8,
-            p_mem as *mut u8,
-            header_size,
-        );
-
-        let p_pixels = p_mem.add(header_size) as *mut u8;
-        for y in 0..image.height {
-            let src_y = image.height - 1 - y;
-            let src_offset = src_y * image.width * 4;
-            let dst_offset = y * image.width * 4;
-
-            for x in 0..image.width {
-                let s = src_offset + x * 4;
-                let d = dst_offset + x * 4;
-                *p_pixels.add(d) = image.bytes[s + 2];
-                *p_pixels.add(d + 1) = image.bytes[s + 1];
-                *p_pixels.add(d + 2) = image.bytes[s];
-                *p_pixels.add(d + 3) = image.bytes[s + 3];
-            }
-        }
-
-        let _ = GlobalUnlock(h_global);
-        if SetClipboardData(
-            CF_DIB,
-            Some(windows::Win32::Foundation::HANDLE(h_global.0 as _)),
-        )
-        .is_err()
-        {
-            return Err("SetClipboardData (CF_DIB) failed".to_string());
-        }
-
-        Ok(gif_temp_path.clone())
-    })
+    }
+    ClipboardBuffer::new(&dib, false)
 }
