@@ -103,10 +103,6 @@ pub enum OpReply {
     Ext(crate::extensions::Reply),
 }
 
-fn err_string(e: &tiez_core::error::AppError) -> String {
-    format!("{e:?}")
-}
-
 fn save_preference(core: &Core, key: String, value: String) -> Result<(), String> {
     if key == "app.deduplicate" {
         tiez_core::services::settings::set_deduplication(&core.settings, &core.db, value == "true").map_err(|e| e.to_string())
@@ -264,7 +260,7 @@ fn handle(
                     offset,
                     db_rows: 0,
                     epoch,
-                    error: Some(err_string(&e)),
+                    error: Some(e.to_string()),
                 },
             }
         }
@@ -276,39 +272,39 @@ fn handle(
                     term,
                     tag_only,
                     epoch,
-                    error: Some(err_string(&e)),
+                    error: Some(e.to_string()),
                 },
             }
         }
         OpRequest::TagItems { tag, epoch } => {
             match tiez_core::services::history::get_tag_items(&core.db, tag.clone()) {
                 Ok(entries) => OpReply::TagItemsDone { tag, entries, epoch, error: None },
-                Err(e) => OpReply::TagItemsDone { tag, entries: Vec::new(), epoch, error: Some(err_string(&e)) },
+                Err(e) => OpReply::TagItemsDone { tag, entries: Vec::new(), epoch, error: Some(e.to_string()) },
             }
         }
         OpRequest::Content { id } => match core.content(id) {
             Ok(text) => OpReply::ContentDone { id, text, error: None },
-            Err(e) => OpReply::ContentDone { id, text: String::new(), error: Some(err_string(&e)) },
+            Err(e) => OpReply::ContentDone { id, text: String::new(), error: Some(e.to_string()) },
         },
         OpRequest::Pin { id, pinned } => match core.pin(id, pinned) {
             Ok(new_id) => OpReply::PinDone { old_id: id, new_id, pinned, error: None },
-            Err(e) => OpReply::PinDone { old_id: id, new_id: id, pinned, error: Some(err_string(&e)) },
+            Err(e) => OpReply::PinDone { old_id: id, new_id: id, pinned, error: Some(e.to_string()) },
         },
         OpRequest::SetTags { id, tags } => match core.set_tags(id, tags.clone()) {
             Ok(new_id) => OpReply::TagsDone { old_id: id, new_id, tags, error: None },
-            Err(e) => OpReply::TagsDone { old_id: id, new_id: id, tags, error: Some(err_string(&e)) },
+            Err(e) => OpReply::TagsDone { old_id: id, new_id: id, tags, error: Some(e.to_string()) },
         },
         OpRequest::ReorderPins { orders } => match core.reorder_pins(orders) {
             Ok(()) => OpReply::ReorderDone { error: None },
-            Err(e) => OpReply::ReorderDone { error: Some(err_string(&e)) },
+            Err(e) => OpReply::ReorderDone { error: Some(e.to_string()) },
         },
         OpRequest::Delete { id } => match core.delete(id) {
             Ok(()) => OpReply::Deleted { id, error: None },
-            Err(e) => OpReply::Deleted { id, error: Some(err_string(&e)) },
+            Err(e) => OpReply::Deleted { id, error: Some(e.to_string()) },
         },
         OpRequest::ClearHistory => match core.clear_history() {
             Ok(()) => OpReply::Cleared { error: None },
-            Err(e) => OpReply::Cleared { error: Some(err_string(&e)) },
+            Err(e) => OpReply::Cleared { error: Some(e.to_string()) },
         },
         OpRequest::TagsInfo => {
             tags_info_reply(core)
@@ -361,7 +357,7 @@ fn handle(
             let result = runtime.block_on(core.paste_panel_entry(entry_id, rich, destination));
             match result {
                 Ok(()) => OpReply::PasteDone { entry_id, rich, error: None },
-                Err(e) => OpReply::PasteDone { entry_id, rich, error: Some(err_string(&e)) },
+                Err(e) => OpReply::PasteDone { entry_id, rich, error: Some(e.to_string()) },
             }
         }
         OpRequest::Ext(request) => OpReply::Ext(crate::extensions::perform(core, request, runtime, requeue)),
