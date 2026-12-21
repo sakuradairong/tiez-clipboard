@@ -85,10 +85,10 @@ impl PasteTarget {
             && !unsafe { IsIconic(self.window.handle()).as_bool() }
     }
 
-    /// A handoff is authorized by an explicit panel edit and paste gesture.
-    pub fn restore_from_panel(self, panel: usize) -> bool {
+    /// Restore a captured target while the explicit TieZ interaction still owns focus.
+    pub fn restore_from_owned_window(self, origin: usize) -> bool {
         unsafe {
-            let origin = HWND(panel as _);
+            let origin = HWND(origin as _);
             if !is_own_process_window(origin) || !self.is_live() || GetForegroundWindow() != origin {
                 return false;
             }
@@ -100,6 +100,10 @@ impl PasteTarget {
                 SMTO_ABORTIFHUNG, 100, None);
         }
         self.is_foreground()
+    }
+
+    pub(crate) fn window_handle(self) -> HWND {
+        self.window.handle()
     }
 
     pub fn is_foreground(self) -> bool {

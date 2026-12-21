@@ -1575,12 +1575,13 @@ fn send_paste_keystroke_guarded(
                 send(&inputs_up, &mut pending_keys)?;
             } else if effective_method == "game_mode" {
                 if let Some(text) = content {
-                    std::thread::sleep(std::time::Duration::from_millis(250));
-
-                    if let Some(destination) = destination {
-                        destination.validate(destination.target.is_foreground())?;
-                    }
-                    let target_hwnd = GetForegroundWindow();
+                    let target_hwnd = if let Some(destination) = destination {
+                        destination.validate_input()?;
+                        destination.target.window_handle()
+                    } else {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        GetForegroundWindow()
+                    };
                     let target_thread = GetWindowThreadProcessId(target_hwnd, None);
                     let current_thread = windows::Win32::System::Threading::GetCurrentThreadId();
                     let mut attached = false;

@@ -265,7 +265,7 @@ pub struct PanelModel {
     /// deletion can change offsets, so the next page then reconciles first.
     history_prefix_clean: bool,
     history_changed_during_load: bool,
-    history_anchor: Option<i64>,
+    history_anchor: Option<(i32, i64, i64, i64)>,
     entries_ordered: bool,
     /// Monotonic request counter; replies carry it and stale ones are dropped
     /// so an old page can never wipe newer event-driven upserts.
@@ -796,9 +796,8 @@ impl PanelModel {
             && row.saturating_add(5) >= self.filtered.len() {
             let offset = self.loaded_db_rows;
             self.loaded_db_rows = offset.saturating_add(self.page_size);
-            let anchor = self.entries.iter().rfind(|entry| entry.id > 0)
-                .map(|entry| (i32::from(entry.is_pinned), entry.pinned_order, entry.timestamp, entry.id));
-            self.history_anchor = anchor.map(|(_, _, _, id)| id);
+            let anchor = self.entries.iter().rfind(|entry| entry.id > 0).map(Self::history_key);
+            self.history_anchor = anchor;
             if self.history_prefix_clean && offset > 1 && anchor.is_some() {
                 self.loading = true;
                 self.requested_category = self.category.clone();
@@ -860,6 +859,10 @@ impl PanelModel {
             .then_with(|| b.pinned_order.cmp(&a.pinned_order))
             .then_with(|| b.timestamp.cmp(&a.timestamp))
             .then_with(|| b.id.cmp(&a.id))
+    }
+
+    fn history_key(entry: &ClipboardEntry) -> (i32, i64, i64, i64) {
+        (i32::from(entry.is_pinned), entry.pinned_order, entry.timestamp, entry.id)
     }
 
     fn upsert_entry(&mut self, entry: ClipboardEntry, cx: &mut Context<Self>) {
@@ -971,7 +974,7 @@ impl PanelModel {
                     return;
                 }
                 if offset > 0 {
-                    if entries.first().map(|entry| entry.id) != self.history_anchor {
+                    if entries.first().map(Self::history_key) != self.history_anchor {
                         self.request_list();
                         return;
                     }
@@ -1424,11 +1427,11 @@ impl PanelModel {
         let sequence = tiez_core::infrastructure::windows_api::win_clipboard::get_clipboard_sequence_number();
         self.pasting = true;
         let Some(target) = self.paste_target.filter(|target| {
-            target.is_foreground() || (self.editing_panel && target.restore_from_panel(panel))
+            target.is_foreground() || (self.editing_panel && target.restore_from_owned_window(panel))
         }) else {
             self.pasting = false;
             self.paste_target = None;
-            self.status_hint = Some("目标窗口或输入焦点已改变。请在目标窗口重新唤出面板后粘贴。".into());
+            self.status_hint = Some("无法粘贴，目标窗口或输入焦点已改变。请在目标窗口重新唤出面板。".into());
             cx.notify();
             return;
         };
@@ -1439,7 +1442,7 @@ impl PanelModel {
         );
         if self.ops_tx.send(OpRequest::PasteEntry { entry_id, rich, destination }).is_err() {
             self.pasting = false;
-            self.status_hint = Some("粘贴操作线程已停止。".into());
+            self.status_hint = Some("无法粘贴，操作线程已停止。".into());
             cx.notify();
             return;
         }
