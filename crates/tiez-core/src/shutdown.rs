@@ -2,6 +2,7 @@
 //! cloud/OCR tasks; the host must drain those before calling this method.
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Default)]
@@ -10,16 +11,16 @@ pub(crate) struct WriteLifecycle {
     captures: AtomicUsize,
 }
 
-pub(crate) struct CaptureGuard<'a>(&'a WriteLifecycle);
+pub(crate) struct CaptureGuard(Arc<WriteLifecycle>);
 
-impl Drop for CaptureGuard<'_> {
+impl Drop for CaptureGuard {
     fn drop(&mut self) { self.0.captures.fetch_sub(1, Ordering::SeqCst); }
 }
 
 impl crate::Core {
-    pub(crate) fn begin_capture(&self) -> Option<CaptureGuard<'_>> {
+    pub(crate) fn begin_capture(&self) -> Option<CaptureGuard> {
         self.shutdown.captures.fetch_add(1, Ordering::SeqCst);
-        let guard = CaptureGuard(&self.shutdown);
+        let guard = CaptureGuard(self.shutdown.clone());
         if self.shutdown.closing.load(Ordering::SeqCst) { return None; }
         Some(guard)
     }
