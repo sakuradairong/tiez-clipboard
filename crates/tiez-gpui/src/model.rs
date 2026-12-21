@@ -611,7 +611,8 @@ impl PanelModel {
                 pending.store(false, std::sync::atomic::Ordering::Release);
                 let size = window.viewport_size();
                 let hwnd = win32::HWND(self.shared.hwnd() as *mut _);
-                if win32::logical_client_size(hwnd).is_some_and(|(width, height)| {
+                if (window.scale_factor() - win32::window_dpi_scale(hwnd)).abs() > f32::EPSILON
+                    || win32::logical_client_size(hwnd).is_some_and(|(width, height)| {
                     (width - f32::from(size.width)).abs() > 0.99
                         || (height - f32::from(size.height)).abs() > 0.99
                 }) {
@@ -1430,6 +1431,10 @@ impl PanelModel {
     // ------------------------------------------------------------------
 
     fn input_is_composing(&self, window: &Window, cx: &Context<Self>) -> bool {
+        if self.settings_open {
+            return self.settings_page.as_ref()
+                .is_some_and(|page| page.read(cx).input_is_composing(window, cx));
+        }
         let input = match &self.overlay {
             Overlay::TagEditor { input, .. } | Overlay::TagManager { input, .. } => input,
             _ if self.extensions.lane.is_some() => &self.extensions.draft,
@@ -1548,6 +1553,7 @@ impl PanelModel {
     pub fn paste_selected(&mut self, rich: bool, _window: &mut Window, cx: &mut Context<Self>) {
         if !self.visible || self.desktop.quitting || self.desktop.open || self.extensions.lane.is_some()
             || self.pin_drag_source.is_some() { return; }
+        if self.input.read(cx).value().as_ref() != self.query.as_str() { return; }
         let Some(entry_id) = self.selected_entry_id() else {
             return;
         };

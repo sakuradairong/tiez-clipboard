@@ -400,13 +400,17 @@ pub fn anchored_window_size(anchor: HWND, width: i32, height: i32) -> (i32, i32)
 
 pub fn logical_client_size(hwnd: HWND) -> Option<(f32, f32)> {
     use windows::Win32::Foundation::RECT;
-    use windows::Win32::UI::HiDpi::GetDpiForWindow;
     unsafe {
         let mut rect = RECT::default();
         windows::Win32::UI::WindowsAndMessaging::GetClientRect(hwnd, &mut rect).ok()?;
-        let scale = GetDpiForWindow(hwnd).max(96) as f32 / 96.;
+        let scale = window_dpi_scale(hwnd);
         Some(((rect.right - rect.left) as f32 / scale, (rect.bottom - rect.top) as f32 / scale))
     }
+}
+
+pub fn window_dpi_scale(hwnd: HWND) -> f32 {
+    use windows::Win32::UI::HiDpi::GetDpiForWindow;
+    (unsafe { GetDpiForWindow(hwnd) }).max(96) as f32 / 96.
 }
 
 pub fn hide_panel_window(hwnd: HWND) {
@@ -484,9 +488,7 @@ impl PanelFrame {
 }
 
 fn panel_dpi_pixels(hwnd: HWND, logical: f32) -> i32 {
-    use windows::Win32::UI::HiDpi::GetDpiForWindow;
-    let dpi = unsafe { GetDpiForWindow(hwnd) }.max(96);
-    (logical * dpi as f32 / 96.).round() as i32
+    (logical * window_dpi_scale(hwnd)).round() as i32
 }
 
 fn resize_cursor(hit: u32) -> Option<PCWSTR> {
