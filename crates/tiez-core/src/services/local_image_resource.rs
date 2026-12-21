@@ -18,6 +18,7 @@ pub fn managed_image_roots(data_dir: &Path) -> [PathBuf; 2] {
     ]
 }
 
+#[cfg(test)]
 pub fn clipboard_image_roots(data_dir: &Path) -> Vec<PathBuf> {
     let mut roots = managed_image_roots(data_dir).to_vec();
     // Office and chat applications publish delayed images from temporary caches.
