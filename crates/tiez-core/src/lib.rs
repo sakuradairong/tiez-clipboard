@@ -73,6 +73,8 @@ impl Core {
         let settings = startup::load_settings(&SqliteSettingsRepository::new(conn.clone()));
         let mut core = Self::from_connection(conn, dir, &settings, host);
         core.alignment_completed = services::sensitive_align::spawn_sensitive_alignment(core.db.clone());
+        #[cfg(not(feature = "portable"))]
+        infrastructure::repository::search_index::spawn(&core.db, &core.shutdown);
         Ok(core)
     }
 

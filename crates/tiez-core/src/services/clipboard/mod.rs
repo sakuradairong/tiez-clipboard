@@ -634,7 +634,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
         Bitmap(ImageData),
     }
     let (send, receive) = std::sync::mpsc::sync_channel::<(
-        crate::shutdown::CaptureGuard, Snapshot, ActiveAppInfo, i64, pipeline::CapturePolicy,
+        crate::shutdown::WriteGuard, Snapshot, ActiveAppInfo, i64, pipeline::CapturePolicy,
         Option<String>,
     )>(8);
     let writer = core.clone();

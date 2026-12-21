@@ -413,9 +413,12 @@ pub fn run_migrations(conn: &Connection) -> Result<()> {
         conn.execute("INSERT INTO schema_migrations (version) VALUES (15)", [])?;
     }
 
-    // Store only sort keys. The predicates also cover legacy ciphertext
-    // without a normalized sensitive tag and legacy NULL tag lists.
-    if current_version < 16 {
+    // Keep existing partial indexes and create them on new databases. Doing
+    // this on a populated predecessor requires a synchronous table scan.
+    // Leave version 16 unapplied there so a rollback can still build them.
+    if current_version < 16 && !conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM clipboard_history)", [], |row| row.get::<_, bool>(0)
+    )? {
         conn.execute_batch(&format!(
             "CREATE INDEX IF NOT EXISTS idx_clipboard_history_encrypted
                 ON clipboard_history (timestamp DESC, id DESC) WHERE {ENCRYPTED_HISTORY_CANDIDATE};
