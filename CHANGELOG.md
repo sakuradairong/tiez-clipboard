@@ -17,7 +17,7 @@ The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0
 
 - GPUI 在后台分批建立正文搜索索引，支持中英文子串。短词、敏感条目和索引尚未就绪时沿用原有匹配规则，索引只保存在进程内存中。
 - GPUI 为公开、已入库的本地图片保存有容量上限的卡片缩略图，离开可见范围时停止过期的预览任务。
-- 连续入库时提前在后台尝试 WAL checkpoint，保留 SQLite 原有的自动 checkpoint 和同步等级。
+- 连续入库使用 SQLite 默认自动 WAL checkpoint，保留 NORMAL 同步等级、逐条提交和退出排空。
 - GPUI 粘贴校验唤出时的输入控件和剪贴板序列，搜索后只尝试恢复原窗口。Windows 已读到的剪贴板快照按顺序入库并参加退出排空。历史搜索缩小候选集，稳定分页使用当前页末条继续查询。详见 [第二轮性能报告](docs/gpui-performance-round2-report.md)。
 
 - GPUI 以不激活方式显示普通和钉住面板。点击条目向唤出前的有效外部窗口直贴。点击搜索框或编辑控件后可以使用 IME 和面板快捷键，焦点校验失败时暂停粘贴并提示重新唤出。

@@ -13,7 +13,6 @@ pub mod relocate;
 pub mod services;
 pub mod startup;
 pub mod thumbnail_cache;
-mod wal_checkpoint;
 
 use app_state::{AppDataDir, PasteQueue, SessionHistory, SettingsState};
 use database::{ClipboardEntry, DbState};
@@ -62,7 +61,6 @@ pub struct Core {
     shutdown: Arc<shutdown::WriteLifecycle>,
     alignment_completed: Arc<std::sync::atomic::AtomicBool>,
     thumbnail_cache: bool,
-    checkpoint: Option<Arc<wal_checkpoint::WalCheckpoint>>,
 }
 
 impl Core {
@@ -84,8 +82,6 @@ impl Core {
         let settings = startup::load_settings(&SqliteSettingsRepository::new(conn.clone()));
         let mut core = Self::from_connection(conn, dir, &settings, host);
         core.thumbnail_cache = thumbnail_cache;
-        let path = core.data_dir.0.lock().unwrap().join("clipboard.db");
-        core.checkpoint = wal_checkpoint::WalCheckpoint::start(path, &core.shutdown);
         core.alignment_completed = services::sensitive_align::spawn_sensitive_alignment(core.db.clone());
         #[cfg(not(feature = "portable"))]
         infrastructure::repository::search_index::spawn(&core.db, &core.shutdown);
@@ -124,7 +120,6 @@ impl Core {
             shutdown: Arc::default(),
             alignment_completed: Arc::new(std::sync::atomic::AtomicBool::new(true)),
             thumbnail_cache: false,
-            checkpoint: None,
             encryption: init_encryption_queue(db.clone()),
             db,
             data_dir,
