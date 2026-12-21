@@ -251,7 +251,27 @@ fn read_and_validate_manifest(path: &Path, verify_hashes: bool) -> AppResult<Bac
 }
 
 fn validate_database(path: &Path) -> AppResult<()> {
-    let conn = Connection::open(path)?;
+    validate_open_database(Connection::open_with_flags(path, rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY)?)
+}
+
+fn validate_committed_database(path: &Path) -> AppResult<()> {
+    let raw = path.to_str().ok_or_else(|| AppError::Validation("恢复数据库路径无效".into()))?;
+    #[cfg(windows)]
+    let raw = if let Some(p) = raw.strip_prefix(r"\\?\UNC\") { format!(r"\\{p}") }
+        else { raw.strip_prefix(r"\\?\").unwrap_or(raw).to_owned() };
+    #[cfg(windows)]
+    let raw = raw.replace('\\', "/");
+    let mut uri = String::from("file:");
+    if raw.starts_with("//") || !raw.starts_with('/') { uri.push('/'); }
+    if raw.starts_with("//") { uri.push('/'); }
+    let escaped = urlencoding::encode(&raw).replace("%2F", "/").replace("%3A", ":");
+    uri.push_str(&escaped);
+    uri.push_str("?mode=ro&immutable=1");
+    validate_open_database(Connection::open_with_flags(uri,
+        rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI)?)
+}
+
+fn validate_open_database(conn: Connection) -> AppResult<()> {
     let quick_check: String = conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
     if quick_check != "ok" {
         return Err(AppError::Validation(format!(
@@ -512,20 +532,35 @@ impl RestorePlan {
             }
             if expected { move_restore_item(&source, &root.join(name), is_restore_dir(name))?; }
         }
-        for name in RESTORE_ITEMS {
-            let expected = INSTALL_ITEMS.iter().position(|&item| item == name)
-                .is_some_and(|index| self.new_present[index]);
-            if present(&root.join(name), is_restore_dir(name))? != expected {
-                return Err(std::io::Error::other("Installed restore files could not be verified"));
-            }
-        }
+        self.verify_installed(root)?;
         publish_restore_marker(&rollback.join("committed"), b"committed\n")
+    }
+
+    fn verify_installed(&self, root: &Path) -> std::io::Result<()> {
+        if !self.new_present[0] {
+            return Err(std::io::Error::other("Restore plan lacks the main database"));
+        }
+        let verify_layout = || -> std::io::Result<()> {
+            for name in RESTORE_ITEMS {
+                let expected = INSTALL_ITEMS.iter().position(|&item| item == name)
+                    .is_some_and(|index| self.new_present[index]);
+                if present(&root.join(name), is_restore_dir(name))? != expected {
+                    return Err(std::io::Error::other("Restore database and attachment layout could not be verified"));
+                }
+            }
+            Ok(())
+        };
+        verify_layout()?;
+        validate_committed_database(&root.join(DATABASE_NAME)).map_err(std::io::Error::other)?;
+        verify_layout()
     }
 
     fn recover(&self, root: &Path) -> std::io::Result<bool> {
         let rollback = crate::managed_file::directory(&self.rollback(root))?;
         let committed = present(&rollback.join("committed"), false)?;
-        if !committed {
+        if committed {
+            self.verify_installed(root)?;
+        } else {
             let staging = crate::managed_file::directory(&self.staging(root))?;
             if present(&rollback.join("installing"), false)? {
                 // The new copy is either still staged, or was moved to the
@@ -598,7 +633,21 @@ pub fn apply_pending_restore(data_dir: &Path) -> Result<(), Box<dyn std::error::
         crate::relocate::rewrite_attachment_paths_in_db(&staged_db, &old_base, data_dir)?;
         crate::relocate::rewrite_emoji_favorites_in_db(&staged_db, &old_base, data_dir)?;
         crate::relocate::rewrite_custom_background_in_db(&staged_db, &old_base, data_dir)?;
-        validate_database(&staged_db)
+        let conn = Connection::open_with_flags(&staged_db, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+        let (busy, remaining, checkpointed): (i64, i64, i64) = conn.query_row(
+            "PRAGMA wal_checkpoint(TRUNCATE)", [],
+            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        )?;
+        if busy != 0 || remaining != checkpointed {
+            return Err(AppError::Database("暂存数据库未能完成 WAL 收尾。".into()));
+        }
+        conn.close().map_err(|(_, err)| AppError::from(err))?;
+        for name in ["clipboard.db-wal", "clipboard.db-shm"] {
+            if present(&staging.join(name), false)? {
+                return Err(AppError::Database("暂存数据库存在未验证的 WAL 或 SHM 文件。".into()));
+            }
+        }
+        validate_committed_database(&staged_db)
     })();
     if let Err(error) = prepare {
         move_restore_item(&pending, &root.join(format!("restore-failed-{id}.tiez-backup")), false)?;

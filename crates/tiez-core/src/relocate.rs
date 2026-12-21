@@ -1,4 +1,4 @@
-use crate::database::ENCRYPT_PREFIX;
+use crate::database::{ENCRYPT_PREFIX, public_history_payload_sql};
 use crate::error::{AppError, AppResult};
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -18,92 +18,74 @@ pub fn rewrite_attachment_paths_in_db(
     let old_prefix_slash = old_prefix.replace('\\', "/");
     let new_prefix_slash = new_prefix.replace('\\', "/");
 
-    let conn = Connection::open(db_path).map_err(AppError::from)?;
+    let mut conn = Connection::open_with_flags(db_path, rusqlite::OpenFlags::SQLITE_OPEN_READ_WRITE)?;
+    let tx = conn.transaction()?;
+    {
+        let mut stmt = tx
+            .prepare(&format!(
+                "SELECT id, content, html_content, NOT {} FROM clipboard_history ch
+                      WHERE content_type IN ('image', 'file', 'video')
+                         OR is_external = 1
+                         OR html_content IS NOT NULL", public_history_payload_sql()
+            ))
+            .map_err(AppError::from)?;
 
-    let mut stmt = conn
-        .prepare(
-            "SELECT id, content, html_content FROM clipboard_history
-                  WHERE content_type IN ('image', 'file', 'video')
-                     OR is_external = 1
-                     OR html_content IS NOT NULL",
-        )
-        .map_err(AppError::from)?;
+        let rows = stmt
+            .query_map([], |row| {
+                let id: i64 = row.get(0)?;
+                let content: String = row.get(1)?;
+                let html_content: Option<String> = row.get(2)?;
+                Ok((id, content, html_content, row.get::<_, bool>(3)?))
+            })
+            .map_err(AppError::from)?;
 
-    let rows = stmt
-        .query_map([], |row| {
-            let id: i64 = row.get(0)?;
-            let content: String = row.get(1)?;
-            let html_content: Option<String> = row.get(2)?;
-            Ok((id, content, html_content))
-        })
-        .map_err(AppError::from)?;
+        for row in rows {
+            let (id, content_raw, html_raw, protected) = row.map_err(AppError::from)?;
+            let content_new = rewrite_protected_field(&content_raw, protected, |plain| {
+                rewrite_content_path(plain, &old_prefix, &new_prefix, &old_prefix_slash, &new_prefix_slash)
+            })?;
+            let html_new = html_raw.as_deref().map(|html| rewrite_protected_field(html, protected, |plain| {
+                rewrite_html_paths(plain, &old_prefix, &new_prefix, &old_prefix_slash, &new_prefix_slash)
+            })).transpose()?.flatten();
 
-    for row in rows {
-        let (id, content_raw, html_raw) = row.map_err(AppError::from)?;
-        let mut content_new: Option<String> = None;
-        let mut html_new: Option<String> = None;
-
-        let content_was_encrypted = content_raw.starts_with(ENCRYPT_PREFIX);
-        let content_plain = if content_was_encrypted {
-            crate::infrastructure::encryption::decrypt_value(&content_raw)
-                .unwrap_or_else(|| content_raw.clone())
-        } else {
-            content_raw.clone()
-        };
-        if let Some(updated_plain) = rewrite_content_path(
-            &content_plain,
-            &old_prefix,
-            &new_prefix,
-            &old_prefix_slash,
-            &new_prefix_slash,
-        ) {
-            content_new = Some(if content_was_encrypted {
-                crate::infrastructure::encryption::encrypt_value(&updated_plain)
-                    .unwrap_or(updated_plain)
-            } else {
-                updated_plain
-            });
-        }
-
-        if let Some(html_raw_value) = html_raw.as_ref() {
-            let html_was_encrypted = html_raw_value.starts_with(ENCRYPT_PREFIX);
-            let html_plain = if html_was_encrypted {
-                crate::infrastructure::encryption::decrypt_value(html_raw_value)
-                    .unwrap_or_else(|| html_raw_value.clone())
-            } else {
-                html_raw_value.clone()
-            };
-            if let Some(updated_plain) = rewrite_html_paths(
-                &html_plain,
-                &old_prefix,
-                &new_prefix,
-                &old_prefix_slash,
-                &new_prefix_slash,
-            ) {
-                html_new = Some(if html_was_encrypted {
-                    crate::infrastructure::encryption::encrypt_value(&updated_plain)
-                        .unwrap_or(updated_plain)
-                } else {
-                    updated_plain
-                });
+            if content_new.is_some() || html_new.is_some() {
+                let content_final = content_new.as_ref().unwrap_or(&content_raw);
+                let html_final = match html_new.as_ref() {
+                    Some(v) => Some(v.as_str()),
+                    None => html_raw.as_deref(),
+                };
+                tx.execute(
+                    "UPDATE clipboard_history SET content = ?1, html_content = ?2 WHERE id = ?3",
+                    params![content_final, html_final, id],
+                )
+                .map_err(AppError::from)?;
             }
         }
 
-        if content_new.is_some() || html_new.is_some() {
-            let content_final = content_new.as_ref().unwrap_or(&content_raw);
-            let html_final = match html_new.as_ref() {
-                Some(v) => Some(v.as_str()),
-                None => html_raw.as_deref(),
-            };
-            conn.execute(
-                "UPDATE clipboard_history SET content = ?1, html_content = ?2 WHERE id = ?3",
-                params![content_final, html_final, id],
-            )
-            .map_err(AppError::from)?;
-        }
     }
-
+    tx.commit()?;
     Ok(())
+}
+
+fn rewrite_protected_field(
+    raw: &str, protected: bool, rewrite: impl FnOnce(&str) -> Option<String>,
+) -> AppResult<Option<String>> {
+    let has_prefix = |prefix: &str| raw.get(..prefix.len()).is_some_and(|s| s.eq_ignore_ascii_case(prefix));
+    let ciphertext = has_prefix(ENCRYPT_PREFIX) || has_prefix("enc:");
+    let plaintext = if ciphertext {
+        crate::infrastructure::encryption::decrypt_value(raw)
+            .ok_or_else(|| AppError::Encryption("无法解密待迁移字段，已保留恢复材料".into()))?
+    } else {
+        raw.to_owned()
+    };
+    let Some(updated) = rewrite(&plaintext) else { return Ok(None); };
+    if protected || ciphertext {
+        let encrypted = crate::infrastructure::encryption::encrypt_value(&updated)
+            .ok_or_else(|| AppError::Encryption("无法重新保护待迁移字段，已保留恢复材料".into()))?;
+        Ok(Some(encrypted))
+    } else {
+        Ok(Some(updated))
+    }
 }
 
 pub fn rewrite_emoji_favorites_in_db(
@@ -245,20 +227,6 @@ fn rewrite_content_path(
         None
     };
 
-    if value.starts_with(ENCRYPT_PREFIX) {
-        #[cfg(not(feature = "portable"))]
-        {
-            let plain = crate::database::encryption::decrypt_value(value)
-                .unwrap_or_else(|| value.to_string());
-            if let Some(updated_plain) = replace_prefix(&plain) {
-                let encrypted = crate::database::encryption::encrypt_value(&updated_plain)
-                    .unwrap_or(updated_plain);
-                return Some(encrypted);
-            }
-        }
-        return None;
-    }
-
     replace_prefix(value)
 }
 
@@ -278,20 +246,6 @@ fn rewrite_html_paths(
             Some(updated)
         }
     };
-
-    if value.starts_with(ENCRYPT_PREFIX) {
-        #[cfg(not(feature = "portable"))]
-        {
-            let plain = crate::database::encryption::decrypt_value(value)
-                .unwrap_or_else(|| value.to_string());
-            if let Some(updated_plain) = replace_any(&plain) {
-                let encrypted = crate::database::encryption::encrypt_value(&updated_plain)
-                    .unwrap_or(updated_plain);
-                return Some(encrypted);
-            }
-        }
-        return None;
-    }
 
     replace_any(value)
 }
