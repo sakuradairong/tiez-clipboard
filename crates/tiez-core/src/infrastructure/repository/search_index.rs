@@ -1,8 +1,8 @@
 //! A process-local FTS index over stored, public payloads. The index shares
 //! SQLite transactions with history updates and never enters the database file.
 use rusqlite::{params, Connection, OptionalExtension, Result};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{mpsc, Arc};
+use std::time::{Duration, Instant};
 
 use crate::database::{public_history_payload_sql, sensitive_tags_sql, DbState};
 use crate::shutdown::WriteLifecycle;
@@ -12,8 +12,12 @@ use super::migrations::{ENCRYPTED_HISTORY_CANDIDATE, PRUNABLE_HISTORY};
 const BATCH: i64 = 96;
 const INDEX_BYTES: i64 = 96 * 1024 * 1024;
 
-fn setup(conn: &Connection) -> Result<()> {
+fn setup(conn: &Connection, wake: mpsc::SyncSender<()>) -> Result<()> {
     conn.execute_batch("ATTACH DATABASE ':memory:' AS tiez_search;")?;
+    conn.create_scalar_function("tiez_search_wake", 0, rusqlite::functions::FunctionFlags::SQLITE_UTF8, move |_| {
+        let _ = wake.try_send(());
+        Ok(0i64)
+    })?;
     let tx = conn.unchecked_transaction()?;
     let tags = sensitive_tags_sql();
     let public_payload = public_history_payload_sql();
@@ -23,6 +27,7 @@ fn setup(conn: &Connection) -> Result<()> {
              content='', contentless_delete=1
          );
          CREATE TABLE tiez_search.tiez_scan(id INTEGER PRIMARY KEY, legacy_encrypted INTEGER);
+         CREATE TABLE tiez_search.tiez_dirty(id INTEGER PRIMARY KEY);
          CREATE TABLE tiez_search.tiez_progress(cursor INTEGER, ready INTEGER NOT NULL, prunable INTEGER);
          INSERT INTO tiez_search.tiez_progress VALUES (NULL, 0, NULL);
          CREATE TEMP VIEW tiez_search_source AS
@@ -38,12 +43,13 @@ fn setup(conn: &Connection) -> Result<()> {
     let refresh = |id: &str| format!(
         "DELETE FROM tiez_postings WHERE rowid = {id};
          DELETE FROM tiez_scan WHERE id = {id};
-         {}",
-        index_rows(&format!("id = {id}"))
+         INSERT OR IGNORE INTO tiez_dirty(id) VALUES ({id});
+         SELECT tiez_search_wake();"
     );
     let tracked = |id: &str| format!("(SELECT ready OR {id} <= cursor FROM tiez_progress)");
     let new = refresh("new.id");
-    let old = "DELETE FROM tiez_postings WHERE rowid = old.id; DELETE FROM tiez_scan WHERE id = old.id;";
+    let old = "DELETE FROM tiez_postings WHERE rowid = old.id;
+        DELETE FROM tiez_scan WHERE id = old.id; DELETE FROM tiez_dirty WHERE id = old.id;";
     let (new_tracked, old_tracked) = (tracked("new.id"), tracked("old.id"));
     tx.execute_batch(&format!(
         "CREATE TEMP TRIGGER tiez_search_insert AFTER INSERT ON main.clipboard_history
@@ -126,6 +132,20 @@ fn step(conn: &Connection) -> Result<bool> {
     Ok(last.is_none())
 }
 
+fn refresh_dirty(conn: &Connection) -> Result<bool> {
+    let tx = conn.unchecked_transaction()?;
+    let last: Option<i64> = tx.query_row(
+        "SELECT MAX(id) FROM (SELECT id FROM tiez_dirty ORDER BY id LIMIT ?1)",
+        [BATCH], |row| row.get(0)
+    )?;
+    if let Some(last) = last {
+        tx.execute_batch(&index_rows(&format!("id IN (SELECT id FROM tiez_dirty WHERE id <= {last})")))?;
+        tx.execute("DELETE FROM tiez_dirty WHERE id <= ?1", [last])?;
+    }
+    tx.commit()?;
+    Ok(last.is_none())
+}
+
 fn discard(conn: &Connection) -> Result<()> {
     conn.execute_batch(
         "DROP TRIGGER IF EXISTS tiez_search_insert;
@@ -152,24 +172,42 @@ fn over_budget(conn: &Connection) -> Result<bool> {
 pub(crate) fn spawn(db: &Arc<DbState>, lifecycle: &Arc<WriteLifecycle>) {
     let db = Arc::downgrade(db);
     let lifecycle = Arc::downgrade(lifecycle);
+    let (wake, requests) = mpsc::sync_channel(1);
     if let Err(error) = std::thread::Builder::new().name("tiez-search-index".into()).spawn(move || {
-        let mut initialized = false;
+        let mut setup_wake = Some(wake);
+        let mut indexed = false;
         loop {
-            std::thread::sleep(Duration::from_millis(2));
-            let (Some(db), Some(lifecycle)) = (db.upgrade(), lifecycle.upgrade()) else { return };
-            let Some(_work) = lifecycle.begin() else { continue };
-            let Ok(conn) = db.conn.try_lock() else { continue };
-            let result = if initialized { step(&conn) } else {
-                initialized = true;
-                setup(&conn).map(|()| false)
-            };
-            match result.and_then(|ready| over_budget(&conn).map(|over| (ready, over))) {
-                Ok((true, false)) => return,
-                Ok((false, false)) => {}
-                failure => {
-                    eprintln!("Search index unavailable: {failure:?}");
-                    let _ = discard(&conn);
-                    return;
+            if indexed {
+                if requests.recv().is_err() { return; }
+                // Coalesce capture bursts and defer text tokenization until
+                // an idle interval. Dirty rows are searchable by LIKE meanwhile.
+                let started = Instant::now();
+                while started.elapsed() < Duration::from_millis(750)
+                    && requests.recv_timeout(Duration::from_millis(100)).is_ok() {}
+            }
+            loop {
+                std::thread::sleep(Duration::from_millis(2));
+                let (Some(db), Some(lifecycle)) = (db.upgrade(), lifecycle.upgrade()) else { return };
+                let Some(_work) = lifecycle.begin() else { continue };
+                let Ok(conn) = db.conn.try_lock() else { continue };
+                let result = if let Some(wake) = setup_wake.take() {
+                    setup(&conn, wake).map(|()| false)
+                } else if indexed {
+                    refresh_dirty(&conn)
+                } else {
+                    step(&conn)
+                };
+                match result.and_then(|ready| over_budget(&conn).map(|over| (ready, over))) {
+                    Ok((true, false)) => {
+                        indexed = true;
+                        break;
+                    }
+                    Ok((false, false)) => {}
+                    failure => {
+                        eprintln!("Search index unavailable: {failure:?}");
+                        let _ = discard(&conn);
+                        return;
+                    }
                 }
             }
         }
