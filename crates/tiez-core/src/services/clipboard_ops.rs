@@ -10,6 +10,7 @@ use crate::services::clipboard::{
     extract_animated_image_data_url_from_html, extract_first_image_data_url_from_html,
     parse_cf_html, split_rich_html_and_image_fallback, split_rich_html_and_named_formats,
 };
+#[cfg(not(target_os = "windows"))]
 use base64::{engine::general_purpose, Engine as _};
 use chrono::Utc;
 use regex::Regex;
@@ -17,7 +18,6 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
-use urlencoding::decode;
 #[cfg(target_os = "windows")]
 use windows::Win32::Foundation::HWND;
 #[cfg(target_os = "windows")]
@@ -50,37 +50,11 @@ fn should_restore_direct_text_clipboard(
 
 fn resolve_rich_image_fallback_bytes(payload: &str) -> Option<Vec<u8>> {
     let value = payload.trim();
-
-    if value.starts_with("data:image/") {
-        let b64_data = value.split(',').nth(1)?;
-        if b64_data.is_empty() {
-            return None;
-        }
-        return general_purpose::STANDARD.decode(b64_data).ok();
-    }
-
-    let path_raw = if value.starts_with("file://") {
-        value.trim_start_matches("file://")
-    } else {
-        value
-    };
-
-    let path_without_drive_prefix =
-        if path_raw.starts_with('/') && path_raw.chars().nth(2) == Some(':') {
-            &path_raw[1..]
-        } else {
-            path_raw
-        };
-
-    let decoded_path = decode(path_without_drive_prefix)
-        .map(|p| p.into_owned())
-        .unwrap_or_else(|_| path_without_drive_prefix.to_string());
-
-    if decoded_path.is_empty() {
-        return None;
-    }
-
-    std::fs::read(decoded_path).ok()
+    let (header, _) = value.split_once(',')?;
+    if !header.starts_with("data:image/") || !header.ends_with(";base64") { return None; }
+    let bytes = crate::database::decode_image_payload(value)?;
+    crate::database::bounded_image_format(&bytes)?;
+    Some(bytes)
 }
 
 #[cfg(target_os = "windows")]
@@ -411,7 +385,6 @@ pub(crate) async fn copy_to_clipboard_for_panel(
             destination.validate(destination.target.is_foreground())?;
         }
         if panel_paste.is_none() {
-    let attachment_root = core.data_dir.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.join("attachments");
             remember_recent_paste(core, &content, &current_type, html_content.as_deref());
             handle_window_focus_for_paste(core).await.map_err(|error| {
                 clear_recent_paste_marker(core);
@@ -419,16 +392,34 @@ pub(crate) async fn copy_to_clipboard_for_panel(
             })?;
         }
     }
-        Some(&attachment_root),
+
+    // Synchronized paths are metadata, including when explicitly pasted.
+    // Only locally captured file rows can grant a target a CF_HDROP path.
+    let copy_type = if matches!(current_type.as_str(), "file" | "video") && id > 0 {
+        let external = if let Some(snapshot) = expected.as_ref() {
+            snapshot.entry.is_external && snapshot.entry.source_app != "云同步"
+        } else {
+            let conn = state.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
+            conn.query_row(
+                "SELECT is_external = 1 AND source_app != '云同步' FROM clipboard_history WHERE id = ? AND content_type = ?",
+                rusqlite::params![id, current_type], |row| row.get::<_, bool>(0),
+            )?
+        };
+        if external { current_type.as_str() } else { "text" }
+    } else {
+        current_type.as_str()
+    };
 
     // 2. Copy to system clipboard
+    let attachment_root = core.data_dir.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.join("attachments");
     prepare_clipboard_payload_for_panel(
         &content,
-        &current_type,
+        copy_type,
         html_content.as_deref(),
         paste_with_format
             .unwrap_or(current_type == "rich_text" && html_content.as_deref().is_some()),
         panel_paste.as_ref(),
+        Some(&attachment_root),
     )
     .await.map_err(|error| {
         if paste && panel_paste.is_none() {
@@ -790,7 +781,6 @@ pub async fn prepare_clipboard_payload(
     html_content: Option<&str>,
     paste_with_format: bool,
 ) -> AppResult<()> {
-    attachment_root: Option<&std::path::Path>,
     prepare_clipboard_payload_for_panel(content, content_type, html_content, paste_with_format, None, None).await
 }
 
@@ -800,6 +790,7 @@ async fn prepare_clipboard_payload_for_panel(
     html_content: Option<&str>,
     paste_with_format: bool,
     panel_paste: Option<&PanelPaste>,
+    attachment_root: Option<&std::path::Path>,
 ) -> AppResult<()> {
     let (content_hash, current_time) = calculate_content_hash(content);
     let rich_alt_hash = if paste_with_format {
@@ -819,7 +810,6 @@ async fn prepare_clipboard_payload_for_panel(
         crate::LAST_APP_SET_IMAGE_VISUAL_HASH.store(0, Ordering::SeqCst);
         crate::LAST_APP_SET_TIMESTAMP.store(current_time, Ordering::SeqCst);
     }
-        attachment_root,
 
     copy_content_to_system_clipboard(
         content,
@@ -829,10 +819,10 @@ async fn prepare_clipboard_payload_for_panel(
         content_hash,
         current_time,
         panel_paste,
+        attachment_root,
     )
     .await
 }
-    attachment_root: Option<&std::path::Path>,
 
 async fn copy_content_to_system_clipboard(
     content: &str,
@@ -842,6 +832,7 @@ async fn copy_content_to_system_clipboard(
     content_hash: u64,
     current_time: u64,
     panel_paste: Option<&PanelPaste>,
+    attachment_root: Option<&std::path::Path>,
 ) -> AppResult<()> {
     #[cfg(target_os = "windows")]
     let guard = panel_paste.map(|paste| paste as &dyn crate::infrastructure::windows_api::win_clipboard::ClipboardWrite);

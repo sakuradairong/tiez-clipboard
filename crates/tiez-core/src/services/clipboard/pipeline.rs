@@ -40,6 +40,14 @@ impl CapturePolicy {
     }
     #[cfg(windows)]
     pub(super) fn privacy_enabled(&self) -> bool { self.privacy.is_some() }
+    pub(super) fn accepts_sync_payload(&self, kind: &str, content: &str, html: Option<&str>) -> bool {
+        if !self.persistent { return false; }
+        let Some((kinds, rules)) = &self.privacy else { return true; };
+        if rules.iter().any(|pattern| regex::Regex::new(pattern).is_err()) { return false; }
+        kind == "image" || std::iter::once(content).chain(html).all(|text| {
+            privacy_scan_complete(text) && !contains_sensitive_info(text, kinds, rules)
+        })
+    }
     pub(super) fn read(core: &crate::Core, generation: u64) -> Self {
         let settings = &core.settings;
         Self {

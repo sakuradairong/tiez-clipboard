@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tiez_core::database;
-use tiez_core::services::local_image_resource::{managed_image_roots, read_local_image};
+use tiez_core::services::local_image_resource::{managed_image_roots, read_managed_image};
 use tiez_core::Core;
 
 use super::cloud::{self, Config, Prefs, Provider};
@@ -25,6 +25,8 @@ const OP_BATCH: usize = 400;
 const MAX_DEVICES: usize = 24;
 const PAGE: i64 = 1000;
 const MAX_INLINE: usize = 8 * 1024 * 1024;
+const MAX_DOCUMENT: usize = 128 * 1024 * 1024;
+const MAX_TEXT_BLOB: usize = 24 * 1024 * 1024;
 const CONTENT_BLOB: usize = 12 * 1024;
 const HTML_BLOB: usize = 24 * 1024;
 const HEAD_REBUILD_MS: i64 = 5 * 60 * 1000;
@@ -138,15 +140,11 @@ pub async fn sync_once(core: &Core, cfg: &Config, force_snapshot: bool) -> Resul
     ensure_tables(core, cfg.provider == Provider::WebDav)?;
     let data_dir = crate::extensions::emoji::data_dir(core);
     let mut notes = Vec::new();
-    let mut local = collect_local(core, &cfg.prefs, &data_dir, &mut notes)?;
-    for item in &mut local {
-        if item.updated_by.trim().is_empty() {
-            item.updated_by = cfg.device_id.clone();
-        }
-    }
+    let (mut local, revision) = collect_local(core, &cfg.prefs, &data_dir, &mut notes)?;
+    assign_device(&mut local, cfg);
     match cfg.provider {
-        Provider::Http => sync_http(core, cfg, &local).await,
-        Provider::WebDav => sync_webdav(core, cfg, force_snapshot, local, notes).await,
+        Provider::Http => sync_http(core, cfg, &local, revision).await,
+        Provider::WebDav => sync_webdav(core, cfg, force_snapshot, local, notes, revision).await,
     }
 }
 
@@ -179,33 +177,73 @@ fn ensure_tables(core: &Core, need_index: bool) -> Result<(), String> {
     Ok(())
 }
 
-fn collect_local(core: &Core, prefs: &Prefs, data_dir: &Path, notes: &mut Vec<String>) -> Result<Vec<Item>, String> {
+#[derive(Clone, Copy)]
+struct UploadRevision<'a> {
+    core: &'a Core,
+    generation: i64,
+}
+
+impl UploadRevision<'_> {
+    fn check(self) -> Result<(), String> {
+        let conn = self.core.db.conn.lock().map_err(|e| e.to_string())?;
+        let current: i64 = conn.query_row("SELECT generation FROM temp.cloud_upload_revision", [], |row| row.get(0))
+            .map_err(|e| e.to_string())?;
+        if current != self.generation {
+            return Err("本地历史或标签在收集后已变更。本次剩余上传已暂停，下次同步将重新读取。".into());
+        }
+        Ok(())
+    }
+}
+
+fn assign_device(items: &mut [Item], cfg: &Config) {
+    for item in items {
+        if item.updated_by.trim().is_empty() {
+            item.updated_by = cfg.device_id.clone();
+        }
+    }
+}
+
+fn collect_local<'a>(core: &'a Core, prefs: &Prefs, data_dir: &Path, notes: &mut Vec<String>) -> Result<(Vec<Item>, UploadRevision<'a>), String> {
     let conn = core.db.conn.lock().map_err(|e| e.to_string())?;
+    // Connection-local triggers observe every mutation path, including async
+    // encryption/alignment and changes to either tag representation.
+    conn.execute_batch(
+        "CREATE TEMP TABLE IF NOT EXISTS cloud_upload_revision (generation INTEGER NOT NULL);
+         INSERT INTO temp.cloud_upload_revision SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM temp.cloud_upload_revision);"
+    ).map_err(|e| e.to_string())?;
+    for (table, event) in [("clipboard_history", "INSERT"), ("clipboard_history", "UPDATE"),
+        ("clipboard_history", "DELETE"), ("entry_tags", "INSERT"), ("entry_tags", "UPDATE"), ("entry_tags", "DELETE")]
+    {
+        conn.execute_batch(&format!(
+            "CREATE TEMP TRIGGER IF NOT EXISTS cloud_upload_{table}_{event} AFTER {event} ON main.{table}
+             BEGIN UPDATE cloud_upload_revision SET generation = generation + 1; END;"
+        )).map_err(|e| e.to_string())?;
+    }
+    let generation = conn.query_row("SELECT generation FROM temp.cloud_upload_revision", [], |row| row.get(0))
+        .map_err(|e| e.to_string())?;
     let mut items = Vec::new();
     let mut offset = 0i64;
     loop {
         let rows = core.db.repo.public_sync_rows(&conn, PAGE, offset)?;
         let count = rows.len() as i64;
-        for (content_type, mut content, stored_hash, mut html_content, source, timestamp,
+        for (content_type, mut content, stored_hash, html_content, source, timestamp,
              sync_at, sync_by, preview, pinned, tags_raw, use_count, pinned_order, hash_version) in rows {
             if !prefs.allows(&content_type) {
                 continue;
             }
             let tags: Vec<String> = serde_json::from_str(&tags_raw).map_err(|err| err.to_string())?;
             if content_type == "image" && !content.starts_with("data:image/") {
-                match inline_image(&content, data_dir) {
+                // Older clients could hydrate a received path from the local
+                // machine. Its provenance cannot now be reconstructed.
+                let inline = (source != "云同步").then(|| inline_image(&content, data_dir)).flatten();
+                match inline {
                     Some(data_url) => content = data_url,
                     None => {
                         if notes.is_empty() {
-                            notes.push("有图片不在附件或收藏目录内，或超过 8MB。这些图片没有进入本次快照和操作日志。".into());
+                            notes.push("有图片来源不明、无法验证或超过 8MB。这些图片没有进入本次快照和操作日志。".into());
                         }
                         continue;
                     }
-                }
-            }
-            if content_type == "rich_text" {
-                if let Some(html) = html_content.as_mut() {
-                    *html = rewrite_rich_html(html, data_dir);
                 }
             }
             if content_type != "image" && content.trim().is_empty() {
@@ -238,7 +276,7 @@ fn collect_local(core: &Core, prefs: &Prefs, data_dir: &Path, notes: &mut Vec<St
         offset += PAGE;
     }
     items_tombstones(&conn, prefs, &mut items)?;
-    Ok(items)
+    Ok((items, UploadRevision { core, generation }))
 }
 
 fn items_tombstones(conn: &rusqlite::Connection, prefs: &Prefs, items: &mut Vec<Item>) -> Result<(), String> {
@@ -280,7 +318,7 @@ fn items_tombstones(conn: &rusqlite::Connection, prefs: &Prefs, items: &mut Vec<
     Ok(())
 }
 
-async fn sync_http(core: &Core, cfg: &Config, local: &[Item]) -> Result<Outcome, String> {
+async fn sync_http(core: &Core, cfg: &Config, local: &[Item], revision: UploadRevision<'_>) -> Result<Outcome, String> {
     let entries: Vec<Item> = local.iter().filter(|item| item.timestamp > cfg.cursor).cloned().collect();
     let body = serde_json::json!({
         "device_id": cfg.device_id,
@@ -293,18 +331,19 @@ async fn sync_http(core: &Core, cfg: &Config, local: &[Item]) -> Result<Outcome,
     if !cfg.api_key.trim().is_empty() {
         request = request.bearer_auth(cfg.api_key.trim());
     }
-    let response = request.send().await.map_err(|e| format!("HTTP 同步失败：{e}。没有改本地历史。"))?;
+    let request = request.build().map_err(|e| e.to_string())?;
+    revision.check()?;
+    let response = client.execute(request).await.map_err(|e| format!("HTTP 同步失败：{e}。没有改本地历史。"))?;
     if !response.status().is_success() {
         return Err(format!("HTTP 同步返回 {}。没有改本地历史，也没有推进游标。", response.status()));
     }
-    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
+    let bytes = read_response_limited(response, MAX_DOCUMENT).await?;
     let value: Value = serde_json::from_slice(&bytes).map_err(|_| {
         format!("HTTP 响应不是完整 JSON。已停止合并，没有推进 cloud_sync_cursor。{HOST_LIMIT}")
     })?;
     gate(&value, Gate::Http, "HTTP 响应")?;
     let parsed: HttpBody = serde_json::from_value(value).map_err(|e| format!("HTTP 响应字段类型不符：{e}"))?;
     let mut remote = parsed.entries;
-    canonicalize_many(&mut remote);
     let (received, generation) = apply_complete(core, &mut remote, &cfg.prefs)?;
     let local_max = entries.iter().map(|item| item.timestamp).max().unwrap_or(cfg.cursor);
     let remote_max = remote.iter().map(|item| item.timestamp).max().unwrap_or(cfg.cursor);
@@ -327,6 +366,7 @@ async fn sync_webdav(
     force_snapshot: bool,
     local: Vec<Item>,
     mut notes: Vec<String>,
+    revision: UploadRevision<'_>,
 ) -> Result<Outcome, String> {
     let (deltas, collapsed) = incremental(core, &local)?;
     let client = http_client()?;
@@ -339,7 +379,7 @@ async fn sync_webdav(
         let published = head.devices.get(&cfg.device_id).map(|d| d.latest_op_seq).unwrap_or(0);
         let mut next_seq = setting_i64(core, LOCAL_SEQ, 0).max(published);
         let mut prepared = deltas.clone();
-        externalize(&client, cfg, &paths.blobs, &mut cache, &mut prepared).await?;
+        externalize(&client, cfg, &paths.blobs, &mut cache, &mut prepared, revision).await?;
         for chunk in prepared.chunks(OP_BATCH) {
             next_seq = next_seq.saturating_add(1);
             let rel = format!("{}/{}", paths.ops.trim_end_matches('/'), ops_name(&cfg.device_id, next_seq));
@@ -350,12 +390,12 @@ async fn sync_webdav(
                 "entries": chunk,
             });
             let body = serde_json::to_vec(&batch).map_err(|e| e.to_string())?;
-            put_guarded(&client, cfg, &rel, body, Gate::Ops).await?;
+            put_guarded(&client, cfg, &rel, body, Gate::Ops, Some(revision)).await?;
+            save_i64(core, LOCAL_SEQ, next_seq)?;
         }
         bump(&mut head, &cfg.device_id, |device| device.latest_op_seq = device.latest_op_seq.max(next_seq));
         head.updated_at = cloud::now_ms();
         put_head(&client, cfg, &paths.head, &head).await?;
-        save_i64(core, LOCAL_SEQ, next_seq)?;
         replace_index(core, &collapsed)?;
         uploaded += deltas.len();
     }
@@ -398,7 +438,7 @@ async fn sync_webdav(
             });
             let body = serde_json::to_vec(&batch).map_err(|e| e.to_string())?;
             let rel = format!("{}/{}", paths.ops.trim_end_matches('/'), ops_name(&cfg.device_id, next_seq));
-            put_guarded(&client, cfg, &rel, body, Gate::Ops).await?;
+            put_guarded(&client, cfg, &rel, body, Gate::Ops, None).await?;
             bump(&mut head, &cfg.device_id, |device| device.latest_op_seq = device.latest_op_seq.max(next_seq));
             head.updated_at = cloud::now_ms();
             put_head(&client, cfg, &paths.head, &head).await?;
@@ -426,7 +466,18 @@ async fn sync_webdav(
         save_i64(core, LAST_PULL, now).ok();
     }
     if push_snapshot {
-        match push_full_snapshot(core, &client, cfg, &paths, &local, &mut head).await {
+        // Inbound merges above legitimately change the generation. Collect
+        // again so the snapshot carries only the current public view.
+        let data_dir = crate::extensions::emoji::data_dir(core);
+        let mut snapshot_notes = Vec::new();
+        let (mut fresh, snapshot_revision) = collect_local(core, &cfg.prefs, &data_dir, &mut snapshot_notes)?;
+        assign_device(&mut fresh, cfg);
+        let result = if snapshot_notes.is_empty() {
+            push_full_snapshot(core, &client, cfg, &paths, &fresh, &mut head, snapshot_revision).await
+        } else {
+            Err(snapshot_notes.join(" "))
+        };
+        match result {
             Ok(count) => {
                 uploaded += count;
                 save_i64(core, LAST_PUSH, now).ok();
@@ -462,6 +513,7 @@ async fn push_full_snapshot(
     paths: &Paths,
     local: &[Item],
     head: &mut SyncHead,
+    revision: UploadRevision<'_>,
 ) -> Result<usize, String> {
     let seq = setting_i64(core, LOCAL_SEQ, 0);
     let snapshot = serde_json::json!({
@@ -472,7 +524,7 @@ async fn push_full_snapshot(
     });
     let body = serde_json::to_vec(&snapshot).map_err(|e| e.to_string())?;
     let rel = format!("{}/{}.json", paths.devices.trim_end_matches('/'), cfg.device_id);
-    if let Err(err) = put_guarded(client, cfg, &rel, body, Gate::Snapshot).await {
+    if let Err(err) = put_guarded(client, cfg, &rel, body, Gate::Snapshot, Some(revision)).await {
         return Err(format!("{err} 本次没有覆盖设备快照。"));
     }
     let stamp = cloud::now_ms();
@@ -488,7 +540,7 @@ async fn push_full_snapshot(
         "settings": settings,
     })).map_err(|e| e.to_string())?;
     let settings_rel = format!("{}/{}.json", paths.settings.trim_end_matches('/'), cfg.device_id);
-    put_guarded(client, cfg, &settings_rel, settings_body, Gate::Settings).await.map_err(|err| {
+    put_guarded(client, cfg, &settings_rel, settings_body, Gate::Settings, None).await.map_err(|err| {
         format!("{err} 设备快照已上传，但设置快照和 head.json 没有更新，也没有删除操作日志。")
     })?;
     let settings_at = cloud::now_ms();
@@ -838,6 +890,7 @@ async fn externalize(
     blobs: &str,
     cache: &mut HashMap<String, i64>,
     items: &mut [Item],
+    revision: UploadRevision<'_>,
 ) -> Result<(), String> {
     for item in items {
         if item.deleted_at > 0 {
@@ -848,19 +901,19 @@ async fn externalize(
                 return Err("图片条目没有正文，已停止上传操作日志。没有覆盖快照。".into());
             }
             let hash = sha256_hex(item.content.as_bytes());
-            upload_blob(client, cfg, blobs, "image", item.content.as_bytes(), cache).await?;
+            upload_blob(client, cfg, blobs, "image", item.content.as_bytes(), cache, revision).await?;
             item.content_blob_hash = Some(hash);
             item.content.clear();
         } else if item.content.len() > CONTENT_BLOB {
             let hash = sha256_hex(item.content.as_bytes());
-            upload_blob(client, cfg, blobs, "content", item.content.as_bytes(), cache).await?;
+            upload_blob(client, cfg, blobs, "content", item.content.as_bytes(), cache, revision).await?;
             item.content_blob_hash = Some(hash);
             item.content.clear();
         }
         if let Some(html) = item.html_content.clone() {
             if html.len() > HTML_BLOB {
                 let hash = sha256_hex(html.as_bytes());
-                upload_blob(client, cfg, blobs, "html", html.as_bytes(), cache).await?;
+                upload_blob(client, cfg, blobs, "html", html.as_bytes(), cache, revision).await?;
                 item.html_blob_hash = Some(hash);
                 item.html_content = None;
             }
@@ -876,6 +929,7 @@ async fn upload_blob(
     kind: &str,
     data: &[u8],
     cache: &mut HashMap<String, i64>,
+    revision: UploadRevision<'_>,
 ) -> Result<(), String> {
     let hash = sha256_hex(data);
     let rel = blob_rel(blobs, kind, &hash);
@@ -885,13 +939,15 @@ async fn upload_blob(
     }
     let prefix = if hash.len() >= 2 { &hash[..2] } else { "xx" };
     mkcol(client, cfg, &format!("{blobs}/{prefix}")).await?;
-    put_bytes(client, cfg, &rel, data.to_vec(), "application/octet-stream").await?;
+    put_bytes(client, cfg, &rel, data.to_vec(), "application/octet-stream", Some(revision)).await?;
     cache.insert(key, cloud::now_ms());
     Ok(())
 }
 
 async fn enrich(client: &reqwest::Client, cfg: &Config, blobs: &str, items: &mut [Item]) -> Result<(), String> {
+    let mut downloaded = 0usize;
     for item in items.iter_mut() {
+        if item.deleted_at > 0 || !item_payload_is_public(item) { continue; }
         if let Some(hash) = item.content_blob_hash.clone() {
             if !valid_hash(&hash) {
                 item.content.clear();
@@ -900,6 +956,8 @@ async fn enrich(client: &reqwest::Client, cfg: &Config, blobs: &str, items: &mut
             }
             let kind = if item.content_type == "image" { "image" } else { "content" };
             let bytes = download_blob(client, cfg, blobs, kind, &hash).await?;
+            downloaded += bytes.len();
+            if downloaded > MAX_DOCUMENT { return Err("云同步批次的附件总大小超过限制。".into()); }
             if sha256_hex(&bytes) != hash {
                 item.content.clear();
                 item.content_blob_hash = None;
@@ -916,13 +974,15 @@ async fn enrich(client: &reqwest::Client, cfg: &Config, blobs: &str, items: &mut
         if let Some(hash) = item.html_blob_hash.clone() {
             if !valid_hash(&hash) {
                 item.html_content = None;
-                item.html_blob_hash = None;
+                item.content.clear();
                 continue;
             }
             let bytes = download_blob(client, cfg, blobs, "html", &hash).await?;
+            downloaded += bytes.len();
+            if downloaded > MAX_DOCUMENT { return Err("云同步批次的附件总大小超过限制。".into()); }
             if sha256_hex(&bytes) != hash {
                 item.html_content = None;
-                item.html_blob_hash = None;
+                item.content.clear();
                 continue;
             }
             item.html_content = Some(String::from_utf8(bytes).unwrap_or_default());
@@ -932,13 +992,14 @@ async fn enrich(client: &reqwest::Client, cfg: &Config, blobs: &str, items: &mut
 }
 
 fn apply_complete(core: &Core, items: &mut [Item], prefs: &Prefs) -> Result<(usize, u64), String> {
-    canonicalize_many(items);
-    let ready: Vec<Item> = items
-        .iter()
-        .filter(|item| item_complete(item))
-        .cloned()
-        .collect();
-    Ok(cloud::apply_items(core, &ready, prefs))
+    for item in items.iter_mut().filter(|item| item.deleted_at == 0) {
+        if (item.content_blob_hash.is_some() && item.content.trim().is_empty())
+            || (item.html_blob_hash.is_some() && item.html_content.is_none())
+        {
+            item.content.clear();
+        }
+    }
+    cloud::apply_items(core, items, prefs)
 }
 
 pub(super) fn item_payload_is_public(item: &Item) -> bool {
@@ -950,35 +1011,6 @@ pub(super) fn item_payload_is_public(item: &Item) -> bool {
             })
 }
 
-fn item_complete(item: &Item) -> bool {
-    if !item_payload_is_public(item) { return false; }
-    if item.deleted_at > 0 {
-        return item.content_hash != 0;
-    }
-    if item.content_type == "emoji_sync" {
-        return !item.content.trim().is_empty();
-    }
-    !item.content.trim().is_empty()
-}
-
-fn canonicalize_many(items: &mut [Item]) {
-    for item in items {
-        if item.deleted_at > 0 || !item_payload_is_public(item) {
-            continue;
-        }
-        if database::uses_text_content_hash(&item.content_type) {
-            item.content_hash = resolved_hash(&item.content_type, &item.content, 0);
-            item.hash_version = 2;
-        } else if item.content_type == "image" && !item.content.trim().is_empty() {
-            let hash = database::calc_image_hash(&item.content).unwrap_or(0);
-            if hash != 0 {
-                item.content_hash = hash;
-                item.hash_version = 2;
-            }
-        }
-    }
-}
-
 async fn download_blob(client: &reqwest::Client, cfg: &Config, blobs: &str, kind: &str, hash: &str) -> Result<Vec<u8>, String> {
     let rel = blob_rel(blobs, kind, hash);
     let response = send_retry(|| authed(client.get(resource_url(cfg, &rel)), cfg)).await?;
@@ -988,8 +1020,26 @@ async fn download_blob(client: &reqwest::Client, cfg: &Config, blobs: &str, kind
             response.status()
         ));
     }
-    let bytes = response.bytes().await.map_err(|e| e.to_string())?;
-    Ok(bytes.to_vec())
+    let limit = if kind == "image" {
+        database::MAX_ENCODED_IMAGE_BYTES.div_ceil(3) * 4 + 64
+    } else {
+        MAX_TEXT_BLOB
+    };
+    read_response_limited(response, limit).await
+}
+
+async fn read_response_limited(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
+    if response.content_length().is_some_and(|len| len > limit as u64) {
+        return Err("云同步响应超过大小限制。".into());
+    }
+    let mut bytes = Vec::new();
+    while let Some(chunk) = response.chunk().await.map_err(|e| e.to_string())? {
+        if chunk.len() > limit - bytes.len() {
+            return Err("云同步响应超过大小限制。".into());
+        }
+        bytes.extend_from_slice(&chunk);
+    }
+    Ok(bytes)
 }
 
 fn blob_rel(blobs: &str, kind: &str, hash: &str) -> String {
@@ -1007,15 +1057,15 @@ fn sha256_hex(data: &[u8]) -> String {
 
 async fn put_head(client: &reqwest::Client, cfg: &Config, rel: &str, head: &SyncHead) -> Result<(), String> {
     let body = serde_json::to_vec(head).map_err(|e| e.to_string())?;
-    put_guarded(client, cfg, rel, body, Gate::Head).await
+    put_guarded(client, cfg, rel, body, Gate::Head, None).await
 }
 
-async fn put_guarded(client: &reqwest::Client, cfg: &Config, rel: &str, body: Vec<u8>, gate_kind: Gate) -> Result<(), String> {
+async fn put_guarded(client: &reqwest::Client, cfg: &Config, rel: &str, body: Vec<u8>, gate_kind: Gate, revision: Option<UploadRevision<'_>>) -> Result<(), String> {
     match fetch_doc(client, cfg, rel).await? {
         Doc::Missing => {}
         Doc::Value(existing) => gate(&existing, gate_kind, rel)?,
     }
-    put_bytes(client, cfg, rel, body, "application/json").await
+    put_bytes(client, cfg, rel, body, "application/json", revision).await
 }
 
 fn gate(value: &Value, kind: Gate, label: &str) -> Result<(), String> {
@@ -1161,7 +1211,7 @@ async fn fetch_doc(client: &reqwest::Client, cfg: &Config, rel: &str) -> Result<
     if !response.status().is_success() {
         return Err(format!("读取 {rel} 失败（{status}）。已停止写入。{HOST_LIMIT}"));
     }
-    let bytes = response.bytes().await.map_err(|e| format!("读取 {rel} 失败：{e}"))?;
+    let bytes = read_response_limited(response, MAX_DOCUMENT).await.map_err(|e| format!("读取 {rel} 失败，{e}"))?;
     if bytes.iter().all(u8::is_ascii_whitespace) {
         return Ok(Doc::Missing);
     }
@@ -1210,10 +1260,10 @@ async fn mkcol(client: &reqwest::Client, cfg: &Config, rel: &str) -> Result<(), 
     }
 }
 
-async fn put_bytes(client: &reqwest::Client, cfg: &Config, rel: &str, body: Vec<u8>, content_type: &str) -> Result<(), String> {
-    let response = send_retry(|| {
+async fn put_bytes(client: &reqwest::Client, cfg: &Config, rel: &str, body: Vec<u8>, content_type: &str, revision: Option<UploadRevision<'_>>) -> Result<(), String> {
+    let response = send_retry_checked(|| {
         authed(client.put(resource_url(cfg, rel)), cfg).header("Content-Type", content_type).body(body.clone())
-    }).await?;
+    }, revision).await?;
     if response.status().is_success() || response.status().as_u16() == 204 {
         Ok(())
     } else {
@@ -1290,13 +1340,22 @@ async fn propfind(client: &reqwest::Client, cfg: &Config, rel: &str) -> Result<V
     Ok(names)
 }
 
-async fn send_retry<F>(mut build: F) -> Result<reqwest::Response, String>
+async fn send_retry<F>(build: F) -> Result<reqwest::Response, String>
+where
+    F: FnMut() -> reqwest::RequestBuilder,
+{
+    send_retry_checked(build, None).await
+}
+
+async fn send_retry_checked<F>(mut build: F, revision: Option<UploadRevision<'_>>) -> Result<reqwest::Response, String>
 where
     F: FnMut() -> reqwest::RequestBuilder,
 {
     let mut last = "请求失败".to_string();
     for attempt in 0..RETRIES {
-        match build().send().await {
+        let request = build();
+        if let Some(revision) = revision { revision.check()?; }
+        match request.send().await {
             Ok(response) if !matches!(response.status().as_u16(), 429 | 500 | 502 | 503 | 504) => return Ok(response),
             Ok(response) => last = format!("HTTP {}", response.status()),
             Err(err) => last = err.to_string(),
@@ -1400,7 +1459,7 @@ fn resolved_hash(content_type: &str, content: &str, stored: i64) -> i64 {
         return stored;
     }
     if content_type == "image" {
-        database::calc_image_hash(content).unwrap_or(0)
+        database::sync_inline_image_hash(content).unwrap_or(0)
     } else if database::uses_text_content_hash(content_type) {
         database::calc_text_hash(content) as i64
     } else {
@@ -1556,7 +1615,7 @@ pub fn normalize_id(id: &str) -> Option<String> {
 }
 
 fn inline_image(content: &str, data_dir: &Path) -> Option<String> {
-    let resource = read_local_image(Path::new(content), &managed_image_roots(data_dir), MAX_INLINE)?;
+    let resource = read_managed_image(Path::new(content), &managed_image_roots(data_dir), MAX_INLINE)?;
     let payload = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, resource.bytes);
     Some(format!("data:{};base64,{payload}", resource.mime))
 }
@@ -1579,75 +1638,4 @@ fn image_data_url(bytes: &[u8]) -> Option<String> {
     };
     let payload = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, bytes);
     Some(format!("data:{mime};base64,{payload}"))
-}
-
-fn rewrite_rich_html(html: &str, data_dir: &Path) -> String {
-    rewrite_fallback(&rewrite_img_src(html, data_dir), data_dir)
-}
-
-fn rewrite_img_src(html: &str, data_dir: &Path) -> String {
-    let lower = html.to_ascii_lowercase();
-    let mut out = String::new();
-    let mut offset = 0usize;
-    while let Some(rel) = lower[offset..].find("<img") {
-        let start = offset + rel;
-        out.push_str(&html[offset..start]);
-        let Some(end_rel) = lower[start..].find('>') else {
-            out.push_str(&html[start..]);
-            return out;
-        };
-        let end = start + end_rel;
-        out.push_str(&rewrite_one_tag(&html[start..=end], data_dir));
-        offset = end + 1;
-    }
-    out.push_str(&html[offset..]);
-    out
-}
-
-fn rewrite_one_tag(tag: &str, data_dir: &Path) -> String {
-    let lower = tag.to_ascii_lowercase();
-    let Some(src_at) = lower.find("src=") else { return tag.to_string() };
-    let rest = &tag[src_at + 4..];
-    let quote = rest.chars().next().unwrap_or('\0');
-    if quote != '"' && quote != '\'' {
-        return tag.to_string();
-    }
-    let body = &rest[1..];
-    let Some(end) = body.find(quote) else { return tag.to_string() };
-    let src = &body[..end];
-    let Some(data_url) = rich_path_to_data_url(src, data_dir) else { return tag.to_string() };
-    let mut rewritten = String::new();
-    rewritten.push_str(&tag[..src_at + 5]);
-    rewritten.push_str(&data_url);
-    rewritten.push_str(&rest[1 + end..]);
-    rewritten
-}
-
-fn rich_path_to_data_url(raw: &str, data_dir: &Path) -> Option<String> {
-    let value = raw.trim();
-    if value.is_empty() || value.starts_with("data:") || value.starts_with("http://") || value.starts_with("https://") || value.starts_with("//") || value.starts_with("asset:") || value.starts_with("tauri:") || value.starts_with("blob:") {
-        return None;
-    }
-    let path_raw = value.strip_prefix("file://").unwrap_or(value);
-    let path_raw = if path_raw.starts_with('/') && path_raw.as_bytes().get(2) == Some(&b':') { &path_raw[1..] } else { path_raw };
-    let decoded = urlencoding::decode(path_raw).map(|v| v.into_owned()).unwrap_or_else(|_| path_raw.to_string());
-    let clean = decoded.split(['?', '#']).next().unwrap_or("").trim();
-    let absolute = clean.starts_with('/') || (clean.len() >= 3 && clean.as_bytes()[1] == b':' && matches!(clean.as_bytes()[2], b'\\' | b'/'));
-    if !absolute { return None }
-    inline_image(clean, data_dir)
-}
-
-fn rewrite_fallback(html: &str, data_dir: &Path) -> String {
-    const PREFIX: &str = "<!--TIEZ_RICH_IMAGE:";
-    const SUFFIX: &str = "-->";
-    let Some(start) = html.rfind(PREFIX) else { return html.to_string() };
-    let marker_start = start + PREFIX.len();
-    let Some(end_rel) = html[marker_start..].find(SUFFIX) else { return html.to_string() };
-    let marker_end = marker_start + end_rel;
-    let payload = html[marker_start..marker_end].trim();
-    if payload.is_empty() || payload.starts_with("data:image/") || payload.starts_with("http://asset.localhost/") || payload.starts_with("https://asset.localhost/") {
-        return html.to_string();
-    }
-    let Some(data_url) = inline_image(payload, data_dir) else { return html.to_string() };
-    format!("{}{data_url}{}", &html[..marker_start], &html[marker_end..])
 }

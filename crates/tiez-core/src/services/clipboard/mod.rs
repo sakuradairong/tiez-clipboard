@@ -1521,6 +1521,84 @@ pub use utils::{
     split_rich_html_and_named_formats, truncate_html_for_preview,
 };
 
+/// Store typed cloud data without consulting the clipboard or dereferencing
+/// any path supplied by another device. A matched row is never overwritten.
+pub(crate) fn import_sync_entry(
+    core: &crate::Core,
+    kind: &str,
+    content: &str,
+    html: Option<&str>,
+    tags: &[String],
+) -> crate::error::AppResult<Option<(i64, bool)>> {
+    use crate::database;
+    use crate::error::AppError;
+    use rusqlite::OptionalExtension;
+
+    const MAX_SYNC_TEXT: usize = 24 * 1024 * 1024;
+    if content.trim().is_empty() || database::has_sensitive_tag(tags)
+        || !matches!(kind, "text" | "code" | "url" | "rich_text" | "file" | "video" | "image")
+        || (kind != "image" && content.len() > MAX_SYNC_TEXT)
+        || html.is_some_and(|html| html.len() > MAX_SYNC_TEXT)
+        || std::iter::once(content).chain(html).any(|text| {
+            ["dpapi:", "enc:"].iter().any(|prefix| text.trim_start().get(..prefix.len())
+                .is_some_and(|start| start.eq_ignore_ascii_case(prefix)))
+        })
+    {
+        return Ok(None);
+    }
+    let _capture = core.begin_capture().ok_or_else(|| AppError::Validation("剪贴板正在停止，稍后再同步。".into()))?;
+    let html = html.filter(|_| kind == "rich_text").map(utils::strip_sync_rich_markers);
+    let (generation, policy) = {
+        let generation = core.settings.capture_generation.read().map_err(|err| AppError::Internal(err.to_string()))?;
+        (*generation, pipeline::CapturePolicy::read(core, *generation))
+    };
+    if !policy.accepts_sync_payload(kind, content, html.as_deref()) {
+        return Ok(None);
+    }
+    let hash = if kind == "image" {
+        let Some(hash) = database::sync_inline_image_hash(content) else { return Ok(None); };
+        hash
+    } else {
+        database::calc_text_hash(content) as i64
+    };
+    let entry = database::ClipboardEntry {
+        id: 0,
+        content_type: kind.to_string(),
+        content: content.to_string(),
+        html_content: html,
+        source_app: "云同步".into(),
+        source_app_path: None,
+        timestamp: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64,
+        preview: String::new(),
+        is_pinned: false,
+        tags: Vec::new(),
+        use_count: 0,
+        is_external: false,
+        pinned_order: 0,
+        file_preview_exists: false,
+    };
+    let mut entry = entry;
+    entry.preview = build_entry_preview(kind, &entry.content, entry.html_content.as_deref());
+    let mut conn = core.db.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
+    if core.settings.capture_notice_generation.load(Ordering::Acquire) != generation {
+        return Err(AppError::Validation("采集隐私设置已更改，稍后再同步。".into()));
+    }
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    let found = tx.query_row(
+        "SELECT id FROM clipboard_history WHERE content_type = ?1 AND content_hash = ?2
+         UNION ALL SELECT id FROM clipboard_history WHERE content_type = ?1 AND content = ?3 LIMIT 1",
+        rusqlite::params![kind, hash, content], |row| row.get::<_, i64>(0),
+    ).optional()?;
+    if found.is_some() {
+        return Ok(Some((hash, false)));
+    }
+    core.db.repo.save_with_verified_hash(&tx, &entry, None, hash)?;
+    tx.commit()?;
+    drop(conn);
+    core.host.publish(crate::Event::ClipboardChanged);
+    Ok(Some((hash, true)))
+}
+
 pub fn process_new_entry(
     core: &crate::Core,
     data: ClipboardData,

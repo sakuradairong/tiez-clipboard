@@ -26,6 +26,13 @@ pub fn clipboard_image_roots(data_dir: &Path) -> Vec<PathBuf> {
     roots
 }
 
+/// Only an explicitly managed attachment can cross the sync boundary.
+pub fn read_managed_image(path: &Path, roots: &[PathBuf], max_bytes: usize) -> Option<LocalImageResource> {
+    let root = roots.iter().find(|root| path.parent() == Some(root.as_path()))?;
+    let file = crate::managed_file::open_image_source(root, path).ok()?;
+    read_image_handle(file, max_bytes)
+}
+
 pub fn read_local_image(
     path: &Path,
     trusted_roots: &[PathBuf],
@@ -40,7 +47,10 @@ pub fn read_local_image(
         return None;
     }
 
-    let file = File::open(&path).ok()?;
+    read_image_handle(File::open(&path).ok()?, max_bytes)
+}
+
+fn read_image_handle(file: File, max_bytes: usize) -> Option<LocalImageResource> {
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > max_bytes as u64 {
         return None;
