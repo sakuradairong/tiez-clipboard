@@ -932,8 +932,11 @@ impl SqliteClipboardRepository {
                 let count: i32 = match indexed_count {
                     Some(count) => count,
                     None => conn.prepare_cached(&format!(
+                        "SELECT COUNT(*) FROM clipboard_history INDEXED BY idx_clipboard_history_prunable
+                         WHERE {PRUNABLE_HISTORY}"
+                    )).or_else(|_| conn.prepare_cached(&format!(
                         "SELECT COUNT(*) FROM clipboard_history WHERE {PRUNABLE_HISTORY}"
-                    )).and_then(|mut stmt| stmt.query_row([], |row| row.get(0)))
+                    ))).and_then(|mut stmt| stmt.query_row([], |row| row.get(0)))
                         .map_err(|e| e.to_string())?,
                 };
 
