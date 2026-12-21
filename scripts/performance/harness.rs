@@ -11,8 +11,7 @@ use windows::Win32::Foundation::FILETIME;
 use windows::Win32::System::ProcessStatus::{GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX};
 use windows::Win32::System::Threading::{GetCurrentProcess, GetProcessTimes};
 
-const FIXTURE_ROWS: i64 = 12_000;
-const PAGES: usize = 20;
+const PAGES: usize = 50;
 const IDLE: Duration = Duration::from_secs(6);
 
 struct QuietHost;
@@ -65,6 +64,7 @@ fn cpu_ticks() -> u64 {
 }
 
 fn seed(root: &Path) {
+    let fixture_rows = fixture_rows();
     std::fs::create_dir_all(root).unwrap();
     let mut db = tiez_core::database::init_db(root.join("clipboard.db").to_str().unwrap()).unwrap();
     let images: Vec<_> = (0..8u32).map(|n| {
@@ -84,15 +84,15 @@ fn seed(root: &Path) {
              is_pinned, pinned_order, is_external, tags, content_hash)
             VALUES (?1, ?2, ?3, ?4, 'Synthetic Editor', ?5, ?6, ?7, ?8, ?9, ?10, ?1)").unwrap();
         let mut tag = tx.prepare("INSERT INTO entry_tags(entry_id, tag) VALUES (?1, 'fixture-tag')").unwrap();
-        for id in 1..=FIXTURE_ROWS {
-            let image_index = if id >= FIXTURE_ROWS - 14 && id % 2 == 0 {
-                Some(((FIXTURE_ROWS - id) / 2) as usize)
+        for id in 1..=fixture_rows {
+            let image_index = if id >= fixture_rows - 14 && id % 2 == 0 {
+                Some(((fixture_rows - id) / 2) as usize)
             } else { None };
             let kind = if image_index.is_some() { "image" } else if id % 16 == 0 { "rich_text" } else { "text" };
             let text = if let Some(index) = image_index {
                 images[index].clone()
             } else {
-                format!("synthetic row {id} {} {plain}", if id % 23 == 0 { "needle-fragment" } else { "" })
+                format!("synthetic row {id} {} {plain}", if id % 1543 == 0 { "needle-fragment" } else { "" })
             };
             let tagged = id % 37 == 0;
             let tags = if tagged { "[\"fixture-tag\"]" } else { "[]" };
@@ -109,6 +109,10 @@ fn seed(root: &Path) {
     db.execute_batch("PRAGMA wal_checkpoint(TRUNCATE)").unwrap();
 }
 
+fn fixture_rows() -> i64 {
+    std::env::var("TIEZ_PERF_ROWS").unwrap().parse().unwrap()
+}
+
 async fn wait_page(
     handle: gpui::WindowHandle<crate::model::PanelModel>,
     cx: &mut gpui::AsyncApp,
@@ -122,7 +126,7 @@ async fn wait_page(
     }
 }
 
-fn capture_samples(capture: &Core, label: &str, samples: &mut Samples) {
+fn capture_samples(capture: &Core, label: &str, samples: &mut Samples, wal: Option<&Path>) {
     capture.save_setting("app.persistent_limit".into(), "12000".into()).unwrap();
     capture.settings.persistent.store(true, Ordering::Relaxed);
     capture.settings.deduplicate.store(true, Ordering::Relaxed);
@@ -140,15 +144,33 @@ fn capture_samples(capture: &Core, label: &str, samples: &mut Samples) {
         }
     };
     for batch in 0..13 {
+        tiez_core::performance_capture_timing::begin();
         let cpu = cpu_ticks();
         let since = Instant::now();
         insert_batch(batch);
         samples.time(&time_metric, batch, since);
         samples.record(&cpu_metric, batch, "ms", (cpu_ticks() - cpu) as f64 / 1e4);
+        for (phase, (duration, calls)) in tiez_core::performance_capture_timing::end() {
+            samples.record(&format!("{label}_{phase}"), batch, "ms", duration.as_secs_f64() * 1e3);
+            samples.record(&format!("{label}_{phase}_calls"), batch, "calls", calls as f64);
+        }
+        if let Some(path) = wal {
+            let bytes = std::fs::metadata(path).map_or(0, |metadata| metadata.len());
+            samples.record("capture_disk_wal_bytes", batch, "bytes", bytes as f64);
+        }
     }
     let rows: i64 = capture.db.conn.lock().unwrap().query_row(
         "SELECT COUNT(*) FROM clipboard_history", [], |row| row.get(0)).unwrap();
     samples.record(&format!("{label}_rows"), 0, "rows", rows as f64);
+    if wal.is_some() {
+        let since = Instant::now();
+        let (_, frames, checkpointed): (i64, i64, i64) = capture.db.conn.lock().unwrap().query_row(
+            "PRAGMA wal_checkpoint(PASSIVE)", [], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+        ).unwrap();
+        samples.time("capture_disk_final_checkpoint", 0, since);
+        samples.record("capture_disk_final_wal_frames", 0, "frames", frames as f64);
+        samples.record("capture_disk_final_checkpoint_frames", 0, "frames", checkpointed as f64);
+    }
     if label == "capture_memory" {
         for batch in 0..6 {
             let since = Instant::now();
@@ -182,17 +204,34 @@ fn core_samples(core: &Core, fixture: &Path, capture_dir: PathBuf, samples: &mut
             let since = Instant::now();
             let rows = core.search(term.into(), 500, tags).unwrap();
             samples.time(name, i, since);
+            samples.record(&format!("{name}_rows"), i, "rows", rows.len() as f64);
+            std::hint::black_box(rows);
+        }
+    }
+    samples.memory("after_search", 0);
+    for (name, offset) in [
+        ("page_shallow", 100),
+        ("page_middle", (fixture_rows() / 2) as i32),
+        ("page_deep", (fixture_rows() - 200) as i32),
+    ] {
+        let anchor = core.history(1, offset, None).unwrap().pop().unwrap();
+        for sample in 0..12 {
+            let since = Instant::now();
+            let rows = load_fixture_page(core, offset, &anchor);
+            samples.time(name, sample, since);
+            samples.record(&format!("{name}_rows"), sample, "rows", rows.len() as f64);
             std::hint::black_box(rows);
         }
     }
     let disk = Core::open(capture_dir.clone(), Arc::new(QuietHost)).unwrap();
-    capture_samples(&disk, "capture_disk", samples);
+    capture_samples(&disk, "capture_disk", samples, Some(&capture_dir.join("clipboard.db-wal")));
     drop(disk);
     let conn = Arc::new(std::sync::Mutex::new(tiez_core::database::init_db(":memory:").unwrap()));
     let repo = tiez_core::infrastructure::repository::settings_repo::SqliteSettingsRepository::new(conn.clone());
     let settings = tiez_core::startup::load_settings(&repo);
     let memory = Core::from_connection(conn, capture_dir, &settings, Arc::new(QuietHost));
-    capture_samples(&memory, "capture_memory", samples);
+    capture_samples(&memory, "capture_memory", samples, None);
+    samples.memory("after_capture", 0);
 }
 
 pub(super) fn run(mode: std::ffi::OsString) {
@@ -287,12 +326,13 @@ pub(super) fn run(mode: std::ffi::OsString) {
                 let rows = handle.update(cx, |panel, _, _| panel.filtered.len()).unwrap();
                 samples.time("append_page", page, since);
                 samples.record("append_page_rows", page, "rows", rows as f64);
+                if page == 19 { samples.memory("history_2100", 0); }
             }
             samples.memory("loaded_history", 0);
             for frame in 0..20 {
                 let since = Instant::now();
                 handle.update(cx, |panel, _, _| {
-                    panel.scroll.scroll_to(gpui::ListOffset { item_ix: 1000 + frame * 3, offset_in_item: px(0.) });
+                    panel.scroll.scroll_to(gpui::ListOffset { item_ix: 4500 + frame * 3, offset_in_item: px(0.) });
                 }).unwrap();
                 cx.update_window(handle.into(), |_, window, cx| {
                     window.refresh();
