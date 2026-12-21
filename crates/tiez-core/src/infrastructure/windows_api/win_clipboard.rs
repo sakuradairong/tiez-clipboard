@@ -27,7 +27,7 @@ struct BITMAPINFOHEADER {
 }
 
 fn read_u32_le(raw_data: &[u8], offset: usize) -> Option<u32> {
-    let bytes = raw_data.get(offset..offset + 4)?;
+    let bytes = raw_data.get(offset..offset.checked_add(4)?)?;
     Some(u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
@@ -102,22 +102,70 @@ pub struct NamedClipboardFormat {
     pub data: Vec<u8>,
 }
 
-unsafe fn copy_hglobal_bytes(h_data: windows::Win32::Foundation::HANDLE) -> Option<Vec<u8>> {
-    if h_data.is_invalid() {
-        return None;
+const MAX_IMAGE_BYTES: usize = 96 * 1024 * 1024;
+const MAX_IMAGE_PIXELS: usize = 16 * 1024 * 1024;
+const MAX_IMAGE_EDGE: usize = 8192;
+const MAX_NAMED_BYTES: usize = 8 * 1024 * 1024;
+
+struct OpenClipboardGuard;
+
+impl OpenClipboardGuard {
+    unsafe fn read() -> Option<Self> {
+        OpenClipboard(None).ok().map(|()| Self)
+    }
+}
+
+impl Drop for OpenClipboardGuard {
+    fn drop(&mut self) {
+        let _ = unsafe { CloseClipboard() };
+    }
+}
+
+struct LockedClipboardBuffer {
+    handle: HGLOBAL,
+    bytes: *const u8,
+    size: usize,
+}
+
+impl LockedClipboardBuffer {
+    unsafe fn read(format: u32, budget: usize, _clipboard: &OpenClipboardGuard) -> Option<Self> {
+        let handle = GetClipboardData(format).ok()?;
+        if handle.is_invalid() { return None; }
+        let handle = HGLOBAL(handle.0);
+        let size = GlobalSize(handle);
+        if size == 0 || size > budget { return None; }
+        let bytes = GlobalLock(handle).cast::<u8>();
+        if bytes.is_null() { return None; }
+        Some(Self { handle, bytes, size })
     }
 
-    let h_global = HGLOBAL(h_data.0 as *mut _);
-    let p_data = GlobalLock(h_global);
-    if p_data.is_null() {
-        return None;
+    fn bytes(&self) -> &[u8] {
+        // GlobalSize bounds the locked allocation until Drop.
+        unsafe { std::slice::from_raw_parts(self.bytes, self.size) }
     }
+}
 
-    let data_size = GlobalSize(h_global);
-    let mut buffer = vec![0u8; data_size];
-    std::ptr::copy_nonoverlapping(p_data as *const u8, buffer.as_mut_ptr(), data_size);
-    let _ = GlobalUnlock(h_global);
-    Some(buffer)
+impl Drop for LockedClipboardBuffer {
+    fn drop(&mut self) {
+        let _ = unsafe { GlobalUnlock(self.handle) };
+    }
+}
+
+fn image_dimensions_allowed(width: usize, height: usize) -> bool {
+    (1..=MAX_IMAGE_EDGE).contains(&width)
+        && (1..=MAX_IMAGE_EDGE).contains(&height)
+        && width.checked_mul(height).is_some_and(|pixels| pixels <= MAX_IMAGE_PIXELS)
+}
+
+fn named_image(name: &str) -> bool {
+    matches!(name.to_ascii_lowercase().as_str(),
+        "png" | "image/png" | "jfif" | "jpeg" | "image/jpeg" | "gif" | "image/gif" | "webp" | "image/webp")
+}
+
+fn named_data_allowed(name: &str, bytes: &[u8]) -> bool {
+    !named_image(name) || image::ImageReader::new(std::io::Cursor::new(bytes))
+        .with_guessed_format().ok().and_then(|reader| reader.into_dimensions().ok())
+        .is_some_and(|(width, height)| image_dimensions_allowed(width as usize, height as usize))
 }
 
 unsafe fn clipboard_format_name(format_id: u32) -> Option<String> {
@@ -166,219 +214,108 @@ unsafe fn set_named_clipboard_format_bytes(format_id: u32, data: &[u8]) -> Resul
     ClipboardBuffer::new(data, false)?.publish(format_id)
 }
 
-/// Try to get image from Windows clipboard using native API
-pub unsafe fn get_clipboard_image() -> Option<ImageData> {
-    // Try to open clipboard
-    if OpenClipboard(None).is_err() {
-        return None;
-    }
+struct DibLayout {
+    width: usize,
+    height: usize,
+    top_down: bool,
+    pixel_width: usize,
+    stride: usize,
+    offset: usize,
+    end: usize,
+}
 
-    // Try CF_DIBV5 first (newer format), then CF_DIB
-    let h_dib = match GetClipboardData(CF_DIBV5) {
-        Ok(handle) if !handle.is_invalid() => handle,
-        _ => match GetClipboardData(CF_DIB) {
-            Ok(handle) if !handle.is_invalid() => handle,
-            _ => {
-                let _ = CloseClipboard();
+impl DibLayout {
+    fn read(bytes: &[u8]) -> Option<Self> {
+        if bytes.len() < std::mem::size_of::<BITMAPINFOHEADER>() { return None; }
+        // Clipboard bytes may have arbitrary alignment and header values.
+        let header = unsafe { std::ptr::read_unaligned(bytes.as_ptr().cast::<BITMAPINFOHEADER>()) };
+        let header_size = header.bi_size as usize;
+        let width = usize::try_from(header.bi_width).ok()?;
+        let height = header.bi_height.unsigned_abs() as usize;
+        if !matches!(header_size, 40 | 52 | 56 | 108 | 124)
+            || header_size > bytes.len()
+            || header.bi_planes != 1
+            || !image_dimensions_allowed(width, height)
+            || !matches!(header.bi_bit_count, 24 | 32)
+            || !matches!(header.bi_compression, 0 | 3 | 6)
+        {
+            return None;
+        }
+        let bit_count = usize::from(header.bi_bit_count);
+        let mut offset = header_size;
+        if header.bi_compression != 0 {
+            let mask_size = if header.bi_compression == 6 { 16 } else { 12 };
+            if (header_size != 40 && header_size < 40 + mask_size)
+                || read_u32_le(bytes, 40)? != 0x00ff0000
+                || read_u32_le(bytes, 44)? != 0x0000ff00
+                || read_u32_le(bytes, 48)? != 0x000000ff
+                || (header.bi_compression == 6 && read_u32_le(bytes, 52)? != 0xff000000)
+            {
                 return None;
             }
-        },
-    };
-
-    // Lock the data
-    let h_global = HGLOBAL(h_dib.0 as *mut _);
-    let p_dib = GlobalLock(h_global);
-    if p_dib.is_null() {
-        let _ = CloseClipboard();
-        return None;
+            if header_size == 40 { offset = offset.checked_add(mask_size)?; }
+        }
+        offset = offset.checked_add((header.bi_clr_used as usize).checked_mul(4)?)?;
+        if header_size > 40 {
+            offset = offset.checked_add(detect_appended_bitfields_masks(
+                bytes, offset, bit_count, header.bi_compression,
+            ))?;
+        }
+        let minimum_stride = width.checked_mul(bit_count)?.checked_add(31)?.checked_div(32)?.checked_mul(4)?;
+        let maximum_stride = minimum_stride.checked_add(256)?;
+        let reported_size = header.bi_size_image as usize;
+        let available = bytes.len().checked_sub(offset)?;
+        let stride = if reported_size != 0 {
+            let reported_stride = reported_size / height;
+            if reported_size % height != 0 || reported_stride % 4 != 0
+                || !(minimum_stride..=maximum_stride).contains(&reported_stride)
+            {
+                return None;
+            }
+            reported_stride
+        } else if (available / height) & !3usize <= maximum_stride {
+            ((available / height) & !3usize).max(minimum_stride)
+        } else {
+            minimum_stride
+        };
+        let end = offset.checked_add(stride.checked_mul(height)?)?;
+        if end > bytes.len() { return None; }
+        Some(Self { width, height, top_down: header.bi_height < 0, pixel_width: bit_count / 8, stride, offset, end })
     }
 
-    // Get size and copy raw data to local buffer to minimize lock time
-    let data_size = GlobalSize(h_global);
-    let mut raw_data = vec![0u8; data_size];
-    std::ptr::copy_nonoverlapping(p_dib as *const u8, raw_data.as_mut_ptr(), data_size);
-
-    // Unlock and Close Clipboard IMMEDIATELY
-    let _ = GlobalUnlock(h_global);
-    let _ = CloseClipboard();
-
-    // Process the data offline (without holding clipboard lock)
-    // Wrap in closure just to use ? or early return logic easily
-    let result = (|| {
-        // Read BITMAPINFOHEADER
-        if raw_data.len() < std::mem::size_of::<BITMAPINFOHEADER>() {
-            return None;
+    fn rgba(self, pixels: &[u8]) -> Option<ImageData> {
+        let Self { width, height, top_down, pixel_width, stride, .. } = self;
+        let mut bytes = vec![0; width.checked_mul(height)?.checked_mul(4)?];
+        let mut has_alpha = false;
+        for (y, dest) in bytes.chunks_exact_mut(width * 4).enumerate() {
+            let row = if top_down { y } else { height - 1 - y };
+            let source = &pixels[row * stride..row * stride + width * pixel_width];
+            for (pixel, out) in source.chunks_exact(pixel_width).zip(dest.chunks_exact_mut(4)) {
+                let alpha = pixel.get(3).copied().unwrap_or(255);
+                has_alpha |= alpha != 0;
+                out.copy_from_slice(&[pixel[2], pixel[1], pixel[0], alpha]);
+            }
         }
-        let p_raw = raw_data.as_ptr();
-        let header = *(p_raw as *const BITMAPINFOHEADER);
-
-        let width = header.bi_width.abs() as usize;
-        let height = header.bi_height.abs() as usize;
-        let bit_count = header.bi_bit_count as usize;
-
-        // Calculate sizes
-        let header_size = header.bi_size as usize;
-
-        // Safety check for header size
-        if header_size > raw_data.len() {
-            return None;
+        if !has_alpha {
+            // Some Office producers supply valid RGB with all alpha bytes unset.
+            for alpha in bytes.iter_mut().skip(3).step_by(4) { *alpha = 255; }
         }
+        Some(ImageData { width, height, bytes })
+    }
+}
 
-        let color_table_size = if bit_count <= 8 {
-            let num_colors = if header.bi_clr_used != 0 {
-                header.bi_clr_used as usize
-            } else {
-                1 << bit_count
-            };
-            num_colors * 4 // Each color is 4 bytes (RGBQUAD)
-        } else {
-            0
-        };
-
-        // For BITMAPINFOHEADER (40 bytes), BI_BITFIELDS/BI_ALPHABITFIELDS store
-        // channel masks immediately after the header. If we don't skip them,
-        // pixel data starts with mask bytes -> image appears horizontally shifted.
-        const BI_BITFIELDS: u32 = 3;
-        const BI_ALPHABITFIELDS: u32 = 6;
-        let bitfields_mask_size = if header.bi_size == 40 {
-            match header.bi_compression {
-                BI_BITFIELDS => 12,      // R/G/B masks (3 * DWORD)
-                BI_ALPHABITFIELDS => 16, // R/G/B/A masks (4 * DWORD)
-                _ => 0,
-            }
-        } else {
-            0
-        };
-
-        // Pointer to pixel data
-        let base_pixel_data_offset = header_size + color_table_size + bitfields_mask_size;
-        let extra_mask_size = detect_appended_bitfields_masks(
-            &raw_data,
-            base_pixel_data_offset,
-            bit_count,
-            header.bi_compression,
-        );
-        let pixel_data_offset = base_pixel_data_offset + extra_mask_size;
-
-        if pixel_data_offset > raw_data.len() {
-            return None;
-        }
-
-        let pixel_data_ptr = p_raw.add(pixel_data_offset);
-
-        // Calculate row stride.
-        // Prefer header-reported / buffer-derived stride when valid, because some producers
-        // (e.g. Office clipboard) may use wider row alignment than the classic formula.
-        let row_stride_formula = ((width * bit_count + 31) / 32) * 4;
-        let row_stride_from_header = if header.bi_size_image > 0 && height > 0 {
-            let img_size = header.bi_size_image as usize;
-            if img_size % height == 0 {
-                let candidate = img_size / height;
-                if candidate >= row_stride_formula {
-                    Some(candidate)
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let row_stride_from_buffer = if height > 0 {
-            let available = raw_data.len().saturating_sub(pixel_data_offset);
-            let candidate = (available / height) & !3usize; // keep DWORD alignment
-                                                            // Keep candidate in a sane range to avoid accidental over-read due to oversized HGLOBAL.
-            if candidate >= row_stride_formula && candidate <= row_stride_formula + 256 {
-                Some(candidate)
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let row_stride = row_stride_from_header
-            .or(row_stride_from_buffer)
-            .unwrap_or(row_stride_formula);
-        let required_pixel_data_size = row_stride * height;
-
-        if pixel_data_offset + required_pixel_data_size > raw_data.len() {
-            // Incomplete data
-            return None;
-        }
-
-        // Convert to RGBA
-        let mut rgba_data = vec![0u8; width * height * 4];
-
-        if bit_count == 32 {
-            // 32-bit BGRA
-            let mut alpha_non_zero = 0usize;
-            for y in 0..height {
-                // DIB is bottom-up, so flip vertically
-                let src_y = if header.bi_height > 0 {
-                    height - 1 - y
-                } else {
-                    y
-                };
-                let src_row = pixel_data_ptr.add(src_y * row_stride);
-                let dst_row = (width * 4) * y;
-
-                for x in 0..width {
-                    let src_pixel = src_row.add(x * 4);
-                    let dst_pixel = dst_row + x * 4;
-
-                    rgba_data[dst_pixel] = *src_pixel.add(2); // R
-                    rgba_data[dst_pixel + 1] = *src_pixel.add(1); // G
-                    rgba_data[dst_pixel + 2] = *src_pixel; // B
-                    let alpha = *src_pixel.add(3);
-                    rgba_data[dst_pixel + 3] = alpha; // A
-                    if alpha != 0 {
-                        alpha_non_zero += 1;
-                    }
-                }
-            }
-
-            // Some producers (notably Office clipboard formats) put valid RGB data
-            // with an all-zero alpha channel. Force opaque alpha in that case.
-            if alpha_non_zero == 0 {
-                for i in (3..rgba_data.len()).step_by(4) {
-                    rgba_data[i] = 255;
-                }
-            }
-        } else if bit_count == 24 {
-            // 24-bit BGR
-            for y in 0..height {
-                let src_y = if header.bi_height > 0 {
-                    height - 1 - y
-                } else {
-                    y
-                };
-                let src_row = pixel_data_ptr.add(src_y * row_stride);
-                let dst_row = (width * 4) * y;
-
-                for x in 0..width {
-                    let src_pixel = src_row.add(x * 3);
-                    let dst_pixel = dst_row + x * 4;
-
-                    rgba_data[dst_pixel] = *src_pixel.add(2); // R
-                    rgba_data[dst_pixel + 1] = *src_pixel.add(1); // G
-                    rgba_data[dst_pixel + 2] = *src_pixel; // B
-                    rgba_data[dst_pixel + 3] = 255; // A (opaque)
-                }
-            }
-        } else {
-            // println!("❌ Unsupported bit depth: {}", bit_count); // Fail silently or log
-            return None;
-        }
-
-        Some(ImageData {
-            width,
-            height,
-            bytes: rgba_data,
-        })
-    })();
-
-    result
+pub unsafe fn get_clipboard_image() -> Option<ImageData> {
+    let (layout, pixels) = {
+        let clipboard = OpenClipboardGuard::read()?;
+        [CF_DIBV5, CF_DIB].into_iter().find_map(|format| {
+            let locked = LockedClipboardBuffer::read(format, MAX_IMAGE_BYTES, &clipboard)?;
+            let bytes = locked.bytes();
+            let layout = DibLayout::read(bytes)?;
+            let pixels = bytes.get(layout.offset..layout.end)?.to_vec();
+            Some((layout, pixels))
+        })?
+    };
+    layout.rgba(&pixels)
 }
 
 #[cfg(test)]
@@ -406,83 +343,39 @@ mod tests {
 }
 const CF_HDROP: u32 = 15;
 
-/// Try to get file paths from Windows clipboard (CF_HDROP)
+/// Read a bounded DROPFILES list. Reject an incomplete double terminator.
 pub unsafe fn get_clipboard_files() -> Option<Vec<String>> {
-    if OpenClipboard(None).is_err() {
-        return None;
-    }
-
-    let result = (|| {
-        let h_drop = match GetClipboardData(CF_HDROP) {
-            Ok(handle) if !handle.is_invalid() => handle,
-            _ => return None,
+    const MAX_FILES: usize = 512;
+    const MAX_PATH_UNITS: usize = 32_767;
+    const MAX_LIST_BYTES: usize = 1024 * 1024;
+    let clipboard = OpenClipboardGuard::read()?;
+    let locked = LockedClipboardBuffer::read(CF_HDROP, MAX_LIST_BYTES, &clipboard)?;
+    let bytes = locked.bytes();
+    let offset = read_u32_le(bytes, 0)? as usize;
+    let wide = read_u32_le(bytes, 16)? != 0;
+    if offset < 20 || (wide && offset % 2 != 0) { return None; }
+    let mut remaining = bytes.get(offset..)?;
+    let mut files = Vec::new();
+    loop {
+        let path = if wide {
+            let end = remaining.chunks_exact(2).position(|unit| unit == [0, 0])?;
+            if end == 0 { break; }
+            if end > MAX_PATH_UNITS || files.len() == MAX_FILES { return None; }
+            let units: Vec<_> = remaining[..end * 2].chunks_exact(2)
+                .map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect();
+            remaining = &remaining[(end + 1) * 2..];
+            String::from_utf16(&units).ok()?
+        } else {
+            let end = remaining.iter().position(|&byte| byte == 0)?;
+            if end == 0 { break; }
+            if end > MAX_PATH_UNITS || files.len() == MAX_FILES { return None; }
+            let path = std::str::from_utf8(&remaining[..end]).ok()?.to_owned();
+            remaining = &remaining[end + 1..];
+            path
         };
-
-        let h_global = HGLOBAL(h_drop.0 as *mut _);
-        let p_drop = GlobalLock(h_global);
-        if p_drop.is_null() {
-            return None;
-        }
-
-        // DROPFILES struct manually parsed
-        // offset 0: pFiles (DWORD)
-        // offset 16: fWide (BOOL)
-        let p_base = p_drop as *const u8;
-        let p_files_val = *(p_base as *const u32);
-        let f_wide = *(p_base.add(16) as *const i32);
-
-        let mut files = Vec::new();
-        let files_start = p_base.add(p_files_val as usize);
-
-        if f_wide != 0 {
-            // Unicode (UTF-16)
-            let mut ptr = files_start as *const u16;
-            loop {
-                let mut len = 0;
-                while *ptr.add(len) != 0 {
-                    len += 1;
-                }
-                if len == 0 {
-                    break;
-                } // Double null terminator found
-
-                let slice = std::slice::from_raw_parts(ptr, len);
-                if let Ok(path) = String::from_utf16(slice) {
-                    files.push(path);
-                }
-                ptr = ptr.add(len + 1);
-            }
-        } else {
-            // ANSI - Basic ASCII support as fallback
-            let mut ptr = files_start as *const u8;
-            loop {
-                let mut len = 0;
-                while *ptr.add(len) != 0 {
-                    len += 1;
-                }
-                if len == 0 {
-                    break;
-                }
-
-                let slice = std::slice::from_raw_parts(ptr, len);
-                if let Ok(path) = std::str::from_utf8(slice) {
-                    files.push(path.to_string());
-                }
-                ptr = ptr.add(len + 1);
-            }
-        }
-
-        let _ = GlobalUnlock(h_global);
-
-        if files.is_empty() {
-            None
-        } else {
-            Some(files)
-        }
-    })();
-
-    let _ = CloseClipboard();
-    result
+        files.push(path);
+    }
+    (!files.is_empty()).then_some(files)
 }
 
 pub(crate) trait ClipboardWrite: Sync {
@@ -561,30 +454,14 @@ pub unsafe fn clear_clipboard() -> Result<(), String> {
 pub unsafe fn get_clipboard_raw_format(format_name: &str) -> Option<Vec<u8>> {
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 
-    if OpenClipboard(None).is_err() {
-        return None;
-    }
-
-    let result = (|| {
-        let name_w: Vec<u16> = format_name
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let format_id = RegisterClipboardFormatW(windows::core::PCWSTR(name_w.as_ptr()));
-        if format_id == 0 {
-            return None;
-        }
-
-        let h_data = match GetClipboardData(format_id) {
-            Ok(handle) => handle,
-            Err(_) => return None,
-        };
-
-        copy_hglobal_bytes(h_data)
-    })();
-
-    let _ = CloseClipboard();
-    result
+    let clipboard = OpenClipboardGuard::read()?;
+    let name: Vec<u16> = format_name.encode_utf16().chain(std::iter::once(0)).collect();
+    let format = RegisterClipboardFormatW(windows::core::PCWSTR(name.as_ptr()));
+    if format == 0 { return None; }
+    let budget = if named_image(format_name) { MAX_IMAGE_BYTES } else { MAX_NAMED_BYTES };
+    let locked = LockedClipboardBuffer::read(format, budget, &clipboard)?;
+    let bytes = locked.bytes();
+    named_data_allowed(format_name, bytes).then(|| bytes.to_vec())
 }
 
 /// Enumerate registered clipboard formats with HGLOBAL-backed payloads.
@@ -593,54 +470,23 @@ pub unsafe fn get_named_clipboard_formats(
     max_format_bytes: usize,
     max_total_bytes: usize,
 ) -> Vec<NamedClipboardFormat> {
-    if OpenClipboard(None).is_err() {
-        return Vec::new();
-    }
-
-    let result = (|| {
-        let mut formats = Vec::new();
-        let mut total_bytes = 0usize;
-        let mut current_id = 0u32;
-
-        loop {
-            current_id = EnumClipboardFormats(current_id);
-            if current_id == 0 {
-                break;
-            }
-
-            let Some(name) = clipboard_format_name(current_id) else {
-                continue;
-            };
-
-            let h_data = match GetClipboardData(current_id) {
-                Ok(handle) => handle,
-                Err(_) => continue,
-            };
-
-            let Some(data) = copy_hglobal_bytes(h_data) else {
-                continue;
-            };
-
-            if data.is_empty() || data.len() > max_format_bytes {
-                continue;
-            }
-
-            if total_bytes.saturating_add(data.len()) > max_total_bytes {
-                continue;
-            }
-
-            total_bytes = total_bytes.saturating_add(data.len());
-            formats.push(NamedClipboardFormat { name, data });
-            if formats.len() >= max_formats {
-                break;
-            }
+    let Some(clipboard) = OpenClipboardGuard::read() else { return Vec::new(); };
+    let mut formats = Vec::new();
+    let mut remaining = max_total_bytes;
+    let mut format = 0;
+    while formats.len() < max_formats && remaining > 0 {
+        format = EnumClipboardFormats(format);
+        if format == 0 { break; }
+        let Some(name) = clipboard_format_name(format) else { continue; };
+        let budget = max_format_bytes.min(remaining).min(MAX_NAMED_BYTES);
+        let Some(locked) = LockedClipboardBuffer::read(format, budget, &clipboard) else { continue; };
+        let bytes = locked.bytes();
+        if named_data_allowed(&name, bytes) {
+            remaining -= bytes.len();
+            formats.push(NamedClipboardFormat { name, data: bytes.to_vec() });
         }
-
-        formats
-    })();
-
-    let _ = CloseClipboard();
-    result
+    }
+    formats
 }
 
 unsafe fn set_clipboard_text_and_html_inner(

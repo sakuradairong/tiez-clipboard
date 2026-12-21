@@ -726,8 +726,11 @@ pub fn start_clipboard_monitor(core: crate::Core) {
             .as_millis() as u64;
 
         // Include CF_HDROP before deduplication and reuse the same file snapshot.
-        let clipboard_files = unsafe {
-            crate::infrastructure::windows_api::win_clipboard::get_clipboard_files()
+        let capture_files = app.settings.capture_files.load(Ordering::Relaxed);
+        let clipboard_files = if should_capture_file_entries(capture_files) {
+            unsafe { crate::infrastructure::windows_api::win_clipboard::get_clipboard_files() }
+        } else {
+            None
         };
         if !still_current() { return; }
         let preflight_text = read_clipboard_text_once(&mut clipboard, &mut cached_text);
