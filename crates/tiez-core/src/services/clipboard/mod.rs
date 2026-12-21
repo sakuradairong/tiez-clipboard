@@ -233,14 +233,10 @@ fn read_clipboard_text_fresh() -> Option<String> {
 
 fn read_clipboard_image_once(
     cache: &mut Option<Option<crate::infrastructure::windows_api::win_clipboard::ImageData>>,
-) -> Option<crate::infrastructure::windows_api::win_clipboard::ImageData> {
-    if let Some(value) = cache.as_ref() {
-        return value.clone();
-    }
-
-    let value = unsafe { crate::infrastructure::windows_api::win_clipboard::get_clipboard_image() };
-    *cache = Some(value.clone());
-    value
+) -> Option<&crate::infrastructure::windows_api::win_clipboard::ImageData> {
+    cache.get_or_insert_with(|| unsafe {
+        crate::infrastructure::windows_api::win_clipboard::get_clipboard_image()
+    }).as_ref()
 }
 
 fn is_likely_rich_text_source(
@@ -731,22 +727,30 @@ pub fn start_clipboard_monitor(core: crate::Core) {
         let clipboard_files = unsafe {
             crate::infrastructure::windows_api::win_clipboard::get_clipboard_files()
         };
+        if !still_current() { return; }
         let preflight_text = read_clipboard_text_once(&mut clipboard, &mut cached_text);
+        let preflight_text = preflight_text.filter(|_| still_current());
+        if preflight_text.is_none() {
+            cached_text = Some(None);
+        }
         // Keep bitmap rendering lazy for Office/WPS delayed-rendering providers.
-        let preflight_image = if is_likely_rich_text_source(&source_snapshot) {
+        let preflight_image = if !still_current() || is_likely_rich_text_source(&source_snapshot) {
             None
         } else {
-            read_clipboard_image_once(&mut cached_image)
+            read_clipboard_image_once(&mut cached_image).filter(|_| still_current())
         };
         let bitmap_from_preflight = preflight_image.is_some();
-        let rich_candidate = app.settings.capture_rich_text.load(Ordering::Relaxed)
+        let rich_candidate = still_current() && app.settings.capture_rich_text.load(Ordering::Relaxed)
             && (is_likely_rich_text_source(&source_snapshot) || has_rich_text_candidate_format());
-        let current_content_hash = if rich_candidate { None } else { clipboard_preflight_hash(
-            preflight_text.as_deref(),
-            preflight_image.as_ref().map(|image| image.bytes.as_slice()),
-            clipboard_files.as_deref(),
-        ) };
-        if !still_current() { return; }
+        let current_content_hash = if rich_candidate {
+            None
+        } else {
+            clipboard_preflight_hash(
+                preflight_text.as_deref(),
+                preflight_image.map(|image| image.bytes.as_slice()),
+                clipboard_files.as_deref(),
+            )
+        };
 
         // If content is identical to last processed content within 2000ms window, skip.
         // Rich text sources (Office/WPS) may fire multiple clipboard events over >500ms
@@ -1012,7 +1016,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                     // Fast path: try native PNG/JPEG clipboard formats first.
                     // Browsers often provide these alongside CF_DIB, and using
                     // them directly avoids the expensive bitmap → PNG encode.
-                    let fast_data_url: Option<(String, u64, u64, bool)> = {
+                    let fast_data_url: Option<(String, u64, u64)> = {
                         use std::hash::{Hash, Hasher};
                         let mut result = None;
                         for name in ["PNG", "image/png", "JFIF", "JPEG", "image/jpeg"] {
@@ -1020,8 +1024,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                             if let Some(raw) =
                                 crate::infrastructure::windows_api::win_clipboard::get_clipboard_raw_format(name)
                             {
-                                let verified = still_current();
-                                if !verified { break; }
+                                if !still_current() { break; }
                                 if raw.len() > 8 && raw[..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
                                     let mut hasher = std::collections::hash_map::DefaultHasher::new();
                                     raw.hash(&mut hasher);
@@ -1033,7 +1036,6 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                                         format!("data:image/png;base64,{}", b64),
                                         hash,
                                         visual_hash,
-                                        verified,
                                     ));
                                     break;
                                 }
@@ -1048,7 +1050,6 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                                         format!("data:image/jpeg;base64,{}", b64),
                                         hash,
                                         visual_hash,
-                                        verified,
                                     ));
                                     break;
                                 }
@@ -1057,14 +1058,14 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                         result
                     };
 
-                    if let Some((data_url, hash, visual_hash, verified)) = fast_data_url {
+                    if let Some((data_url, hash, visual_hash)) = fast_data_url {
                         if hash != monitor_state.last_image_hash {
                             if should_ignore_recent_image_echo(hash, visual_hash) {
                                 clear_recent_image_echo_state();
                                 handled = true;
                             } else {
                                 snapshot = Some(Snapshot::Ready(ClipboardData::Image { data_url }));
-                                snapshot_verified = verified;
+                                snapshot_verified = true;
                                 handled = true;
                             }
                             monitor_state.last_image_hash = hash;
@@ -1075,7 +1076,8 @@ pub fn start_clipboard_monitor(core: crate::Core) {
 
                     // Slow fallback: read CF_DIB bitmap and encode to PNG
                     if !handled && (bitmap_from_preflight || still_current()) {
-                        if let Some(image) = read_clipboard_image_once(&mut cached_image) {
+                        read_clipboard_image_once(&mut cached_image);
+                        if let Some(image) = cached_image.take().flatten() {
                             let bitmap_verified = bitmap_from_preflight || still_current();
                             use std::hash::{Hash, Hasher};
                             let mut hasher = std::collections::hash_map::DefaultHasher::new();
