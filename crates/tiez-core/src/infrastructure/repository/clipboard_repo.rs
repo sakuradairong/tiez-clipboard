@@ -925,11 +925,17 @@ impl SqliteClipboardRepository {
         {
             if let Ok(limit) = limit_str.parse::<i32>() {
                 // Count non-pinned entries
-                let count: i32 = conn.prepare_cached(&format!(
-                    "SELECT COUNT(*) FROM clipboard_history
-                     WHERE {PRUNABLE_HISTORY}"
-                )).and_then(|mut stmt| stmt.query_row([], |row| row.get(0)))
-                    .map_err(|e| e.to_string())?;
+                #[cfg(not(feature = "portable"))]
+                let indexed_count = super::search_index::prunable_count(conn);
+                #[cfg(feature = "portable")]
+                let indexed_count = None;
+                let count: i32 = match indexed_count {
+                    Some(count) => count,
+                    None => conn.prepare_cached(&format!(
+                        "SELECT COUNT(*) FROM clipboard_history WHERE {PRUNABLE_HISTORY}"
+                    )).and_then(|mut stmt| stmt.query_row([], |row| row.get(0)))
+                        .map_err(|e| e.to_string())?,
+                };
 
                 if count > limit {
                     // First, get the IDs that will be deleted
