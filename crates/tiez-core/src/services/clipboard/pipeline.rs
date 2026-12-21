@@ -522,7 +522,6 @@ impl PipelineStage for PersistenceStage {
 
             let needs_stored_metadata = entry.id > 0 || entry.content_type == "image";
             if let Ok(id) = db_state.repo.save_with_conn(&conn, entry, Some(&data_dir)) {
-                if let Some(checkpoint) = &ctx.core.checkpoint { checkpoint.captured(); }
                 entry.id = id;
                 if needs_stored_metadata && db_state.repo.read_capture_metadata(&conn, entry).is_err() {
                     ctx.core.host.publish(crate::Event::ClipboardChanged);
