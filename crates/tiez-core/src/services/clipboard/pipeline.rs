@@ -296,7 +296,7 @@ impl PipelineStage for ValidationStage {
             let entry = ctx.entry.as_ref().unwrap();
             let queue_state = &ctx.core.paste_queue;
             let queue = queue_state.0.lock().unwrap();
-            if queue.last_action_was_paste {
+            if queue.last_action_was_paste && ctx.timestamp as u64 >= queue.last_paste_timestamp_ms {
                 let now_ms = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
@@ -502,8 +502,17 @@ impl PipelineStage for PersistenceStage {
                 {
                     for rid in deleted_ids {
                         ctx.core.host.publish(crate::Event::ClipboardRemoved(rid));
+                        if rid == id { ctx.should_stop = true; }
                     }
+                } else {
+                    // A prune can fail after removing one or more older rows.
+                    ctx.core.host.publish(crate::Event::ClipboardChanged);
                 }
+            } else {
+                // Deduplication can assign an existing positive ID before SQL
+                // fails. Do not publish the rejected update or drop a session copy.
+                ctx.should_stop = true;
+                eprintln!("[ERROR] Could not store clipboard capture");
             }
         } else {
             // Session-only items
@@ -594,7 +603,7 @@ impl PipelineStage for DistributionStage {
         if settings.sequential_mode.load(Ordering::Relaxed) {
             let queue_state = &ctx.core.paste_queue;
             let mut queue = queue_state.0.lock().unwrap();
-            if queue.last_action_was_paste {
+            if queue.last_action_was_paste && ctx.timestamp as u64 >= queue.last_paste_timestamp_ms {
                 queue.items.clear();
                 queue.last_action_was_paste = false;
                 queue.last_pasted_content = None;
