@@ -146,7 +146,7 @@ fn render_search_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Di
 }
 
 fn render_pinned_toggle(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> impl IntoElement {
-    let count = model.entries.iter().filter(|e| e.is_pinned).count();
+    let count = model.pinned_count;
     let color = cx.theme().muted_foreground;
     keyboard_button(h_flex().id("pinned-group").w_full().flex_none().px_3().h(px(26.)).gap_1().items_center()
         .cursor_pointer().text_size(px(11.)).text_color(cx.theme().muted_foreground)
