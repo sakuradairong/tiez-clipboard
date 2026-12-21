@@ -6,7 +6,9 @@ use std::time::Duration;
 use crate::database::{known_history_tags_sql, sensitive_history_tags_sql, DbState};
 use crate::infrastructure::repository::settings_repo::SettingsRepository;
 
-const ALIGNMENT_SETTING: &str = "db.sensitive_alignment_v2_done";
+// Earlier builds allowed peers to write the v2 flag. Ignore those flags
+// and rerun once before accepting the new local completion marker.
+const ALIGNMENT_SETTING: &str = "db.sensitive_alignment_v3_done";
 
 pub fn spawn_sensitive_alignment(db_state: Arc<DbState>) -> Arc<AtomicBool> {
     let worker_finished = Arc::new(AtomicBool::new(false));

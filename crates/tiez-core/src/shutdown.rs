@@ -18,6 +18,7 @@ impl Drop for WriteGuard {
 }
 
 impl WriteLifecycle {
+    #[cfg(not(feature = "portable"))]
     pub(crate) fn has_active_work(&self) -> bool {
         self.active.load(Ordering::Acquire) != 0
     }

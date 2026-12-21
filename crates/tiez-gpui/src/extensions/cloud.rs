@@ -308,6 +308,7 @@ pub fn apply_items(core: &Core, items: &[Item], prefs: &Prefs) -> (usize, u64) {
     APPLYING.store(true, Ordering::SeqCst);
     let mut applied = 0usize;
     for item in items {
+        if !cloud_protocol::item_payload_is_public(item) { continue; }
         if item.deleted_at > 0 && item.content_hash == 0 {
             continue;
         }
@@ -321,11 +322,9 @@ pub fn apply_items(core: &Core, items: &[Item], prefs: &Prefs) -> (usize, u64) {
             continue;
         }
         if item.deleted_at > 0 {
-            if let Some(id) = find_id(core, &item.content_type, item.content_hash) {
-                if core.delete(id).is_ok() {
-                    cloud_protocol::record_digest(core, item);
-                    applied += 1;
-                }
+            if matches!(core.delete_from_sync(&item.content_type, item.content_hash, item.deleted_at), Ok(true)) {
+                cloud_protocol::record_digest(core, item);
+                applied += 1;
             }
             continue;
         }

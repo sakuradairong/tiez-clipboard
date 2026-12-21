@@ -66,7 +66,7 @@ fn setup(conn: &Connection, wake: mpsc::SyncSender<()>, available: Arc<AtomicBoo
          INSERT OR IGNORE INTO tiez_dirty(id) VALUES ({id});
          SELECT tiez_search_wake();"
     );
-    let tracked = |id: &str| format!("(SELECT ready OR {id} <= cursor FROM tiez_progress)");
+    let tracked = |id: &str| format!("(CASE WHEN tiez_search_available() THEN (SELECT ready OR {id} <= cursor FROM tiez_progress) ELSE 0 END)");
     let new = refresh("new.id");
     let old = "DELETE FROM tiez_postings WHERE rowid = old.id;
         DELETE FROM tiez_scan WHERE id = old.id; DELETE FROM tiez_dirty WHERE id = old.id;";
@@ -286,7 +286,17 @@ pub(crate) fn spawn(db: &Arc<DbState>, lifecycle: &Arc<WriteLifecycle>) {
                         available.store(false, Ordering::Release);
                         eprintln!("Search index unavailable: {failure:?}");
                         if let Err(err) = discard(&conn) {
-                            eprintln!("Search index cleanup failed: {err}");
+                            eprintln!("Search index cleanup deferred: {err}");
+                            drop(conn);
+                            drop(_work);
+                            for _ in 0..3 {
+                                std::thread::sleep(Duration::from_millis(100));
+                                let Some(_work) = lifecycle.begin() else { return; };
+                                if let Ok(conn) = db.conn.try_lock() {
+                                    if discard(&conn).is_ok() { return; }
+                                }
+                            }
+                            eprintln!("Search index remains disabled after cleanup retries.");
                         }
                         return;
                     }
