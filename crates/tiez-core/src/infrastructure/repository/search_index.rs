@@ -121,8 +121,10 @@ fn step(conn: &Connection) -> Result<bool> {
     if let Some(last) = last {
         let predicate = cursor.map_or_else(|| format!("id <= {last}"), |cursor| format!("id > {cursor} AND id <= {last}"));
         tx.execute_batch(&index_rows(&predicate))?;
+        // The rowid range is already bounded. A pin-first index would scan
+        // the unpinned history again on every batch of a large predecessor.
         tx.execute_batch(&format!("UPDATE tiez_progress SET prunable = prunable + (
-            SELECT COUNT(*) FROM main.clipboard_history WHERE ({predicate}) AND ({PRUNABLE_HISTORY})
+            SELECT COUNT(*) FROM main.clipboard_history NOT INDEXED WHERE ({predicate}) AND ({PRUNABLE_HISTORY})
         ) WHERE prunable IS NOT NULL;"))?;
         tx.execute("UPDATE tiez_progress SET cursor = ?1", [last])?;
     } else {
