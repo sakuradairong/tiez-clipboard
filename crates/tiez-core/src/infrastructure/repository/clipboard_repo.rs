@@ -542,9 +542,6 @@ impl SqliteClipboardRepository {
         entry: &ClipboardEntry,
         data_dir: Option<&std::path::Path>,
     ) -> Result<i64, String> {
-        // Encrypt only when explicitly marked as sensitive
-        let should_encrypt = has_sensitive_tag(&entry.tags);
-
         use std::borrow::Cow;
         let mut final_content = Cow::Borrowed(entry.content.as_str());
         let mut final_is_external = entry.is_external;
@@ -578,14 +575,6 @@ impl SqliteClipboardRepository {
             calc_text_hash(&final_content) as i64
         };
 
-        let store_text = |text: &'_ str| self.maybe_encrypt_text(text);
-        let stored_content = should_encrypt.then(|| store_text(&final_content));
-        let stored_preview = should_encrypt.then(|| store_text(&entry.preview));
-        let stored_html = entry.html_content.as_deref().filter(|_| should_encrypt).map(store_text);
-        let content = stored_content.as_deref().unwrap_or(&final_content);
-        let preview = stored_preview.as_deref().unwrap_or(&entry.preview);
-        let html_content = stored_html.as_deref().or(entry.html_content.as_deref());
-
         let mut seen: HashSet<String> = HashSet::new();
         let mut cleaned_tags: Vec<String> = Vec::new();
         for tag in &entry.tags {
@@ -618,9 +607,32 @@ impl SqliteClipboardRepository {
                         }
                     }
                 }
+            } else {
+                return Err("could not read the existing clipboard tags".into());
             }
         }
 
+        // A reused row can inherit sensitive tags from storage. Use those
+        // effective tags before deciding how to store the new payload.
+        let should_encrypt = has_sensitive_tag(&cleaned_tags);
+        let store_text = |text: &str| -> Result<String, String> {
+            #[cfg(all(windows, not(feature = "portable")))]
+            {
+                if text.starts_with(ENCRYPT_PREFIX) && encryption::decrypt_value(text).is_some() {
+                    return Ok(text.to_owned());
+                }
+                encryption::encrypt_value(text).ok_or_else(|| "could not protect sensitive clipboard content".into())
+            }
+            #[cfg(any(not(windows), feature = "portable"))]
+            Ok(self.maybe_encrypt_text(text))
+        };
+        let stored_content = should_encrypt.then(|| store_text(&final_content)).transpose()?;
+        let stored_preview = should_encrypt.then(|| store_text(&entry.preview)).transpose()?;
+        let stored_html = entry.html_content.as_deref().filter(|_| should_encrypt)
+            .map(store_text).transpose()?;
+        let content = stored_content.as_deref().unwrap_or(&final_content);
+        let preview = stored_preview.as_deref().unwrap_or(&entry.preview);
+        let html_content = stored_html.as_deref().or(entry.html_content.as_deref());
         let tags_json = serde_json::to_string(&cleaned_tags).unwrap_or_else(|_| "[]".to_string());
 
         with_repository_savepoint(conn, || {

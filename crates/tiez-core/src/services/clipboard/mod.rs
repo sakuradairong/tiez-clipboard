@@ -413,6 +413,7 @@ pub fn capture_preserved_named_formats_from_clipboard(
     Vec::new()
 }
 
+#[cfg(target_os = "windows")]
 fn has_rich_text_candidate_format() -> bool {
     use windows::core::w;
     use windows::Win32::System::DataExchange::{IsClipboardFormatAvailable, RegisterClipboardFormatW};
@@ -609,7 +610,7 @@ pub fn clipboard_image_fallback_data_url() -> Option<String> {
 pub fn start_clipboard_monitor(core: crate::Core) {
     use std::sync::{Arc, Mutex};
     use crate::infrastructure::windows_api::window_tracker::{ActiveAppInfo, is_own_process_window};
-    use crate::infrastructure::windows_api::win_clipboard::get_clipboard_sequence_number;
+    use crate::infrastructure::windows_api::win_clipboard::{get_clipboard_sequence_number, ImageData};
     use windows::Win32::System::DataExchange::GetClipboardOwner;
 
     #[derive(Clone)]
@@ -632,8 +633,12 @@ pub fn start_clipboard_monitor(core: crate::Core) {
     // A single producer reads clipboard formats while a single consumer
     // serializes owned snapshots. A full queue blocks the reader, never the
     // window procedure, and never evicts a snapshot already read.
+    enum Snapshot {
+        Ready(ClipboardData),
+        Bitmap(ImageData),
+    }
     let (send, receive) = std::sync::mpsc::sync_channel::<(
-        crate::shutdown::CaptureGuard, ClipboardData, ActiveAppInfo, i64, Option<String>,
+        crate::shutdown::CaptureGuard, Snapshot, ActiveAppInfo, i64, Option<String>,
     )>(8);
     let writer = core.clone();
     std::thread::spawn(move || {
@@ -646,6 +651,21 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                 });
                 if !is_missing { continue; }
             }
+            let data = match data {
+                Snapshot::Ready(data) => data,
+                Snapshot::Bitmap(image) => {
+                    let Some(bitmap) = image::RgbaImage::from_raw(
+                        image.width as u32, image.height as u32, image.bytes,
+                    ) else { continue; };
+                    let mut bytes = std::io::Cursor::new(Vec::new());
+                    if let Err(error) = bitmap.write_to(&mut bytes, image::ImageFormat::Png) {
+                        eprintln!("[ERROR] Could not encode copied bitmap: {error}");
+                        continue;
+                    }
+                    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes.into_inner());
+                    ClipboardData::Image { data_url: format!("data:image/png;base64,{encoded}") }
+                }
+            };
             last_timestamp = timestamp.max(last_timestamp.saturating_add(1));
             run_capture(&writer, data, Some(source), Some(last_timestamp));
         }
@@ -718,6 +738,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
         } else {
             read_clipboard_image_once(&mut cached_image)
         };
+        let bitmap_from_preflight = preflight_image.is_some();
         let rich_candidate = app.settings.capture_rich_text.load(Ordering::Relaxed)
             && (is_likely_rich_text_source(&source_snapshot) || has_rich_text_candidate_format());
         let current_content_hash = if rich_candidate { None } else { clipboard_preflight_hash(
@@ -780,7 +801,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                             files,
                             settings.capture_files.load(Ordering::Relaxed),
                         ) {
-                            snapshot = Some(data);
+                            snapshot = Some(Snapshot::Ready(data));
                             snapshot_verified = true; // CF_HDROP was copied and checked above.
                             repeated_file = same_files.then_some(content);
                         }
@@ -790,10 +811,11 @@ pub fn start_clipboard_monitor(core: crate::Core) {
             }
         }
 
-        let clipboard_gif_data = if handled {
-            None
-        } else {
+        let clipboard_gif_data = if !handled && still_current() {
             clipboard_gif_payload()
+                .filter(|_| still_current())
+        } else {
+            None
         };
 
         if !handled {
@@ -893,17 +915,17 @@ pub fn start_clipboard_monitor(core: crate::Core) {
 
                         cached_html_animated_image = Some(html_animated_gif_fallback);
 
-                        if !prefer_image {
+                        if !prefer_image || !still_current() {
                             if !still_current() {
                                 // The base text and HTML were read as one sequence.
                                 // Drop later attachment reads from the new clipboard.
                                 html_to_store = html;
                             }
                             monitor_state.last_text = normalized_text.clone();
-                            snapshot = Some(ClipboardData::RichText {
+                            snapshot = Some(Snapshot::Ready(ClipboardData::RichText {
                                     text: normalized_text,
                                     html: html_to_store,
-                            });
+                            }));
                             snapshot_verified = true;
                             handled = true;
 
@@ -930,7 +952,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
             unsafe {
                 let gif_data_opt = clipboard_gif_data;
 
-                let animated_image_fallback = if gif_data_opt.is_none() {
+                let animated_image_fallback = if gif_data_opt.is_none() && still_current() {
                     resolve_animated_image_fallback(
                         cached_html_animated_image,
                         clipboard_html_animated_image_data_url,
@@ -938,7 +960,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                             read_clipboard_text_fresh()
                                 .and_then(|text| extract_animated_image_data_url_from_text(&text))
                         },
-                    )
+                    ).filter(|_| still_current())
                 } else {
                     None
                 };
@@ -958,9 +980,10 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                         } else {
                             let mime = animated_image_mime(&gif_data).unwrap_or("image/gif");
                             let b64 = base64::engine::general_purpose::STANDARD.encode(gif_data);
-                            snapshot = Some(ClipboardData::Image {
+                            snapshot = Some(Snapshot::Ready(ClipboardData::Image {
                                     data_url: format!("data:{};base64,{}", mime, b64),
-                            });
+                            }));
+                            snapshot_verified = true;
                             monitor_state.last_text = String::new();
                         }
                         monitor_state.last_image_hash = hash;
@@ -977,7 +1000,8 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                         if should_ignore_recent_image_echo(hash, visual_hash) {
                             clear_recent_image_echo_state();
                         } else {
-                            snapshot = Some(ClipboardData::Image { data_url });
+                            snapshot = Some(Snapshot::Ready(ClipboardData::Image { data_url }));
+                            snapshot_verified = true;
                             monitor_state.last_text = String::new();
                         }
                         monitor_state.last_image_hash = hash;
@@ -988,13 +1012,16 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                     // Fast path: try native PNG/JPEG clipboard formats first.
                     // Browsers often provide these alongside CF_DIB, and using
                     // them directly avoids the expensive bitmap → PNG encode.
-                    let fast_data_url: Option<(String, u64, u64)> = {
+                    let fast_data_url: Option<(String, u64, u64, bool)> = {
                         use std::hash::{Hash, Hasher};
                         let mut result = None;
                         for name in ["PNG", "image/png", "JFIF", "JPEG", "image/jpeg"] {
+                            if !still_current() { break; }
                             if let Some(raw) =
                                 crate::infrastructure::windows_api::win_clipboard::get_clipboard_raw_format(name)
                             {
+                                let verified = still_current();
+                                if !verified { break; }
                                 if raw.len() > 8 && raw[..8] == [0x89, 0x50, 0x4E, 0x47, 0x0D, 0x0A, 0x1A, 0x0A] {
                                     let mut hasher = std::collections::hash_map::DefaultHasher::new();
                                     raw.hash(&mut hasher);
@@ -1006,6 +1033,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                                         format!("data:image/png;base64,{}", b64),
                                         hash,
                                         visual_hash,
+                                        verified,
                                     ));
                                     break;
                                 }
@@ -1020,6 +1048,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                                         format!("data:image/jpeg;base64,{}", b64),
                                         hash,
                                         visual_hash,
+                                        verified,
                                     ));
                                     break;
                                 }
@@ -1028,13 +1057,14 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                         result
                     };
 
-                    if let Some((data_url, hash, visual_hash)) = fast_data_url {
+                    if let Some((data_url, hash, visual_hash, verified)) = fast_data_url {
                         if hash != monitor_state.last_image_hash {
                             if should_ignore_recent_image_echo(hash, visual_hash) {
                                 clear_recent_image_echo_state();
                                 handled = true;
                             } else {
-                                snapshot = Some(ClipboardData::Image { data_url });
+                                snapshot = Some(Snapshot::Ready(ClipboardData::Image { data_url }));
+                                snapshot_verified = verified;
                                 handled = true;
                             }
                             monitor_state.last_image_hash = hash;
@@ -1044,9 +1074,9 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                     }
 
                     // Slow fallback: read CF_DIB bitmap and encode to PNG
-                    if !handled {
+                    if !handled && (bitmap_from_preflight || still_current()) {
                         if let Some(image) = read_clipboard_image_once(&mut cached_image) {
-                            let bitmap_verified = still_current();
+                            let bitmap_verified = bitmap_from_preflight || still_current();
                             use std::hash::{Hash, Hasher};
                             let mut hasher = std::collections::hash_map::DefaultHasher::new();
                             image.bytes.hash(&mut hasher);
@@ -1064,29 +1094,9 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                                     clear_recent_image_echo_state();
                                     handled = true;
                                 } else {
-                                    if let Some(img_buf) = image::RgbaImage::from_raw(
-                                        image.width as u32,
-                                        image.height as u32,
-                                        image.bytes,
-                                    ) {
-                                        let mut bytes: Vec<u8> = Vec::new();
-                                        let mut cursor = std::io::Cursor::new(&mut bytes);
-                                        if img_buf
-                                            .write_to(&mut cursor, image::ImageFormat::Png)
-                                            .is_ok()
-                                        {
-                                            let b64 = base64::engine::general_purpose::STANDARD
-                                                .encode(bytes);
-                                            snapshot = Some(ClipboardData::Image {
-                                                    data_url: format!(
-                                                        "data:image/png;base64,{}",
-                                                        b64
-                                                    ),
-                                            });
-                                            snapshot_verified = bitmap_verified;
-                                            handled = true;
-                                        }
-                                    }
+                                    snapshot = Some(Snapshot::Bitmap(image));
+                                    snapshot_verified = bitmap_verified;
+                                    handled = true;
                                 }
                                 monitor_state.last_image_hash = hash;
                             }
@@ -1139,7 +1149,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                         .duration_since(std::time::UNIX_EPOCH)
                         .unwrap_or_default()
                         .as_millis() as u64;
-                    snapshot = Some(ClipboardData::Text(normalized_text));
+                    snapshot = Some(Snapshot::Ready(ClipboardData::Text(normalized_text)));
                     // Text comes from the preflight cache, validated before
                     // reading any later formats.
                     snapshot_verified = true;
