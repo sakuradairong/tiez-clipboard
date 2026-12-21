@@ -221,6 +221,7 @@ pub struct PanelConfig {
 pub struct PanelModel {
     pub desktop: crate::desktop::State,
     pub entries: Vec<ClipboardEntry>,
+    pub(crate) pinned_count: usize,
     pub filtered: Vec<usize>,
     pub query: String,
     pub tag_only: bool,
@@ -388,6 +389,7 @@ impl PanelModel {
         let mut this = Self {
             desktop: config.desktop,
             entries: Vec::new(),
+            pinned_count: 0,
             filtered: Vec::new(),
             query: String::new(),
             tag_only: false,
@@ -688,6 +690,7 @@ impl PanelModel {
 
         let from = self.filtered.len();
         for entry in entries {
+            self.pinned_count += usize::from(entry.is_pinned);
             if !(self.pinned_collapsed && entry.is_pinned) {
                 let height = for_entry(&entry, self.item_font_size, self.tag_font_size).height;
                 self.row_positions.insert(entry.id, self.filtered.len());
@@ -707,11 +710,15 @@ impl PanelModel {
     pub(crate) fn recompute_filtered(&mut self, cx: &mut Context<Self>) {
         let category = &self.category;
         let content_type = category.content_type();
+        let mut pinned_count = 0;
         self.filtered = self
             .entries
             .iter()
             .enumerate()
-            .filter(|(_, e)| !(self.pinned_collapsed && e.is_pinned && !matches!(category, Category::Pinned)))
+            .filter(|(_, e)| {
+                pinned_count += usize::from(e.is_pinned);
+                !(self.pinned_collapsed && e.is_pinned && !matches!(category, Category::Pinned))
+            })
             .filter(|(_, e)| match category {
                 Category::All | Category::Text | Category::RichText | Category::Image
                 | Category::Url | Category::Code | Category::File | Category::Video => {
@@ -727,6 +734,7 @@ impl PanelModel {
             })
             .map(|(i, _)| i)
             .collect();
+        self.pinned_count = pinned_count;
         if self.selected >= self.filtered.len() {
             self.selected = self.filtered.len().saturating_sub(1);
         }
