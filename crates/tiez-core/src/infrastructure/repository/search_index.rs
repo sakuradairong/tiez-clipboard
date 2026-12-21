@@ -7,7 +7,7 @@ use std::time::Duration;
 use crate::database::{public_history_payload_sql, sensitive_tags_sql, DbState};
 use crate::shutdown::WriteLifecycle;
 
-use super::migrations::ENCRYPTED_HISTORY_CANDIDATE;
+use super::migrations::{ENCRYPTED_HISTORY_CANDIDATE, PRUNABLE_HISTORY};
 
 const BATCH: i64 = 96;
 const INDEX_BYTES: i64 = 96 * 1024 * 1024;
@@ -19,12 +19,12 @@ fn setup(conn: &Connection) -> Result<()> {
     let public_payload = public_history_payload_sql();
     tx.execute_batch(&format!(
         "CREATE VIRTUAL TABLE tiez_search.tiez_postings USING fts5(
-             content, source_app, tokenize='trigram', detail=none, columnsize=0,
+             content, source_app, tokenize='trigram', detail=none,
              content='', contentless_delete=1
          );
          CREATE TABLE tiez_search.tiez_scan(id INTEGER PRIMARY KEY, legacy_encrypted INTEGER);
-         CREATE TABLE tiez_search.tiez_progress(cursor INTEGER, ready INTEGER NOT NULL);
-         INSERT INTO tiez_search.tiez_progress VALUES (NULL, 0);
+         CREATE TABLE tiez_search.tiez_progress(cursor INTEGER, ready INTEGER NOT NULL, prunable INTEGER);
+         INSERT INTO tiez_search.tiez_progress VALUES (NULL, 0, NULL);
          CREATE TEMP VIEW tiez_search_source AS
              SELECT ch.id, ch.content, ch.source_app, COALESCE({ENCRYPTED_HISTORY_CANDIDATE}, 0) AS legacy_encrypted,
                     ({public_payload}
@@ -70,6 +70,26 @@ fn setup(conn: &Connection) -> Result<()> {
             tracked(&id), refresh(&id)
         ))?;
     }
+    let has_prunable_index: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name = 'idx_clipboard_history_prunable')",
+        [], |row| row.get(0)
+    )?;
+    if !has_prunable_index {
+        let prunable = |row: &str| format!("({row}.is_pinned = 0 AND ({row}.tags = '[]' OR {row}.tags IS NULL))");
+        let (old_prunable, new_prunable) = (prunable("old"), prunable("new"));
+        // Older databases gain the same exact retention count along with
+        // their search index, without building a permanent index at startup.
+        tx.execute_batch(&format!(
+            "UPDATE tiez_progress SET prunable = 0;
+             CREATE TEMP TRIGGER tiez_search_prune_add AFTER INSERT ON main.clipboard_history
+             WHEN {new_tracked} AND {new_prunable} BEGIN UPDATE tiez_progress SET prunable = prunable + 1; END;
+             CREATE TEMP TRIGGER tiez_search_prune_remove AFTER DELETE ON main.clipboard_history
+             WHEN {old_tracked} AND {old_prunable} BEGIN UPDATE tiez_progress SET prunable = prunable - 1; END;
+             CREATE TEMP TRIGGER tiez_search_prune_update AFTER UPDATE OF is_pinned, tags ON main.clipboard_history
+             WHEN {new_tracked} AND ({new_prunable} != {old_prunable})
+             BEGIN UPDATE tiez_progress SET prunable = prunable + {new_prunable} - {old_prunable}; END;"
+        ))?;
+    }
     tx.commit()
 }
 
@@ -95,6 +115,9 @@ fn step(conn: &Connection) -> Result<bool> {
     if let Some(last) = last {
         let predicate = cursor.map_or_else(|| format!("id <= {last}"), |cursor| format!("id > {cursor} AND id <= {last}"));
         tx.execute_batch(&index_rows(&predicate))?;
+        tx.execute_batch(&format!("UPDATE tiez_progress SET prunable = prunable + (
+            SELECT COUNT(*) FROM main.clipboard_history WHERE ({predicate}) AND ({PRUNABLE_HISTORY})
+        ) WHERE prunable IS NOT NULL;"))?;
         tx.execute("UPDATE tiez_progress SET cursor = ?1", [last])?;
     } else {
         tx.execute("UPDATE tiez_progress SET ready = 1", [])?;
@@ -112,6 +135,9 @@ fn discard(conn: &Connection) -> Result<()> {
          DROP TRIGGER IF EXISTS tiez_search_tag_delete;
          DROP TRIGGER IF EXISTS tiez_search_tag_update_old;
          DROP TRIGGER IF EXISTS tiez_search_tag_update_new;
+         DROP TRIGGER IF EXISTS tiez_search_prune_add;
+         DROP TRIGGER IF EXISTS tiez_search_prune_remove;
+         DROP TRIGGER IF EXISTS tiez_search_prune_update;
          DROP VIEW IF EXISTS tiez_search_source;
          DETACH DATABASE tiez_search;"
     )
@@ -156,6 +182,12 @@ pub(super) fn ready(conn: &Connection) -> bool {
     conn.prepare_cached("SELECT ready FROM tiez_search.tiez_progress")
         .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
         .unwrap_or(false)
+}
+
+pub(super) fn prunable_count(conn: &Connection) -> Option<i32> {
+    conn.prepare_cached("SELECT prunable FROM tiez_search.tiez_progress WHERE ready")
+        .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
+        .ok().flatten()
 }
 
 /// SQLite LIKE uses '%' and '_' as wildcards. Only trigrams guaranteed to
