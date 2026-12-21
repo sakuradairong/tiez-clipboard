@@ -715,9 +715,10 @@ impl SqliteClipboardRepository {
 
         if is_external {
             if let Some(content) = self.try_decrypt_text(content_raw) {
-                let content_path = PathBuf::from(content);
-                if content_path.starts_with(attachments_dir) {
-                    paths.insert(content_path);
+                for path in content.lines().map(PathBuf::from) {
+                    if path.starts_with(attachments_dir) {
+                        paths.insert(path);
+                    }
                 }
             }
         }
@@ -751,8 +752,9 @@ impl SqliteClipboardRepository {
             return;
         }
 
+        let Ok(root) = crate::managed_file::directory(attachments_dir) else { return; };
         let mut stmt = match conn.prepare(
-            "SELECT content, html_content, is_external
+            "SELECT content, html_content, is_external, content_type
              FROM clipboard_history",
         ) {
             Ok(stmt) => stmt,
@@ -763,6 +765,7 @@ impl SqliteClipboardRepository {
                 row.get::<_, String>(0)?,
                 row.get::<_, Option<String>>(1)?,
                 row.get::<_, i32>(2)? == 1,
+                row.get::<_, String>(3)?,
             ))
         }) {
             Ok(rows) => rows,
@@ -770,8 +773,32 @@ impl SqliteClipboardRepository {
         };
 
         let mut referenced_paths = HashSet::new();
+        let mut uncertain_names = HashSet::new();
+        let mut uncertain_extensions = HashSet::new();
+        let mut record_reference = |path: &std::path::Path| {
+            let Some(name) = path.file_name().and_then(|name| name.to_str()) else { return; };
+            let name = name.to_ascii_lowercase();
+            let inside_root = path.starts_with(attachments_dir) || path.starts_with(&root);
+            if inside_root {
+                if let Ok(resolved) = path.canonicalize() {
+                    if resolved.parent() == Some(root.as_path()) {
+                        referenced_paths.insert(resolved);
+                    }
+                    return;
+                }
+            }
+            if crate::managed_file::managed_image_name(std::path::Path::new(&name)) {
+                uncertain_names.insert(name);
+            } else if name.starts_with("img") && name.contains('~') {
+                // A legacy short-path alias may denote any managed image with
+                // this extension until Windows resolves the reference.
+                if let Some((_, extension)) = name.rsplit_once('.') {
+                    uncertain_extensions.insert(extension.to_owned());
+                }
+            }
+        };
         for row in rows {
-            let Ok((content_raw, html_raw, is_external)) = row else {
+            let Ok((content_raw, html_raw, is_external, content_type)) = row else {
                 return;
             };
 
@@ -781,12 +808,13 @@ impl SqliteClipboardRepository {
                     // Preserve all files rather than risk deleting a live attachment.
                     return;
                 };
-                let path = PathBuf::from(content);
-                let Ok(resolved) = std::fs::canonicalize(&path) else {
-                    eprintln!("Attachment cleanup skipped: a surviving file reference could not be verified.");
-                    return;
-                };
-                referenced_paths.insert(resolved);
+                if matches!(content_type.as_str(), "file" | "video") {
+                    for path in content.lines().filter(|path| !path.is_empty()) {
+                        record_reference(std::path::Path::new(path));
+                    }
+                } else {
+                    record_reference(std::path::Path::new(&content));
+                }
             }
 
             if let Some(html_raw) = html_raw {
@@ -797,17 +825,20 @@ impl SqliteClipboardRepository {
                 };
                 if let Some(payload) = Self::extract_rich_image_fallback_payload(&html) {
                     if let Some(path) = Self::fallback_payload_to_path(&payload) {
-                        let Ok(resolved) = std::fs::canonicalize(&path) else {
-                    eprintln!("Attachment cleanup skipped: a surviving file reference could not be verified.");
-                    return;
-                };
-                referenced_paths.insert(resolved);
+                        record_reference(&path);
                     }
                 }
             }
         }
 
         for path in cleanup_paths {
+            let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_ascii_lowercase();
+            if uncertain_names.contains(&name)
+                || name.rsplit_once('.').is_some_and(|(_, ext)| uncertain_extensions.contains(ext))
+            {
+                eprintln!("Attachment cleanup retained a file with an unverified surviving reference.");
+                continue;
+            }
             let path_identity = match std::fs::canonicalize(&path) {
                 Ok(identity) => identity,
                 Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
