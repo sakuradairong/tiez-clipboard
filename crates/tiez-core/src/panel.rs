@@ -1,5 +1,6 @@
 //! In-process panel operations. Keep database and session references together.
 use crate::domain::models::ClipboardEntry;
+use crate::infrastructure::repository::clipboard_repo::ClipboardRepository;
 use crate::error::AppResult;
 use crate::services::{clipboard_ops, entries, history, settings};
 use crate::Core;
@@ -30,6 +31,17 @@ impl Core {
         tag_only: bool,
     ) -> AppResult<Vec<ClipboardEntry>> {
         history::search_clipboard_history(&self.db, &self.session, term, limit, Some(tag_only))
+    }
+
+    /// Includes the boundary row so callers can discard a stale append.
+    pub fn history_from(
+        &self,
+        limit: i32,
+        content_type: Option<String>,
+        anchor: (i32, i64, i64, i64),
+    ) -> AppResult<Vec<ClipboardEntry>> {
+        let rows = self.db.repo.get_history_page(limit, 0, content_type.as_deref(), Some(anchor))?;
+        Ok(rows.into_iter().map(history::prepare_panel_entry).collect())
     }
 
     pub fn content(&self, id: i64) -> AppResult<String> {

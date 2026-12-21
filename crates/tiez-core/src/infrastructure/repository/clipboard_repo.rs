@@ -5,6 +5,7 @@ use crate::database::{
 use crate::domain::models::ClipboardEntry;
 use crate::infrastructure::encryption;
 use crate::infrastructure::repository::settings_repo::SqliteSettingsRepository;
+use super::migrations::{ENCRYPTED_HISTORY_CANDIDATE, PRUNABLE_HISTORY};
 use rusqlite::params;
 use rusqlite::Connection;
 use std::collections::HashSet;
@@ -78,6 +79,15 @@ pub trait ClipboardRepository {
         limit: i32,
         offset: i32,
         content_type: Option<&str>,
+    ) -> Result<Vec<ClipboardEntry>, String> {
+        self.get_history_page(limit, offset, content_type, None)
+    }
+    fn get_history_page(
+        &self,
+        limit: i32,
+        offset: i32,
+        content_type: Option<&str>,
+        inclusive_anchor: Option<(i32, i64, i64, i64)>,
     ) -> Result<Vec<ClipboardEntry>, String>;
     fn search(
         &self,
@@ -904,23 +914,21 @@ impl SqliteClipboardRepository {
         {
             if let Ok(limit) = limit_str.parse::<i32>() {
                 // Count non-pinned entries
-                let count: i32 = conn.query_row(
-                    "SELECT COUNT(*) FROM clipboard_history WHERE is_pinned = 0 AND (tags = '[]' OR tags IS NULL)",
-                    [],
-                    |row| row.get(0)
-                ).map_err(|e| e.to_string())?;
+                let count: i32 = conn.prepare_cached(&format!(
+                    "SELECT COUNT(*) FROM clipboard_history INDEXED BY idx_clipboard_history_prunable
+                     WHERE {PRUNABLE_HISTORY}"
+                )).and_then(|mut stmt| stmt.query_row([], |row| row.get(0)))
+                    .map_err(|e| e.to_string())?;
 
                 if count > limit {
                     // First, get the IDs that will be deleted
                     let to_delete = count - limit;
                     let deleted_ids: Vec<i64> = {
                         let mut stmt = conn
-                            .prepare(
-                                "SELECT id FROM clipboard_history 
-                             WHERE is_pinned = 0 AND (tags = '[]' OR tags IS NULL)
-                             ORDER BY timestamp ASC 
-                             LIMIT ?",
-                            )
+                            .prepare_cached(&format!(
+                                "SELECT id FROM clipboard_history WHERE {PRUNABLE_HISTORY}
+                                 ORDER BY timestamp ASC LIMIT ?"
+                            ))
                             .map_err(|e| e.to_string())?;
 
                         let rows = stmt
@@ -1191,14 +1199,15 @@ impl ClipboardRepository for SqliteClipboardRepository {
         self.save_with_conn(&conn, entry, data_dir)
     }
 
-    fn get_history(
+    fn get_history_page(
         &self,
         limit: i32,
         offset: i32,
         content_type: Option<&str>,
+        inclusive_anchor: Option<(i32, i64, i64, i64)>,
     ) -> Result<Vec<ClipboardEntry>, String> {
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let map_row = |row: &rusqlite::Row| {
+        let map_row = |row: &rusqlite::Row| -> rusqlite::Result<_> {
             let tags_str: String = row.get(8).unwrap_or_else(|_| "[]".to_string());
             let tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
             let content_type: String = row.get(1)?;
@@ -1238,7 +1247,25 @@ impl ClipboardRepository for SqliteClipboardRepository {
         };
 
         let mut mapped_rows = Vec::new();
-        if let Some(ct) = content_type {
+        if let Some((pinned, order, timestamp, id)) = inclusive_anchor {
+            let columns = "id, content_type, content, html_content, source_app, timestamp, preview,
+                is_pinned, tags, use_count, is_external, pinned_order, source_app_path";
+            let sql = format!(
+                "SELECT {columns} FROM clipboard_history
+                 WHERE (is_pinned, pinned_order, timestamp, id) <= (?1, ?2, ?3, ?4) {}
+                 ORDER BY is_pinned DESC, pinned_order DESC, timestamp DESC, id DESC LIMIT ?5",
+                if content_type.is_some() { "AND content_type = ?6" } else { "" }
+            );
+            let mut stmt = conn.prepare_cached(&sql).map_err(|e| e.to_string())?;
+            let mut rows = if let Some(ct) = content_type {
+                stmt.query(params![pinned, order, timestamp, id, limit, ct])
+            } else {
+                stmt.query(params![pinned, order, timestamp, id, limit])
+            }.map_err(|e| e.to_string())?;
+            while let Some(row) = rows.next().map_err(|e| e.to_string())? {
+                mapped_rows.push(map_row(row).map_err(|e| e.to_string())?);
+            }
+        } else if let Some(ct) = content_type {
             let mut stmt = conn.prepare_cached(
                 "SELECT id, content_type, content, html_content, source_app, timestamp, preview, is_pinned, tags, use_count, is_external, pinned_order, source_app_path 
                  FROM clipboard_history 
@@ -1377,29 +1404,26 @@ impl ClipboardRepository for SqliteClipboardRepository {
             let mut results: Vec<ClipboardEntry> = Vec::new();
             let mut seen: HashSet<i64> = HashSet::new();
 
-            let sensitive_tags_sql = {
+            static SENSITIVE_TAGS_SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+            let sensitive_tags_sql = SENSITIVE_TAGS_SQL.get_or_init(|| {
                 let tags = crate::database::SENSITIVE_TAGS;
                 let parts: Vec<String> = tags
                     .iter()
                     .map(|t| format!("'{}'", t.replace('\'', "''")))
                     .collect();
                 format!("({})", parts.join(","))
-            };
+            });
 
             // 1) SQL search for non-sensitive (plaintext) entries
             let sql_non_sensitive = if tag_only {
                 format!(
                     "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.timestamp, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path
                      FROM clipboard_history ch
-                     WHERE NOT EXISTS (
-                         SELECT 1 FROM entry_tags se
-                         WHERE se.entry_id = ch.id
-                           AND se.tag COLLATE NOCASE IN {}
+                     WHERE ch.id NOT IN (
+                         SELECT entry_id FROM entry_tags WHERE tag COLLATE NOCASE IN {}
                      )
-                       AND EXISTS (
-                           SELECT 1 FROM entry_tags et
-                           WHERE et.entry_id = ch.id
-                             AND et.tag LIKE '%' || ?1 || '%'
+                       AND ch.id IN (
+                           SELECT entry_id FROM entry_tags WHERE tag LIKE '%' || ?1 || '%'
                        )
                      ORDER BY ch.timestamp DESC, ch.id DESC
                      LIMIT ?2",
@@ -1409,28 +1433,24 @@ impl ClipboardRepository for SqliteClipboardRepository {
                 format!(
                     "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.timestamp, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path
                      FROM clipboard_history ch
-                     WHERE NOT EXISTS (
-                         SELECT 1 FROM entry_tags se
-                         WHERE se.entry_id = ch.id
-                           AND se.tag COLLATE NOCASE IN {}
-                     )
-                       AND (
+                     WHERE (
                          ch.content LIKE '%' || ?1 || '%'
                          OR ch.source_app LIKE '%' || ?1 || '%'
-                         OR EXISTS (
-                             SELECT 1 FROM entry_tags et
-                             WHERE et.entry_id = ch.id
-                               AND et.tag LIKE '%' || ?1 || '%'
+                         OR ch.id IN (
+                             SELECT entry_id FROM entry_tags WHERE tag LIKE '%' || ?1 || '%'
                          )
-                         OR EXISTS (
-                             SELECT 1 FROM clipboard_image_analysis ia
-                             WHERE ia.entry_id = ch.id
-                               AND ia.content_hash = ch.content_hash
-                               AND (
+                         OR ch.id IN (
+                             SELECT ia.entry_id FROM clipboard_image_analysis ia
+                             JOIN clipboard_history current ON current.id = ia.entry_id
+                                 AND current.content_hash = ia.content_hash
+                             WHERE (
                                    ia.ocr_text LIKE '%' || ?1 || '%'
                                    OR ia.qr_codes LIKE '%' || ?1 || '%'
                                )
                          )
+                       )
+                       AND ch.id NOT IN (
+                           SELECT entry_id FROM entry_tags WHERE tag COLLATE NOCASE IN {}
                        )
                      ORDER BY ch.timestamp DESC, ch.id DESC
                      LIMIT ?2",
@@ -1484,30 +1504,25 @@ impl ClipboardRepository for SqliteClipboardRepository {
                 let mut cursor_ts = i64::MAX;
                 let mut cursor_id = i64::MAX;
                 let batch_size = 500;
-                let enc_like = format!("{}%", ENCRYPT_PREFIX);
                 let sql_sensitive = format!(
                     "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.timestamp, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path 
                      FROM clipboard_history ch
-                     WHERE (
-                         EXISTS (
-                             SELECT 1 FROM entry_tags se 
-                             WHERE se.entry_id = ch.id 
-                               AND se.tag COLLATE NOCASE IN {}
-                         )
-                         OR ch.content LIKE ?1 
-                         OR ch.preview LIKE ?1 
-                         OR ch.html_content LIKE ?1
+                     WHERE ch.id IN (
+                         SELECT entry_id FROM entry_tags WHERE tag COLLATE NOCASE IN {}
+                         UNION
+                         SELECT id FROM clipboard_history INDEXED BY idx_clipboard_history_encrypted
+                         WHERE {ENCRYPTED_HISTORY_CANDIDATE}
                      )
-                       AND ((ch.timestamp < ?2) OR (ch.timestamp = ?2 AND ch.id < ?3))
+                       AND (ch.timestamp, ch.id) < (?1, ?2)
                      ORDER BY ch.timestamp DESC, ch.id DESC
-                     LIMIT ?4",
+                     LIMIT ?3",
                     sensitive_tags_sql
                 );
 
                 loop {
-                    let mut stmt = conn.prepare(&sql_sensitive).map_err(|e| e.to_string())?;
+                    let mut stmt = conn.prepare_cached(&sql_sensitive).map_err(|e| e.to_string())?;
                     let rows = stmt
-                        .query_map(params![enc_like, cursor_ts, cursor_id, batch_size], |row| {
+                        .query_map(params![cursor_ts, cursor_id, batch_size], |row| {
                             let tags_str: String = row.get(8).unwrap_or_else(|_| "[]".to_string());
                             Ok(ClipboardEntry {
                                 id: row.get(0)?,

@@ -22,7 +22,10 @@ pub enum OpRequest {
     CancelShutdown { attempt: u64 },
     /// Paged history load. `offset` counts persistent DB rows only.
     /// `epoch` lets the model drop replies that predate a newer request.
-    LoadHistory { limit: i32, offset: i32, content_type: Option<String>, epoch: u64 },
+    LoadHistory {
+        limit: i32, offset: i32, content_type: Option<String>,
+        anchor: Option<(i32, i64, i64, i64)>, epoch: u64,
+    },
     Search { term: String, limit: i32, tag_only: bool, epoch: u64 },
     TagItems { tag: String, epoch: u64 },
     Content { id: i64 },
@@ -231,8 +234,13 @@ fn handle(
             }
             OpReply::ShutdownCancelled
         }
-        OpRequest::LoadHistory { limit, offset, content_type, epoch } => {
-            match core.history(limit, offset, content_type) {
+        OpRequest::LoadHistory { limit, offset, content_type, anchor, epoch } => {
+            let result = if let Some(anchor) = anchor {
+                core.history_from(limit, content_type, anchor)
+            } else {
+                core.history(limit, offset, content_type)
+            };
+            match result {
                 Ok(entries) => {
                     let db_rows = entries.iter().filter(|e| e.id > 0).count();
                     OpReply::History {

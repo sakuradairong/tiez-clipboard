@@ -9,7 +9,7 @@ use crate::services::clipboard::{
 };
 use std::collections::HashSet;
 
-fn prepare_panel_entry(mut item: ClipboardEntry) -> ClipboardEntry {
+pub(crate) fn prepare_panel_entry(mut item: ClipboardEntry) -> ClipboardEntry {
     normalize_rich_text_item_content(&mut item);
     let mut item = truncate_entry_for_ui(item);
     if matches!(item.content_type.as_str(), "text" | "code" | "url" | "rich_text") {
