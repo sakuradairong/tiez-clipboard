@@ -85,6 +85,7 @@ impl PreviewModel {
         entry: ClipboardEntry,
         bg: Option<Arc<gpui::RenderImage>>,
         bg_opacity: f32,
+        window: &mut Window,
         cx: &mut Context<Self>,
     ) {
         self.bg_image = bg;
@@ -103,7 +104,7 @@ impl PreviewModel {
                 let _ = self.ops_tx.send(OpRequest::Content { id });
             }
         }
-        self.place_and_show();
+        self.place_and_show(window, cx);
         cx.notify();
     }
 
@@ -124,7 +125,7 @@ impl PreviewModel {
 
     /// Anchor next to the panel: right side if the work area has room, else
     /// left side; vertically aligned to the panel top, clamped.
-    fn place_and_show(&mut self) {
+    fn place_and_show(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.hwnd == 0 || self.panel_hwnd == 0 {
             return;
         }
@@ -133,23 +134,26 @@ impl PreviewModel {
             return;
         };
         let (wl, wt, wr, wb) = win32::window_monitor_work_area(panel);
+        let (width, height) = win32::anchored_window_size(panel, PREVIEW_W, PREVIEW_H);
         let gap = 8i32;
         let mut x = pr + gap;
-        if x + PREVIEW_W > wr - 4 {
-            x = pl - PREVIEW_W - gap;
+        if x + width > wr - 4 {
+            x = pl - width - gap;
         }
         if x < wl + 4 {
             x = wl + 4;
         }
         let mut y = pt;
-        if y + PREVIEW_H > wb - 4 {
-            y = wb - PREVIEW_H - 4;
+        if y + height > wb - 4 {
+            y = wb - height - 4;
         }
         if y < wt + 4 {
             y = wt + 4;
         }
-        win32::show_panel_at(win32::HWND(self.hwnd as *mut _), x, y, PREVIEW_W, PREVIEW_H, false);
-        self.visible = true;
+        if win32::show_panel_at(win32::HWND(self.hwnd as *mut _), x, y, width, height, false) {
+            self.visible = true;
+            window.bounds_changed(cx);
+        }
     }
 
     fn decode_image(&mut self, cx: &mut Context<Self>) {

@@ -42,6 +42,7 @@ impl Preferences {
 
 pub enum UiEvent {
     Show,
+    TrayAvailabilityChanged,
     Summon(Option<tiez_core::infrastructure::windows_api::window_tracker::PasteTarget>),
     OpenSettings,
     OpenDesktopSettings,
@@ -63,6 +64,7 @@ pub enum UiEvent {
     CancelInstall,
     ExtensionsDrained { attempt: u64, outcome: crate::extensions::shutdown::DrainOutcome },
     WritesDrained { attempt: u64, error: Option<String> },
+    CoreResumed { attempt: u64 },
     ShutdownTimeout { attempt: u64 },
     InstallerLaunched { attempt: u64, result: Result<(), String> },
     Status(String),
@@ -91,6 +93,7 @@ pub struct State {
     install_after_drain: bool,
     waiting_writes: bool,
     previously_paused: bool,
+    recovering: Option<u64>,
     status: String,
     pub hotkey_available: bool,
 }
@@ -121,7 +124,7 @@ pub fn start(
         staged: None, downloading: false, download_cancelled: Arc::new(AtomicBool::new(false)),
         confirm_install: false, shutdown_attempt: 0, install_after_drain: false,
         shutdown_deadline: None, waiting_extensions: false,
-        waiting_writes: false, previously_paused: false,
+        waiting_writes: false, previously_paused: false, recovering: None,
     };
     (runtime, state)
 }
@@ -132,11 +135,11 @@ impl State {
     }
 
     pub fn can_start_hidden(&self) -> bool {
-        self.native.is_some()
+        self.native.as_ref().is_some_and(native::Handle::tray_available)
     }
 
     pub fn can_hide_panel(&self) -> bool {
-        self.native.is_some() || self.hotkey_available
+        self.can_start_hidden() || self.hotkey_available
     }
 
     pub fn startup_hint(&self) -> Option<String> {
@@ -202,6 +205,11 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
     ) { return; }
     match event {
         UiEvent::Show => model.show_panel(window, cx),
+        UiEvent::TrayAvailabilityChanged => {
+            if !model.desktop.can_hide_panel() && !model.visible {
+                model.show_panel(window, cx);
+            }
+        }
         UiEvent::Summon(target) => model.show_panel_with_target(target, window, cx),
         UiEvent::OpenSettings => {
             model.desktop.open = false;
@@ -399,6 +407,14 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
                 cancel_shutdown(model, "后台操作未在 8 秒内收尾，已取消退出/安装，请稍后重试".into(), window, cx);
             }
         }
+        UiEvent::CoreResumed { attempt } => {
+            if model.desktop.recovering != Some(attempt) { return; }
+            model.desktop.recovering = None;
+            tiez_core::global_state::CLIPBOARD_MONITOR_PAUSED.store(model.desktop.previously_paused, Ordering::SeqCst);
+            model.request_list();
+            model.request_tags_info();
+            let _ = model.ops_tx.send(OpRequest::GetSettings);
+        }
         UiEvent::InstallerLaunched { attempt, result } => {
             if !model.desktop.quitting || !model.desktop.install_after_drain || attempt != model.desktop.shutdown_attempt { return; }
             match result {
@@ -415,7 +431,7 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
 }
 
 fn begin_shutdown(model: &mut PanelModel, install: bool, window: &mut Window, cx: &mut Context<PanelModel>) {
-    if model.desktop.quitting { return; }
+    if model.desktop.quitting || model.desktop.recovering.is_some() { return; }
     let deadline = std::time::Instant::now() + crate::extensions::shutdown::EXIT_DRAIN_TIMEOUT;
     model.desktop.quitting = true;
     model.set_aux_quitting(true, cx);
@@ -468,11 +484,12 @@ fn cancel_shutdown(model: &mut PanelModel, status: String, window: &mut Window, 
     model.desktop.confirm_install = false;
     model.desktop.status = status;
     model.desktop.pending_preferences.clear();
-    let _ = model.ops_tx.send(OpRequest::CancelShutdown { attempt: model.desktop.shutdown_attempt });
-    tiez_core::global_state::CLIPBOARD_MONITOR_PAUSED.store(model.desktop.previously_paused, Ordering::SeqCst);
-    model.request_list();
-    model.request_tags_info();
-    let _ = model.ops_tx.send(OpRequest::GetSettings);
+    model.reset_interrupted_loads();
+    let attempt = model.desktop.shutdown_attempt;
+    model.desktop.recovering = Some(attempt);
+    if model.ops_tx.send(OpRequest::CancelShutdown { attempt }).is_err() {
+        model.desktop.status = "后台线程已停止，剪贴板采集仍暂停。".into();
+    }
     model.show_panel(window, cx);
     cx.notify();
 }

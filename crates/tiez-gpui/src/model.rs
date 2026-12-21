@@ -342,9 +342,9 @@ impl PanelModel {
         input: Entity<InputState>,
     ) -> Self {
         let panel_hwnd = hwnd_of(window).unwrap_or(0);
-        if panel_hwnd != 0 {
-            win32::install_panel_frame(win32::HWND(panel_hwnd as *mut _));
-        }
+        let frame_ready = panel_hwnd != 0 && win32::install_panel_frame(
+            win32::HWND(panel_hwnd as *mut _), config.desktop.event_sender(),
+        );
         shared.set_hwnd(panel_hwnd as usize);
         shared.pinned.store(config.pinned, std::sync::atomic::Ordering::SeqCst);
 
@@ -394,7 +394,9 @@ impl PanelModel {
             }
         });
 
-        let desktop_startup_hint = config.desktop.startup_hint();
+        let desktop_startup_hint = config.desktop.startup_hint().or_else(|| {
+            (!frame_ready).then(|| "窗口缩放初始化失败，仍可使用剪贴板面板。".into())
+        });
         let mut this = Self {
             desktop: config.desktop,
             entries: Vec::new(),
@@ -507,6 +509,9 @@ impl PanelModel {
                     crate::desktop::dispatch(self, crate::desktop::UiEvent::WritesDrained { attempt, error }, window, cx);
                 }
                 UiMsg::Desktop(event) => crate::desktop::dispatch(self, event, window, cx),
+                UiMsg::Win(WinEvent::ReconcileFrame(pending)) => {
+                    pending.store(false, std::sync::atomic::Ordering::Release);
+                }
                 UiMsg::Op(reply @ OpReply::PasteDone { .. }) => self.handle_op_reply(reply, window, cx),
                 UiMsg::Op(OpReply::Ext(reply)) => {
                     // Reconcile cloud generations even during exit: dropping
@@ -545,6 +550,10 @@ impl PanelModel {
                 self.thumbnails.clear(cx);
                 self.hover_preview_ended(cx);
                 self.request_list();
+            }
+            E::CaptureStatus(status) => {
+                if status.is_some() { self.status_hint = status; }
+                cx.notify();
             }
             E::SettingsChanged { appearance } => {
                 if appearance {
@@ -598,6 +607,28 @@ impl PanelModel {
                 });
                 self.hotkey_label = label;
             }
+            WinEvent::ReconcileFrame(pending) => {
+                pending.store(false, std::sync::atomic::Ordering::Release);
+                let size = window.viewport_size();
+                let hwnd = win32::HWND(self.shared.hwnd() as *mut _);
+                if win32::logical_client_size(hwnd).is_some_and(|(width, height)| {
+                    (width - f32::from(size.width)).abs() > 0.99
+                        || (height - f32::from(size.height)).abs() > 0.99
+                }) {
+                    window.bounds_changed(cx);
+                }
+            }
+            WinEvent::UserResize { before, after } => {
+                for (old, new, preferred, key) in [
+                    (before.0, after.0, &mut self.width, "app.window_width"),
+                    (before.1, after.1, &mut self.height, "app.window_height"),
+                ] {
+                    if new > 0. && (old - new).abs() > 1. {
+                        *preferred = new.round();
+                        let _ = self.ops_tx.send(OpRequest::SaveSetting { key: key.into(), value: preferred.to_string() });
+                    }
+                }
+            }
             WinEvent::PanelHidden => {
                 // Core-initiated hide (paste flow): mirror the state so the
                 // next hotkey toggle shows instead of hides.
@@ -641,6 +672,20 @@ impl PanelModel {
     fn finish_load(&mut self) -> bool {
         self.loading = false;
         std::mem::take(&mut self.pending_reload)
+    }
+
+    pub(crate) fn reset_interrupted_loads(&mut self) {
+        self.request_epoch = self.request_epoch.wrapping_add(1);
+        self.loading = false;
+        self.pending_reload = false;
+        self.history_anchor = None;
+        self.requested_list = None;
+        self.displayed_list = None;
+        self.pin_reorder_pending = false;
+        self.tag_operation_pending = false;
+        if matches!(self.overlay, Overlay::Detail { loading: true, .. }) {
+            self.overlay = Overlay::None;
+        }
     }
 
     /// Request the view's data source from the ops worker.
@@ -1239,7 +1284,10 @@ impl PanelModel {
                 if refresh { let _ = self.ops_tx.send(OpRequest::GetSettings); }
                 if self.visible { cx.notify(); }
             }
-            OpReply::ShutdownReady { .. } | OpReply::ShutdownCancelled => {},
+            OpReply::ShutdownReady { .. } => {},
+            OpReply::ShutdownCancelled { attempt } => {
+                crate::desktop::dispatch(self, crate::desktop::UiEvent::CoreResumed { attempt }, window, cx);
+            }
             OpReply::Injected { kind, error } => {
                 self.status_hint = Some(match error {
                     None => format!("已注入 {kind} 条目"),
@@ -1381,19 +1429,44 @@ impl PanelModel {
     // Actions
     // ------------------------------------------------------------------
 
-    pub fn on_select_next(&mut self, _: &SelectNext, _w: &mut Window, cx: &mut Context<Self>) {
+    fn input_is_composing(&self, window: &Window, cx: &Context<Self>) -> bool {
+        let input = match &self.overlay {
+            Overlay::TagEditor { input, .. } | Overlay::TagManager { input, .. } => input,
+            _ if self.extensions.lane.is_some() => &self.extensions.draft,
+            _ => &self.input,
+        }.read(cx);
+        input.focus_handle(cx).is_focused(window) && input.is_composing()
+    }
+
+    pub fn on_select_next(&mut self, _: &SelectNext, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input_is_composing(window, cx) {
+            cx.propagate();
+            return;
+        }
         self.move_selection(1, cx);
     }
 
-    pub fn on_select_prev(&mut self, _: &SelectPrev, _w: &mut Window, cx: &mut Context<Self>) {
+    pub fn on_select_prev(&mut self, _: &SelectPrev, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input_is_composing(window, cx) {
+            cx.propagate();
+            return;
+        }
         self.move_selection(-1, cx);
     }
 
-    pub fn on_page_prev(&mut self, _: &PagePrev, _w: &mut Window, cx: &mut Context<Self>) {
+    pub fn on_page_prev(&mut self, _: &PagePrev, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input_is_composing(window, cx) {
+            cx.propagate();
+            return;
+        }
         self.move_selection(-8, cx);
     }
 
-    pub fn on_page_next(&mut self, _: &PageNext, _w: &mut Window, cx: &mut Context<Self>) {
+    pub fn on_page_next(&mut self, _: &PageNext, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input_is_composing(window, cx) {
+            cx.propagate();
+            return;
+        }
         self.move_selection(8, cx);
     }
 
@@ -1412,6 +1485,10 @@ impl PanelModel {
 
     /// Enter: overlay-aware primary action.
     pub fn on_paste_selected(&mut self, _: &PasteSelected, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input_is_composing(window, cx) {
+            cx.propagate();
+            return;
+        }
         if self.extensions.lane.is_some() {
             self.commit_extension_draft(window, cx);
             return;
@@ -1456,6 +1533,10 @@ impl PanelModel {
 
     /// Shift+Enter: plain-text paste of the selected entry (rich=false).
     pub fn on_paste_selected_plain(&mut self, _: &PasteSelectedPlain, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input_is_composing(window, cx) {
+            cx.propagate();
+            return;
+        }
         if self.extensions.lane.is_some() {
             return;
         }
@@ -1504,6 +1585,10 @@ impl PanelModel {
 
     /// Esc: close overlay → clear query → hide.
     pub fn on_dismiss(&mut self, _: &DismissPanel, window: &mut Window, cx: &mut Context<Self>) {
+        if self.input_is_composing(window, cx) {
+            cx.propagate();
+            return;
+        }
         if self.desktop.quitting { return; }
         if self.pin_drag_source.take().is_some() {
             cx.stop_active_drag(window); self.pin_drop_target = None; self.pin_drag_scroll = 0.0;
@@ -2051,12 +2136,13 @@ impl PanelModel {
             self.paste_target = target;
             self.thumbnails.on_summon(cx);
         }
-        win32::show_panel_near_cursor(
-            win32::HWND(hwnd as *mut _),
-            self.width as i32,
-            self.height as i32,
-            false,
-        );
+        if !win32::show_panel_near_cursor(
+            win32::HWND(hwnd as *mut _), self.width as i32, self.height as i32, false,
+        ) {
+            self.status_hint = Some("无法显示剪贴板面板，请重试唤出。".into());
+            cx.notify();
+            return;
+        }
         // SetWindowPos updates the platform size and swap chain synchronously.
         // GPUI's resize callback cannot reborrow the App during this update.
         window.bounds_changed(cx);
@@ -2109,6 +2195,10 @@ impl PanelModel {
                     self.paste_target = None;
                 }
                 self.editing_panel = win32::activate_panel(panel);
+                if !self.editing_panel {
+                    self.status_hint = Some("无法激活搜索框。请点回目标窗口，再重新唤出面板。".into());
+                    cx.notify();
+                }
             }
         }
         let _ = cx;
@@ -2231,8 +2321,8 @@ impl PanelModel {
                     if let Some(handle) = this.preview_window.clone() {
                         let bg = this.background_image();
                         let opacity = this.background_opacity();
-                        let _ = handle.update(cx, |p, _w, cx| {
-                            p.show_entry(entry, bg, opacity, cx)
+                        let _ = handle.update(cx, |p, window, cx| {
+                            p.show_entry(entry, bg, opacity, window, cx)
                         });
                     } else {
                         this.preview_pending = Some((epoch, entry));
@@ -2305,8 +2395,8 @@ impl PanelModel {
                             if m.hover_epoch == epoch && m.compact_mode && m.visible {
                                 let bg = m.background_image();
                                 let opacity = m.background_opacity();
-                                let _ = handle.update(cx, |p, _w, cx| {
-                                    p.show_entry(entry, bg, opacity, cx)
+                                let _ = handle.update(cx, |p, window, cx| {
+                                    p.show_entry(entry, bg, opacity, window, cx)
                                 });
                             }
                         }
