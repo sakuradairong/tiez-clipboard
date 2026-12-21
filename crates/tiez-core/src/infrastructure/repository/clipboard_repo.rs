@@ -926,7 +926,7 @@ impl SqliteClipboardRepository {
             if let Ok(limit) = limit_str.parse::<i32>() {
                 // Count non-pinned entries
                 let count: i32 = conn.prepare_cached(&format!(
-                    "SELECT COUNT(*) FROM clipboard_history INDEXED BY idx_clipboard_history_prunable
+                    "SELECT COUNT(*) FROM clipboard_history
                      WHERE {PRUNABLE_HISTORY}"
                 )).and_then(|mut stmt| stmt.query_row([], |row| row.get(0)))
                     .map_err(|e| e.to_string())?;
@@ -1412,8 +1412,16 @@ impl ClipboardRepository for SqliteClipboardRepository {
 
         #[cfg(not(feature = "portable"))]
         {
+            use super::search_index;
+
             let mut results: Vec<ClipboardEntry> = Vec::new();
             let mut seen: HashSet<i64> = HashSet::new();
+            let index_ready = search_index::ready(&conn);
+            let expression = if !tag_only && index_ready {
+                search_index::match_expression(&term).filter(|expr| search_index::use_candidates(&conn, expr))
+            } else {
+                None
+            };
 
             static SENSITIVE_TAGS_SQL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
             let sensitive_tags_sql = SENSITIVE_TAGS_SQL.get_or_init(|| {
@@ -1449,25 +1457,28 @@ impl ClipboardRepository for SqliteClipboardRepository {
                     sensitive_tags_sql
                 )
             } else {
+                let body_matches = "ch.content LIKE '%' || ?1 || '%' OR ch.source_app LIKE '%' || ?1 || '%'";
+                let tag_candidates = "SELECT entry_id FROM entry_tags WHERE tag LIKE '%' || ?1 || '%'";
+                let analysis_candidates = "SELECT ia.entry_id FROM clipboard_image_analysis ia
+                    JOIN clipboard_history current ON current.id = ia.entry_id AND current.content_hash = ia.content_hash
+                    WHERE ia.ocr_text LIKE '%' || ?1 || '%' OR ia.qr_codes LIKE '%' || ?1 || '%'";
+                let matches = if expression.is_some() {
+                    format!("ch.id IN (
+                        SELECT found.id FROM (
+                            SELECT rowid AS id FROM tiez_search.tiez_postings WHERE tiez_postings MATCH ?3
+                            UNION ALL SELECT id FROM tiez_search.tiez_scan
+                        ) found JOIN clipboard_history ch ON ch.id = found.id
+                        WHERE {body_matches}
+                        UNION ALL {tag_candidates}
+                        UNION ALL {analysis_candidates}
+                    )")
+                } else {
+                    format!("{body_matches} OR ch.id IN ({tag_candidates}) OR ch.id IN ({analysis_candidates})")
+                };
                 format!(
                     "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.timestamp, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path
                      FROM clipboard_history ch
-                     WHERE (
-                         ch.content LIKE '%' || ?1 || '%'
-                         OR ch.source_app LIKE '%' || ?1 || '%'
-                         OR ch.id IN (
-                             SELECT entry_id FROM entry_tags WHERE tag LIKE '%' || ?1 || '%'
-                         )
-                         OR ch.id IN (
-                             SELECT ia.entry_id FROM clipboard_image_analysis ia
-                             JOIN clipboard_history current ON current.id = ia.entry_id
-                                 AND current.content_hash = ia.content_hash
-                             WHERE (
-                                   ia.ocr_text LIKE '%' || ?1 || '%'
-                                   OR ia.qr_codes LIKE '%' || ?1 || '%'
-                               )
-                         )
-                       )
+                     WHERE ({matches})
                        AND ch.id NOT IN (
                            SELECT entry_id FROM entry_tags WHERE tag COLLATE NOCASE IN {}
                        )
@@ -1480,8 +1491,12 @@ impl ClipboardRepository for SqliteClipboardRepository {
             let mut stmt = conn
                 .prepare_cached(&sql_non_sensitive)
                 .map_err(|e| e.to_string())?;
+            let arguments: &[&dyn rusqlite::ToSql] = match &expression {
+                Some(expression) => &[&term, &limit, expression],
+                None => &[&term, &limit],
+            };
             let rows = stmt
-                .query_map(params![term, limit], |row| {
+                .query_map(arguments, |row| {
                     let tags_str: String = row.get(8).unwrap_or_else(|_| "[]".to_string());
                     let tags: Vec<String> = serde_json::from_str(&tags_str).unwrap_or_default();
                     let content_raw: String = row.get(2)?;
@@ -1523,14 +1538,18 @@ impl ClipboardRepository for SqliteClipboardRepository {
                 let mut cursor_ts = i64::MAX;
                 let mut cursor_id = i64::MAX;
                 let batch_size = 500;
+                let legacy_encrypted = if index_ready {
+                    "SELECT id FROM tiez_search.tiez_scan WHERE legacy_encrypted".to_owned()
+                } else {
+                    format!("SELECT id FROM clipboard_history WHERE {ENCRYPTED_HISTORY_CANDIDATE}")
+                };
                 let sql_sensitive = format!(
                     "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.timestamp, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path 
                      FROM clipboard_history ch
                      WHERE ch.id IN (
                          SELECT entry_id FROM entry_tags WHERE tag COLLATE NOCASE IN {}
                          UNION
-                         SELECT id FROM clipboard_history INDEXED BY idx_clipboard_history_encrypted
-                         WHERE {ENCRYPTED_HISTORY_CANDIDATE}
+                         {legacy_encrypted}
                      )
                        AND (ch.timestamp, ch.id) < (?1, ?2)
                      ORDER BY ch.timestamp DESC, ch.id DESC

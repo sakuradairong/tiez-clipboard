@@ -8,21 +8,27 @@ use std::time::{Duration, Instant};
 #[derive(Default)]
 pub(crate) struct WriteLifecycle {
     closing: AtomicBool,
-    captures: AtomicUsize,
+    active: AtomicUsize,
 }
 
-pub(crate) struct CaptureGuard(Arc<WriteLifecycle>);
+pub(crate) struct WriteGuard(Arc<WriteLifecycle>);
 
-impl Drop for CaptureGuard {
-    fn drop(&mut self) { self.0.captures.fetch_sub(1, Ordering::SeqCst); }
+impl Drop for WriteGuard {
+    fn drop(&mut self) { self.0.active.fetch_sub(1, Ordering::SeqCst); }
+}
+
+impl WriteLifecycle {
+    pub(crate) fn begin(self: &Arc<Self>) -> Option<WriteGuard> {
+        self.active.fetch_add(1, Ordering::SeqCst);
+        let guard = WriteGuard(self.clone());
+        if self.closing.load(Ordering::SeqCst) { return None; }
+        Some(guard)
+    }
 }
 
 impl crate::Core {
-    pub(crate) fn begin_capture(&self) -> Option<CaptureGuard> {
-        self.shutdown.captures.fetch_add(1, Ordering::SeqCst);
-        let guard = CaptureGuard(self.shutdown.clone());
-        if self.shutdown.closing.load(Ordering::SeqCst) { return None; }
-        Some(guard)
+    pub(crate) fn begin_capture(&self) -> Option<WriteGuard> {
+        self.shutdown.begin()
     }
 
     /// Call after draining host operations and pausing native capture. Blocks
@@ -32,10 +38,10 @@ impl crate::Core {
     pub fn flush_pending_writes(&self, timeout: Duration) -> Result<(), String> {
         self.shutdown.closing.store(true, Ordering::SeqCst);
         let deadline = Instant::now() + timeout;
-        while self.shutdown.captures.load(Ordering::SeqCst) != 0
+        while self.shutdown.active.load(Ordering::SeqCst) != 0
             || !self.alignment_completed.load(Ordering::Acquire)
         {
-            if Instant::now() >= deadline { return Err("剪贴板管线或启动隐私对齐仍在写入".into()); }
+            if Instant::now() >= deadline { return Err("剪贴板管线或数据库后台任务仍在写入".into()); }
             std::thread::sleep(Duration::from_millis(10));
         }
         self.encryption.flush(deadline.saturating_duration_since(Instant::now()))?;

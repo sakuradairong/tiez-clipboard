@@ -36,6 +36,33 @@ pub fn has_sensitive_tag(tags: &[String]) -> bool {
         .any(|t| SENSITIVE_TAGS.iter().any(|s| s.eq_ignore_ascii_case(t)))
 }
 
+pub(crate) fn sensitive_tags_sql() -> &'static str {
+    static TAGS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    TAGS.get_or_init(|| SENSITIVE_TAGS.iter().map(|tag| format!("'{}'", tag.replace('\'', "''")))
+        .collect::<Vec<_>>().join(", "))
+}
+
+/// SQL gate for derived caches. `ch` is a raw clipboard_history row.
+/// A malformed tag list fails closed, as does either ciphertext prefix.
+pub(crate) fn public_history_payload_sql() -> &'static str {
+    static PUBLIC: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    PUBLIC.get_or_init(|| {
+        let protected = ["content", "preview", "html_content"].map(|column| {
+            format!("COALESCE(ch.{column}, '') NOT LIKE '{ENCRYPT_PREFIX}%' AND COALESCE(ch.{column}, '') NOT LIKE 'enc:%'")
+        }).join(" AND ");
+        let tags = sensitive_tags_sql();
+        let valid_tags = "CASE WHEN json_valid(ch.tags) THEN ch.tags ELSE 'null' END";
+        format!("({protected} AND json_type({valid_tags}) = 'array'
+                  AND NOT EXISTS (
+                      SELECT 1 FROM json_each({valid_tags})
+                      WHERE type != 'text' OR value COLLATE NOCASE IN ({tags})
+                  )
+                  AND NOT EXISTS (
+                      SELECT 1 FROM main.entry_tags WHERE entry_id = ch.id AND tag COLLATE NOCASE IN ({tags})
+                  ))")
+    })
+}
+
 pub fn is_text_type(content_type: &str) -> bool {
     matches!(content_type, "text" | "code" | "url" | "rich_text")
 }
