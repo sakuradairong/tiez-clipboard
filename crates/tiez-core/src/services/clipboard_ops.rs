@@ -411,6 +411,7 @@ pub(crate) async fn copy_to_clipboard_for_panel(
             destination.validate(destination.target.is_foreground())?;
         }
         if panel_paste.is_none() {
+    let attachment_root = core.data_dir.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.join("attachments");
             remember_recent_paste(core, &content, &current_type, html_content.as_deref());
             handle_window_focus_for_paste(core).await.map_err(|error| {
                 clear_recent_paste_marker(core);
@@ -418,6 +419,7 @@ pub(crate) async fn copy_to_clipboard_for_panel(
             })?;
         }
     }
+        Some(&attachment_root),
 
     // 2. Copy to system clipboard
     prepare_clipboard_payload_for_panel(
@@ -788,7 +790,8 @@ pub async fn prepare_clipboard_payload(
     html_content: Option<&str>,
     paste_with_format: bool,
 ) -> AppResult<()> {
-    prepare_clipboard_payload_for_panel(content, content_type, html_content, paste_with_format, None).await
+    attachment_root: Option<&std::path::Path>,
+    prepare_clipboard_payload_for_panel(content, content_type, html_content, paste_with_format, None, None).await
 }
 
 async fn prepare_clipboard_payload_for_panel(
@@ -816,6 +819,7 @@ async fn prepare_clipboard_payload_for_panel(
         crate::LAST_APP_SET_IMAGE_VISUAL_HASH.store(0, Ordering::SeqCst);
         crate::LAST_APP_SET_TIMESTAMP.store(current_time, Ordering::SeqCst);
     }
+        attachment_root,
 
     copy_content_to_system_clipboard(
         content,
@@ -828,6 +832,7 @@ async fn prepare_clipboard_payload_for_panel(
     )
     .await
 }
+    attachment_root: Option<&std::path::Path>,
 
 async fn copy_content_to_system_clipboard(
     content: &str,
@@ -852,8 +857,19 @@ async fn copy_content_to_system_clipboard(
             if image_path || file_paths {
                 if content_type == "image" {
                     // For image type with local path, read pixels for better compatibility with chat apps
-                    let (_, bytes) = crate::services::clipboard::bounded_file_image(content, false)
-                        .ok_or_else(|| AppError::Validation("图片文件无法读取或超过尺寸限制。".into()))?;
+                    let path = std::path::Path::new(content);
+                    let managed = attachment_root.filter(|root| path.parent() == Some(*root)
+                        && crate::managed_file::managed_image_name(path));
+                    let source = if let Some(root) = managed {
+                        crate::managed_file::open_image_source(root, path).ok().and_then(|file| {
+                            crate::services::clipboard::read_bounded_image_file(
+                                file, crate::database::MAX_ENCODED_IMAGE_BYTES as u64, false,
+                            )
+                        })
+                    } else {
+                        crate::services::clipboard::bounded_file_image(content, false)
+                    };
+                    let (_, bytes) = source.ok_or_else(|| AppError::Validation("图片文件无法读取或超过尺寸限制。".into()))?;
                     let (primary_hash, secondary_hash, visual_hash) =
                         copy_image_bytes_to_clipboard(bytes, current_time, panel_paste, None)?;
                     if panel_paste.is_none() {
