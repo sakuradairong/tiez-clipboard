@@ -146,8 +146,40 @@ fn calc_visual_hash(img: &image::DynamicImage) -> i64 {
     hasher.finish() as i64
 }
 
+pub(crate) const MAX_ENCODED_IMAGE_BYTES: usize = 72 * 1024 * 1024;
+
+pub(crate) fn bounded_image_format(bytes: &[u8]) -> Option<image::ImageFormat> {
+    if bytes.len() > MAX_ENCODED_IMAGE_BYTES { return None; }
+    let format = image::guess_format(bytes).ok()?;
+    if !matches!(format, image::ImageFormat::Png | image::ImageFormat::Jpeg
+        | image::ImageFormat::Gif | image::ImageFormat::WebP | image::ImageFormat::Bmp) { return None; }
+    let reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let (width, height) = reader.into_dimensions().ok()?;
+    if !(1..=8192).contains(&width) || !(1..=8192).contains(&height)
+        || u64::from(width) * u64::from(height) > 16 * 1024 * 1024 { return None; }
+    Some(format)
+}
+
+pub(crate) fn decode_bounded_image(bytes: &[u8]) -> Option<image::DynamicImage> {
+    let format = bounded_image_format(bytes)?;
+    let mut reader = image::ImageReader::with_format(std::io::Cursor::new(bytes), format);
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    reader.limits(limits);
+    reader.decode().ok()
+}
+
+pub(crate) fn decode_image_payload(encoded: &str) -> Option<Vec<u8>> {
+    let payload = encoded.split_once(',').map_or(encoded, |(_, payload)| payload).trim();
+    if payload.len() > MAX_ENCODED_IMAGE_BYTES.div_ceil(3) * 4 { return None; }
+    let bytes = base64::engine::general_purpose::STANDARD.decode(payload).ok()?;
+    (bytes.len() <= MAX_ENCODED_IMAGE_BYTES).then_some(bytes)
+}
+
 pub fn calc_image_hash_from_bytes(bytes: &[u8]) -> Option<i64> {
-    if let Ok(img) = image::load_from_memory(bytes) {
+    if let Some(img) = decode_bounded_image(bytes) {
         return Some(calc_visual_hash(&img));
     }
 
@@ -166,33 +198,14 @@ pub fn calc_image_hash_from_rgba(width: u32, height: u32, rgba: &[u8]) -> Option
 
 pub fn calc_image_hash(base64_data: &str) -> Option<i64> {
     let trimmed = base64_data.trim();
-    let bytes =
-        if !trimmed.starts_with("data:") && (trimmed.starts_with('/') || trimmed.contains(":\\")) {
-            std::fs::read(trimmed).ok()?
-        } else {
-            let parts: Vec<&str> = trimmed.splitn(2, ',').collect();
-            let payload = if parts.len() == 2 { parts[1] } else { trimmed };
-            let payload_clean = payload.replace("\r", "").replace("\n", "");
-            if payload_clean.trim().is_empty() {
-                return None;
-            }
-
-            use base64::Engine;
-            base64::engine::general_purpose::STANDARD
-                .decode(payload_clean.trim())
-                .ok()?
-        };
-
-    if let Ok(img) = image::load_from_memory(&bytes) {
-        let thumb = img.resize_exact(32, 32, image::imageops::FilterType::Nearest);
-        return Some(calc_visual_hash(&thumb));
-    }
-
-    use std::collections::hash_map::DefaultHasher;
-    use std::hash::{Hash, Hasher};
-    let mut hasher = DefaultHasher::new();
-    bytes.hash(&mut hasher);
-    Some(hasher.finish() as i64)
+    let bytes = if std::path::Path::new(trimmed).is_absolute() {
+        crate::services::clipboard::bounded_file_image(trimmed, false)?.1
+    } else {
+        if trimmed.len() > MAX_ENCODED_IMAGE_BYTES.div_ceil(3) * 4 + 256 { return None; }
+        let clean = trimmed.replace(['\r','\n'], "");
+        decode_image_payload(&clean)?
+    };
+    calc_image_hash_from_bytes(&bytes)
 }
 
 pub fn init_db(path: &str) -> Result<Connection> {
@@ -254,40 +267,65 @@ fn stored_image_extension(data_url: &str, bytes: &[u8]) -> &'static str {
     })
 }
 
-pub fn save_image_to_file(data_url: &str, data_dir: &std::path::Path) -> Option<String> {
-    use std::io::Write;
-    let parts: Vec<&str> = data_url.splitn(2, ',').collect();
-    if parts.len() < 2 {
-        return None;
+pub(crate) struct StagedImage {
+    root: std::path::PathBuf,
+    pub(crate) path: std::path::PathBuf,
+    created: bool,
+}
+
+impl StagedImage {
+    pub(crate) fn keep(mut self) { self.created = false; }
+}
+
+impl Drop for StagedImage {
+    fn drop(&mut self) {
+        if self.created && crate::managed_file::remove(&self.root, &self.path).is_err() {
+            eprintln!("Could not clean up an unpublished managed image.");
+        }
     }
+}
 
-    let decoded = base64::engine::general_purpose::STANDARD
-        .decode(parts[1])
-        .ok()?;
-
-    let attachments_dir = data_dir.join("attachments");
-    if !attachments_dir.exists() {
-        let _ = std::fs::create_dir_all(&attachments_dir);
+pub(crate) fn stage_image_file(data_url: &str, data_dir: &std::path::Path) -> Option<StagedImage> {
+    use std::io::{Read, Write};
+    let decoded = decode_image_payload(data_url)?;
+    let root = crate::managed_file::directory(data_dir).ok()?.join("attachments");
+    match std::fs::create_dir(&root) {
+        Ok(()) => {}
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return None,
     }
-
+    let root = crate::managed_file::directory(&root).ok()?;
     let mut hasher = std::collections::hash_map::DefaultHasher::new();
     use std::hash::{Hash, Hasher};
     decoded.hash(&mut hasher);
-    let hash = hasher.finish();
-
-    // The clipboard MIME or URL can lie about the payload (for example, an
-    // animated GIF served as image/jpeg). Prefer the byte signature so the
-    // asset protocol returns a MIME type that the WebView can actually decode.
     let extension = stored_image_extension(data_url, &decoded);
-    let file_name = format!("img_{:x}.{}", hash, extension);
-    let file_path = attachments_dir.join(&file_name);
-
-    if !file_path.exists() {
-        let mut file = std::fs::File::create(&file_path).ok()?;
-        file.write_all(&decoded).ok()?;
+    let name = format!("img_{:x}.{extension}", hasher.finish());
+    let path = data_dir.join("attachments").join(name);
+    let mut staged = StagedImage { root, path, created: false };
+    match crate::managed_file::create_new(&staged.root, &staged.path) {
+        Ok(mut file) => {
+            staged.created = true;
+            let written = file.write_all(&decoded);
+            drop(file);
+            written.ok()?;
+        }
+        Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
+            let file = crate::managed_file::open_image_source(&staged.root, &staged.path).ok()?;
+            if file.metadata().ok()?.len() != decoded.len() as u64 { return None; }
+            let mut existing = Vec::new();
+            file.take(decoded.len() as u64 + 1).read_to_end(&mut existing).ok()?;
+            if existing != decoded { return None; }
+        }
+        Err(_) => return None,
     }
+    Some(staged)
+}
 
-    Some(file_path.to_string_lossy().to_string())
+pub fn save_image_to_file(data_url: &str, data_dir: &std::path::Path) -> Option<String> {
+    let staged = stage_image_file(data_url, data_dir)?;
+    let path = staged.path.to_str()?.to_owned();
+    staged.keep();
+    Some(path)
 }
 
 // get_history removed (migrated to repository)

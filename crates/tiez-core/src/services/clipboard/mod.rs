@@ -5,6 +5,7 @@ pub use crate::database::DbState;
 use crate::database::{
     calc_image_hash, calc_image_hash_from_bytes, calc_image_hash_from_rgba, calc_text_hash,
 };
+#[cfg(not(windows))]
 use arboard::Clipboard;
 use base64::Engine;
 use std::sync::atomic::Ordering;
@@ -148,30 +149,43 @@ fn resolve_animated_image_fallback(
         .or_else(read_text_image)
 }
 
-fn single_gif_file_data_url(files: &[String]) -> Option<String> {
+pub(crate) fn bounded_file_image(path: &str, animated_only: bool) -> Option<(&'static str, Vec<u8>)> {
     use std::io::Read;
-
-    if files.len() != 1 {
-        return None;
-    }
-    let path = files[0].trim();
-    if path.is_empty() || !std::fs::metadata(path).ok()?.is_file() {
-        return None;
-    }
-    // QQ and browsers may supply animated GIF/WebP through CF_HDROP with a
-    // .jpg cache filename. Inspect bytes, not the extension. Read only a
-    // header for non-animated files so copying a large document/video does
-    // not load it into memory.
+    const MAX_INPUT: u64 = 16 * 1024 * 1024;
+    // Limit the read handle even if the file grows after metadata was sampled.
+    let metadata = std::fs::metadata(path).ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_INPUT { return None; }
     let mut file = std::fs::File::open(path).ok()?;
+    let metadata = file.metadata().ok()?;
+    if !metadata.is_file() || metadata.len() > MAX_INPUT { return None; }
     let mut header = [0; 64];
     let n = file.read(&mut header).ok()?;
-    let header = &header[..n];
-    animated_image_mime(header)?;
-    let mut bytes = header.to_vec();
-    file.read_to_end(&mut bytes).ok()?;
-    let mime = animated_image_mime(&bytes)?;
-    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-    Some(format!("data:{};base64,{}", mime, b64))
+    let format = image::guess_format(&header[..n]).ok()?;
+    if animated_only && !matches!(format, image::ImageFormat::Gif | image::ImageFormat::WebP) { return None; }
+    let mime = match format {
+        image::ImageFormat::Gif => "image/gif",
+        image::ImageFormat::WebP => "image/webp",
+        image::ImageFormat::Png => "image/png",
+        image::ImageFormat::Jpeg => "image/jpeg",
+        image::ImageFormat::Bmp => "image/bmp",
+        _ => return None,
+    };
+    let mut bytes = header[..n].to_vec();
+    file.take(MAX_INPUT + 1 - n as u64).read_to_end(&mut bytes).ok()?;
+    if bytes.len() as u64 > MAX_INPUT || (animated_only && animated_image_mime(&bytes).is_none()) {
+        return None;
+    }
+    crate::database::bounded_image_format(&bytes)?;
+    // Keep the original bounded encoding. Thumbnail and clipboard decoding
+    // consume only the supported raster formats above.
+    Some((mime, bytes))
+}
+
+fn single_gif_file_data_url(files: &[String]) -> Option<String> {
+    let [path] = files else { return None; };
+    let (mime, bytes) = bounded_file_image(path, true)?;
+    let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+    Some(format!("data:{mime};base64,{encoded}"))
 }
 
 fn file_clipboard_data(files: Vec<String>, capture_files_enabled: bool) -> Option<ClipboardData> {
@@ -211,23 +225,15 @@ fn is_snipping_tool_source(
     .any(|needle| app_name.contains(needle) || process_path.contains(needle))
 }
 
-fn read_clipboard_text_once(
-    clipboard: &mut Clipboard,
-    cache: &mut Option<Option<String>>,
-) -> Option<String> {
-    if let Some(value) = cache.as_ref() {
-        return value.clone();
-    }
-
-    let value = clipboard.get_text().ok();
-    *cache = Some(value.clone());
-    value
+#[cfg(windows)]
+fn read_clipboard_text_fresh() -> Option<String> {
+    crate::infrastructure::windows_api::win_clipboard::read_bounded_text().ok().flatten()
+        .filter(|text| !text.trim().is_empty())
 }
 
+#[cfg(not(windows))]
 fn read_clipboard_text_fresh() -> Option<String> {
-    Clipboard::new()
-        .ok()
-        .and_then(|mut clipboard| clipboard.get_text().ok())
+    Clipboard::new().ok().and_then(|mut clipboard| clipboard.get_text().ok())
         .filter(|text| !text.trim().is_empty())
 }
 
@@ -447,6 +453,7 @@ fn probe_rich_text_payload(
         if let Some(text) = read_clipboard_text_fresh() {
             latest_text = Some(text);
         }
+        if !still_current() { return None; }
 
         let parsed_html = unsafe {
             let html_raw =
@@ -476,7 +483,7 @@ fn probe_rich_text_payload(
                 plain_text
             };
 
-            return Some((normalized_text, html));
+            return still_current().then_some((normalized_text, html));
         }
 
         if !is_wps_writer_source(source_snapshot) {
@@ -504,7 +511,7 @@ fn probe_rich_text_payload(
                 } else {
                     plain_text
                 };
-                return Some((normalized_text, html));
+                return still_current().then_some((normalized_text, html));
             }
         }
 
@@ -567,7 +574,7 @@ pub fn clipboard_image_fallback_data_url() -> Option<String> {
                         return Some(format!("data:image/jpeg;base64,{}", b64));
                     }
                     // Fallback: decode and re-encode if format isn't recognized
-                    if let Ok(img) = image::load_from_memory(&raw) {
+                    if let Some(img) = crate::database::decode_bounded_image(&raw) {
                         let mut bytes: Vec<u8> = Vec::new();
                         let mut cursor = std::io::Cursor::new(&mut bytes);
                         if img.write_to(&mut cursor, image::ImageFormat::Png).is_ok() {
@@ -604,6 +611,7 @@ pub fn clipboard_image_fallback_data_url() -> Option<String> {
 
 #[cfg(target_os = "windows")]
 pub fn start_clipboard_monitor(core: crate::Core) {
+    crate::infrastructure::windows_api::win_clipboard::start_animation_cleanup();
     use std::sync::{Arc, Mutex};
     use crate::infrastructure::windows_api::window_tracker::{ActiveAppInfo, is_own_process_window};
     use crate::infrastructure::windows_api::win_clipboard::{get_clipboard_sequence_number, ImageData};
@@ -695,7 +703,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
     let settings = core.settings.clone();
     let host = core.host.clone();
     crate::services::clipboard_listener::listen_clipboard(
-        move || settings.capture_generation.try_read().ok().map(|generation| *generation),
+        move || Some(settings.capture_notice_generation.load(Ordering::Acquire)),
         move |current_seq, generation| {
         let app = &core;
         let previous = state.lock().unwrap().clone();
@@ -710,7 +718,6 @@ pub fn start_clipboard_monitor(core: crate::Core) {
             || current_seq != get_clipboard_sequence_number() {
             return;
         }
-        crate::infrastructure::windows_api::win_clipboard::retire_animations(current_seq);
         if unsafe { GetClipboardOwner() }.ok().is_some_and(is_own_process_window) {
             return;
         }
@@ -730,7 +737,6 @@ pub fn start_clipboard_monitor(core: crate::Core) {
             monitor_state.history_revision = history_revision;
         }
         let mut snapshot = None;
-        let mut snapshot_verified = false;
         let mut repeated_file = None;
         let source_snapshot =
             crate::infrastructure::windows_api::window_tracker::get_clipboard_source_app_info();
@@ -747,16 +753,12 @@ pub fn start_clipboard_monitor(core: crate::Core) {
             if delay > 0 { std::thread::sleep(std::time::Duration::from_millis(delay)); }
             if !still_current() { return; }
             if crate::infrastructure::windows_api::win_clipboard::readable_now() { break; }
-            if delay == 32 { return; }
+            if delay == 32 {
+                app.host.publish(crate::Event::CaptureStatus(Some("剪贴板仍被占用，本次通知未读取。".into())));
+                return;
+            }
         }
 
-        // Initialize clipboard for this thread
-        let mut clipboard = match Clipboard::new() {
-            Ok(cb) => cb,
-            Err(_) => return,
-        };
-
-        let mut cached_text: Option<Option<String>> = None;
         let mut cached_image: Option<
             Option<crate::infrastructure::windows_api::win_clipboard::ImageData>,
         > = None;
@@ -778,11 +780,23 @@ pub fn start_clipboard_monitor(core: crate::Core) {
             None
         };
         if !still_current() { return; }
-        let preflight_text = read_clipboard_text_once(&mut clipboard, &mut cached_text);
-        let preflight_text = preflight_text.filter(|_| still_current());
-        if preflight_text.is_none() {
-            cached_text = Some(None);
+        let mut read_text = crate::infrastructure::windows_api::win_clipboard::read_bounded_text();
+        for delay in [8, 16, 32] {
+            if read_text.is_ok() || !still_current() { break; }
+            std::thread::sleep(std::time::Duration::from_millis(delay));
+            if !still_current() { return; }
+            read_text = crate::infrastructure::windows_api::win_clipboard::read_bounded_text();
         }
+        let preflight_text = match read_text {
+            Ok(text) => text,
+            Err(()) => {
+                if still_current() {
+                    app.host.publish(crate::Event::CaptureStatus(Some("无法安全读取剪贴板文本，内容可能过大或正被占用。".into())));
+                }
+                return;
+            }
+        };
+        if !still_current() { return; }
         // Keep bitmap rendering lazy for Office/WPS delayed-rendering providers.
         let preflight_image = if !still_current() || is_likely_rich_text_source(&source_snapshot) {
             None
@@ -812,6 +826,9 @@ pub fn start_clipboard_monitor(core: crate::Core) {
             return;
         }
 
+        if now.saturating_sub(monitor_state.last_process_time) >= 2_000 {
+            monitor_state.last_image_hash = 0;
+        }
         monitor_state.last_content_hash = current_content_hash;
         monitor_state.last_process_time = now;
 
@@ -855,7 +872,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                             policy.capture_files,
                         ) {
                             snapshot = Some(Snapshot::Ready(data));
-                            snapshot_verified = true; // CF_HDROP was copied and checked above.
+
                             repeated_file = same_files.then_some(content);
                         }
                     }
@@ -873,7 +890,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
 
         if !handled {
             let rich_text_enabled = policy.capture_rich_text;
-            let initial_text = read_clipboard_text_once(&mut clipboard, &mut cached_text)
+            let initial_text = preflight_text.clone()
                 .filter(|text| !text.trim().is_empty());
 
             // Fast-path: if the clipboard has a GIF format, skip the expensive
@@ -955,7 +972,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                             html_to_store = attach_rich_image_fallback(&html_to_store, &data_url);
                         }
 
-                        let preserved_named_formats = if conservative_wps_capture {
+                        let preserved_named_formats = if conservative_wps_capture || policy.privacy_enabled() {
                             Vec::new()
                         } else {
                             capture_preserved_named_formats_from_clipboard(Some(&source_snapshot))
@@ -967,18 +984,14 @@ pub fn start_clipboard_monitor(core: crate::Core) {
 
                         cached_html_animated_image = Some(html_animated_gif_fallback);
 
-                        if !prefer_image || !still_current() {
-                            if !still_current() {
-                                // The base text and HTML were read as one sequence.
-                                // Drop later attachment reads from the new clipboard.
-                                html_to_store = html;
-                            }
+                        if !still_current() { return; }
+                        if !prefer_image {
                             monitor_state.last_text = normalized_text.clone();
                             snapshot = Some(Snapshot::Ready(ClipboardData::RichText {
                                     text: normalized_text,
                                     html: html_to_store,
                             }));
-                            snapshot_verified = true;
+
                             handled = true;
 
                             // Update content hash after rich text processing so that
@@ -1009,14 +1022,17 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                         cached_html_animated_image,
                         clipboard_html_animated_image_data_url,
                         || {
-                            read_clipboard_text_fresh()
-                                .and_then(|text| extract_animated_image_data_url_from_text(&text))
+                            if policy.privacy_enabled() { None } else {
+                                read_clipboard_text_fresh()
+                                    .and_then(|text| extract_animated_image_data_url_from_text(&text))
+                            }
                         },
                     ).filter(|_| still_current())
                 } else {
                     None
                 };
 
+                if !still_current() { return; }
                 if let Some(gif_data) = gif_data_opt {
                     let mut hasher = std::collections::hash_map::DefaultHasher::new();
                     use std::hash::{Hash, Hasher};
@@ -1035,7 +1051,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                             snapshot = Some(Snapshot::Ready(ClipboardData::Image {
                                     data_url: format!("data:{};base64,{}", mime, b64),
                             }));
-                            snapshot_verified = true;
+
                             monitor_state.last_text = String::new();
                         }
                         monitor_state.last_image_hash = hash;
@@ -1053,7 +1069,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                             clear_recent_image_echo_state();
                         } else {
                             snapshot = Some(Snapshot::Ready(ClipboardData::Image { data_url }));
-                            snapshot_verified = true;
+
                             monitor_state.last_text = String::new();
                         }
                         monitor_state.last_image_hash = hash;
@@ -1113,7 +1129,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                                 handled = true;
                             } else {
                                 snapshot = Some(Snapshot::Ready(ClipboardData::Image { data_url }));
-                                snapshot_verified = true;
+
                                 handled = true;
                             }
                             monitor_state.last_image_hash = hash;
@@ -1126,7 +1142,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                     if !handled && (bitmap_from_preflight || still_current()) {
                         read_clipboard_image_once(&mut cached_image);
                         if let Some(image) = cached_image.take().flatten() {
-                            let bitmap_verified = bitmap_from_preflight || still_current();
+
                             use std::hash::{Hash, Hasher};
                             let mut hasher = std::collections::hash_map::DefaultHasher::new();
                             image.bytes.hash(&mut hasher);
@@ -1145,7 +1161,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                                     handled = true;
                                 } else {
                                     snapshot = Some(Snapshot::Bitmap(image));
-                                    snapshot_verified = bitmap_verified;
+
                                     handled = true;
                                 }
                                 monitor_state.last_image_hash = hash;
@@ -1158,7 +1174,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
 
         // 4. Check Text
         if !handled {
-            if let Some(text) = read_clipboard_text_once(&mut clipboard, &mut cached_text) {
+            if let Some(text) = preflight_text.clone() {
                 let normalized_text = normalize_clipboard_plain_text(&text);
                 if !normalized_text.trim().is_empty() {
                     let mut hasher = std::collections::hash_map::DefaultHasher::new();
@@ -1198,11 +1214,23 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                     snapshot = Some(Snapshot::Ready(ClipboardData::Text(normalized_text)));
                     // Text comes from the preflight cache, validated before
                     // reading any later formats.
-                    snapshot_verified = true;
+
                 }
             }
         }
-        if let Some(data) = snapshot.filter(|_| snapshot_verified || still_current()) {
+        if !still_current() { return; }
+        if policy.privacy_enabled() {
+            if matches!(snapshot, Some(Snapshot::Bitmap(_) | Snapshot::Ready(ClipboardData::Files(_) | ClipboardData::Image { .. }))) {
+                if let Some(text) = preflight_text.filter(|text| !text.is_empty()) {
+                    // Keep the text in the privacy pipeline even if it resembles an image URL.
+                    snapshot = Some(Snapshot::Ready(ClipboardData::Text(text)));
+                } else if has_rich_text_candidate_format() {
+                    // An opaque companion HTML/RTF representation may carry text.
+                    return;
+                }
+            }
+        }
+        if let Some(data) = snapshot.filter(|_| still_current()) {
             let size = match &data {
                 Snapshot::Bitmap(image) => image.bytes.capacity(),
                 Snapshot::Ready(ClipboardData::Image { data_url }) => data_url.capacity(),
@@ -1210,7 +1238,10 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                 Snapshot::Ready(ClipboardData::RichText { text, html }) => text.capacity().saturating_add(html.capacity()),
                 Snapshot::Ready(ClipboardData::Files(paths)) => paths.iter().map(String::capacity).sum(),
             }.saturating_add(monitor_state.last_text.capacity())
-             .saturating_add(repeated_file.as_ref().map_or(0, String::capacity));
+             .saturating_add(repeated_file.as_ref().map_or(0, String::capacity))
+             .saturating_add(policy.bytes())
+             .saturating_add(source_snapshot.app_name.capacity())
+             .saturating_add(source_snapshot.process_path.as_ref().map_or(0, String::capacity));
             if size > QUEUE_BYTES {
                 app.host.publish(crate::Event::CaptureStatus(Some("剪贴板内容超过采集大小限制。".into())));
                 return;
@@ -1467,8 +1498,6 @@ fn run_capture(
     admitted: Option<(i64, pipeline::CapturePolicy)>,
 ) -> bool {
     let mut ctx = PipelineContext::new(core.clone(), data, source);
-    let Ok(generation) = core.settings.capture_generation.read() else { return false; };
-    ctx.apply_current_policy(pipeline::CapturePolicy::read(core, *generation));
     if let Some((timestamp, policy)) = admitted {
         ctx.timestamp = timestamp;
         ctx.apply_captured_policy(policy);

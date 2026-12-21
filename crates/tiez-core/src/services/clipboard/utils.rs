@@ -1,4 +1,3 @@
-use crate::database::save_image_to_file;
 use crate::domain::models::ClipboardEntry;
 use crate::services::local_image_resource::{clipboard_image_roots, read_local_image};
 use base64::{engine::general_purpose, Engine as _};
@@ -498,6 +497,7 @@ pub fn extract_animated_image_data_url_from_text(text: &str) -> Option<String> {
     resolve_animated_image_src_to_data_url(&candidate, false)
 }
 
+#[cfg(test)]
 fn save_image_bytes_to_attachments(
     bytes: &[u8],
     ext: &str,
@@ -1308,27 +1308,6 @@ pub fn split_rich_html_and_named_formats(
     (html.to_string(), Vec::new())
 }
 
-pub fn externalize_rich_image_fallback(html: &str, data_dir: &Path) -> String {
-    let (clean_html, payload_opt) = split_rich_html_and_image_fallback(html);
-    let Some(payload) = payload_opt else {
-        return html.to_string();
-    };
-
-    if !payload.starts_with("data:image/") {
-        return html.to_string();
-    }
-
-    if let Some(saved_path) = save_image_to_file(&payload, data_dir) {
-        let base_html = if clean_html.trim().is_empty() {
-            html
-        } else {
-            clean_html.as_str()
-        };
-        return attach_rich_image_fallback(base_html, &saved_path);
-    }
-
-    html.to_string()
-}
 
 pub fn truncate_entry_for_ui(mut entry: ClipboardEntry) -> ClipboardEntry {
     if matches!(entry.content_type.as_str(), "text" | "code" | "url" | "rich_text")
@@ -2305,7 +2284,7 @@ pub fn detect_content_type(text: &str) -> String {
 const PRIVACY_SCAN_BYTES: usize = 32 * 1024;
 
 pub(super) fn privacy_scan_complete(text: &str) -> bool {
-    text.len() <= PRIVACY_SCAN_BYTES && !text.trim_start().starts_with("data:")
+    text.len() <= PRIVACY_SCAN_BYTES && !text.to_ascii_lowercase().contains("data:")
 }
 
 pub fn contains_sensitive_info(text: &str, kinds: &[String], custom_rules: &[String]) -> bool {
@@ -2592,6 +2571,7 @@ pub fn app_cleanup_policy_matches(
     false
 }
 
+#[cfg(test)]
 pub fn embed_local_images(html: &str, data_dir: &Path) -> String {
     let re = match Regex::new(r#"(<img\s+[^>]*src=["'])([^"']+)(["'][^>]*>)"#) {
         Ok(r) => r,
@@ -2656,6 +2636,7 @@ pub fn embed_local_images(html: &str, data_dir: &Path) -> String {
     .to_string()
 }
 
+#[cfg(test)]
 pub fn process_local_images_in_html(html: &str, data_dir: &std::path::Path) -> String {
     let attachments_dir = data_dir.join("attachments");
     if !attachments_dir.exists() {

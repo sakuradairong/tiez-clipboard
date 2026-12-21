@@ -75,6 +75,56 @@ pub(crate) fn open(root: &Path, path: &Path, options: &mut OpenOptions) -> io::R
     Ok(file)
 }
 
+pub(crate) fn create_new(root: &Path, path: &Path) -> io::Result<File> {
+    let root = directory(root)?;
+    if directory(path.parent().ok_or_else(invalid_path)?)? != root {
+        return Err(invalid_path());
+    }
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).share_mode(FILE_SHARE_READ.0);
+    }
+    let file = options.open(root.join(path.file_name().ok_or_else(invalid_path)?))?;
+    let metadata = file.metadata()?;
+    if !metadata.is_file() || is_reparse(&metadata) { return Err(invalid_path()); }
+    #[cfg(windows)]
+    if opened_path(&file)?.parent() != Some(root.as_path()) { return Err(invalid_path()); }
+    Ok(file)
+}
+
+pub(crate) fn identity(file: &File) -> io::Result<u128> {
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle}};
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.map_err(io::Error::other)?;
+        Ok((u128::from(info.dwVolumeSerialNumber) << 64) | (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow))
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let info = file.metadata()?;
+        Ok((u128::from(info.dev()) << 64) | u128::from(info.ino()))
+    }
+}
+
+pub(crate) fn open_image_source(root: &Path, path: &Path) -> io::Result<File> {
+    let mut options = OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::FILE_SHARE_READ;
+        options.share_mode(FILE_SHARE_READ.0);
+    }
+    open(root, path, &mut options)
+}
+
 pub(crate) fn remove(root: &Path, path: &Path) -> io::Result<()> {
     #[cfg(windows)]
     {

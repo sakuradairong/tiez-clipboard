@@ -119,16 +119,33 @@ impl SqliteSettingsRepository {
         }
     }
 
-    fn maybe_encrypt(&self, key: &str, value: &str) -> String {
-        #[cfg(feature = "portable")]
-        let _ = key;
-        #[cfg(not(feature = "portable"))]
-        {
-            if is_sensitive_key(key) && !value.starts_with(ENCRYPT_PREFIX) {
-                return encryption::encrypt_value(value).unwrap_or_else(|| value.to_string());
+    pub(crate) fn set_capture_value(
+        &self, key: &str, value: &str, publish: impl FnOnce() -> Result<()>,
+    ) -> Result<()> {
+        let conn = self.conn.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        let value = self.maybe_encrypt(key, value)?;
+        conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?1, ?2)", params![key, value])?;
+        // Publish after the SQL statement commits and before another capture
+        // can take the database connection for its own transaction.
+        publish()?;
+        drop(conn);
+        self.notify(&[key]);
+        Ok(())
+    }
+
+    fn maybe_encrypt(&self, key: &str, value: &str) -> Result<String> {
+        if !is_sensitive_key(key) { return Ok(value.to_owned()); }
+        if let Some(ciphertext) = Self::encrypted_payload(value) {
+            if encryption::decrypt_value(ciphertext).is_some() {
+                return Ok(ciphertext.to_owned());
             }
+            return Err(rusqlite::Error::ToSqlConversionFailure(Box::new(
+                std::io::Error::other("无法验证受保护设置，已保留旧值"),
+            )));
         }
-        value.to_string()
+        encryption::encrypt_value(value).ok_or_else(|| rusqlite::Error::ToSqlConversionFailure(
+            Box::new(std::io::Error::other("无法保护敏感设置，已保留旧值")),
+        ))
     }
 
     fn maybe_decrypt(&self, key: &str, value: &str) -> String {
@@ -145,7 +162,7 @@ impl SqliteSettingsRepository {
 impl SettingsRepository for SqliteSettingsRepository {
     fn set(&self, key: &str, value: &str) -> Result<()> {
         let conn = self.conn.lock().unwrap();
-        let final_value = self.maybe_encrypt(key, value);
+        let final_value = self.maybe_encrypt(key, value)?;
 
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
@@ -164,7 +181,7 @@ impl SettingsRepository for SqliteSettingsRepository {
         for (key, value) in entries {
             transaction.execute(
                 "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
-                params![key, self.maybe_encrypt(key, value)],
+                params![key, self.maybe_encrypt(key, value)?],
             )?;
         }
         transaction.commit()?;
@@ -182,24 +199,10 @@ impl SettingsRepository for SqliteSettingsRepository {
             let value: String = row.get(0)?;
             let decrypted = self.maybe_decrypt(key, &value);
 
-            // Auto-migrate to encrypted if it was plaintext and is sensitive.
-            // Also migrate legacy encrypted mqtt_username back to plaintext.
-            #[cfg(not(feature = "portable"))]
-            {
-                if is_sensitive_key(key) && !value.starts_with(ENCRYPT_PREFIX) {
-                    let _ = conn.execute(
-                        "UPDATE settings SET value = ? WHERE key = ?",
-                        params![self.maybe_encrypt(key, &decrypted), key],
-                    );
-                } else if key.eq_ignore_ascii_case("mqtt_username")
-                    && Self::encrypted_payload(&value).is_some()
-                    && !decrypted.is_empty()
-                {
-                    let _ = conn.execute(
-                        "UPDATE settings SET value = ? WHERE key = ?",
-                        params![&decrypted, key],
-                    );
-                }
+            // Never use failed decryption as input to a migration write.
+            if is_sensitive_key(key) && Self::encrypted_payload(&value).is_none() {
+                let encrypted = self.maybe_encrypt(key, &decrypted)?;
+                conn.execute("UPDATE settings SET value = ?1 WHERE key = ?2", params![encrypted, key])?;
             }
 
             Ok(Some(decrypted))
@@ -220,24 +223,10 @@ impl SettingsRepository for SqliteSettingsRepository {
             let (key, value) = row?;
             let decrypted = self.maybe_decrypt(&key, &value);
 
-            // Auto-migrate to encrypted if it was plaintext and is sensitive.
-            // Also migrate legacy encrypted mqtt_username back to plaintext.
-            #[cfg(not(feature = "portable"))]
-            {
-                if is_sensitive_key(&key) && !value.starts_with(ENCRYPT_PREFIX) {
-                    let _ = conn.execute(
-                        "UPDATE settings SET value = ? WHERE key = ?",
-                        params![self.maybe_encrypt(&key, &decrypted), &key],
-                    );
-                } else if key.eq_ignore_ascii_case("mqtt_username")
-                    && Self::encrypted_payload(&value).is_some()
-                    && !decrypted.is_empty()
-                {
-                    let _ = conn.execute(
-                        "UPDATE settings SET value = ? WHERE key = ?",
-                        params![&decrypted, &key],
-                    );
-                }
+            // Never use failed decryption as input to a migration write.
+            if is_sensitive_key(&key) && Self::encrypted_payload(&value).is_none() {
+                let encrypted = self.maybe_encrypt(&key, &decrypted)?;
+                conn.execute("UPDATE settings SET value = ?1 WHERE key = ?2", params![encrypted, &key])?;
             }
 
             settings.insert(key, decrypted);

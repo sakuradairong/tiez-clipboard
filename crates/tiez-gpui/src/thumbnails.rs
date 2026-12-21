@@ -174,8 +174,16 @@ pub(crate) async fn load_card(
         }
     }
     let token = cancelled.clone();
-    let image = executor.spawn(async move { decode_card(&key, &token) }).await?;
-    if let Some(disk_key) = disk_key {
+    let source = disk_key.as_ref().and_then(tiez_core::thumbnail_cache::Key::source_for_decode);
+    let can_publish = source.is_some();
+    let image = executor.spawn(async move {
+        if let Some(file) = source {
+            decode_file_with_cancel(file, Some((key.width, key.height)), &token)
+        } else {
+            decode_card(&key, &token)
+        }
+    }).await?;
+    if let Some(disk_key) = disk_key.filter(|_| can_publish) {
         if !cancelled.load(Ordering::Acquire) {
             let (reply, receiver) = smol::channel::bounded(1);
             let request = DiskRequest { key: disk_key, data: card_bytes(&image), cancelled, reply };
@@ -241,11 +249,20 @@ impl Seek for CancelReader<'_> {
 }
 
 fn decode_with_cancel(path: &str, bounds: Option<(u32, u32)>, cancelled: &AtomicBool) -> Option<Arc<RenderImage>> {
+    let file = std::fs::File::open(path).ok()?;
+    decode_file_with_cancel(file, bounds, cancelled)
+}
+
+fn decode_file_with_cancel(file: std::fs::File, bounds: Option<(u32, u32)>, cancelled: &AtomicBool) -> Option<Arc<RenderImage>> {
     check_cancelled(cancelled).ok()?;
-    // Guess from bytes as before, using bounded buffered I/O in the decoder
-    // instead of holding both the entire compressed file and the pixel buffer.
-    let reader = CancelReader { file: std::fs::File::open(path).ok()?, cancelled };
-    let mut image = image::ImageReader::new(BufReader::new(reader)).with_guessed_format().ok()?.decode().ok()?;
+    let reader = CancelReader { file, cancelled };
+    let mut decoder = image::ImageReader::new(BufReader::new(reader)).with_guessed_format().ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(128 * 1024 * 1024);
+    decoder.limits(limits);
+    let mut image = decoder.decode().ok()?;
     check_cancelled(cancelled).ok()?;
     if let Some((width, height)) = bounds {
         if image.width() > width || image.height() > height {

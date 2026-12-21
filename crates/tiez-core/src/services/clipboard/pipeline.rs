@@ -31,6 +31,15 @@ pub(super) struct CapturePolicy {
 }
 
 impl CapturePolicy {
+    #[cfg(windows)]
+    pub(super) fn bytes(&self) -> usize {
+        let rules = self.privacy.as_ref().map_or(0, |(kinds, rules)| {
+            kinds.iter().chain(rules).map(|s| s.capacity() + std::mem::size_of::<String>()).sum()
+        });
+        self.cleanup.capacity().saturating_add(self.app_policies.capacity()).saturating_add(rules)
+    }
+    #[cfg(windows)]
+    pub(super) fn privacy_enabled(&self) -> bool { self.privacy.is_some() }
     pub(super) fn read(core: &crate::Core, generation: u64) -> Self {
         let settings = &core.settings;
         Self {
@@ -64,6 +73,7 @@ pub struct PipelineContext {
     captured_app_policies: Option<String>,
     current_policy: CapturePolicy,
     pub(super) stored: bool,
+    privacy_pending: bool,
 }
 
 impl PipelineContext {
@@ -73,8 +83,10 @@ impl PipelineContext {
         source_snapshot: Option<ActiveAppInfo>,
     ) -> Self {
         let active_app = source_snapshot.unwrap_or_else(get_clipboard_source_app_info);
-        let generation = *core.settings.capture_generation.read().unwrap();
-        let current_policy = CapturePolicy::read(&core, generation);
+        let current_policy = {
+            let generation = core.settings.capture_generation.read().unwrap();
+            CapturePolicy::read(&core, *generation)
+        };
         let persistent = current_policy.persistent;
         let timestamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -96,17 +108,14 @@ impl PipelineContext {
             captured_app_policies: None,
             current_policy,
             stored: false,
+            privacy_pending: false,
         }
-    }
-
-    pub(super) fn apply_current_policy(&mut self, policy: CapturePolicy) {
-        self.persistent = policy.persistent;
-        self.current_policy = policy;
     }
 
     pub(super) fn apply_captured_policy(&mut self, policy: CapturePolicy) {
         // A queued session-only snapshot cannot be promoted by a later toggle.
-        self.persistent &= policy.persistent && self.current_policy.generation == policy.generation;
+        self.privacy_pending |= self.current_policy.generation != policy.generation;
+        self.persistent &= policy.persistent && !self.privacy_pending;
         self.captured_privacy = policy.privacy;
         self.captured_app_policies = Some(policy.app_policies);
     }
@@ -148,6 +157,32 @@ pub struct DiscoveryStage;
 impl PipelineStage for DiscoveryStage {
     fn process(&self, ctx: &mut PipelineContext) {
         let data = std::mem::replace(&mut ctx.data, ClipboardData::Text(String::new()));
+        let mut data = data;
+        let mut sensitive = false;
+        let policies = ctx.current_policy.privacy.iter().chain(ctx.captured_privacy.iter());
+        if policies.clone().next().is_some() {
+            if let ClipboardData::RichText { html, .. } = &mut data {
+                // RTF, spreadsheet blobs and other binary formats have no scanner
+                // for their independent encoding. Exclude them before storing HTML.
+                let (cleaned, _) = split_rich_html_and_named_formats(html);
+                *html = cleaned;
+            }
+            let (plain, html) = match &data {
+                ClipboardData::Text(text) => (Some(text.as_str()), None),
+                ClipboardData::RichText { text, html } => (Some(text.as_str()), Some(html.as_str())),
+                _ => (None, None),
+            };
+            for text in plain.into_iter().chain(html) {
+                if !privacy_scan_complete(text) { ctx.privacy_pending = true; }
+                for (kinds, rules) in policies.clone() {
+                    if rules.iter().any(|pattern| regex::Regex::new(pattern).is_err()) {
+                        ctx.privacy_pending = true;
+                    }
+                    sensitive |= contains_sensitive_info(text, kinds, rules);
+                }
+            }
+            if ctx.privacy_pending { ctx.persistent = false; }
+        }
         let (content_type, content, html_content) = match data {
             ClipboardData::Text(t) => (detect_content_type(&t), t, None),
             ClipboardData::RichText { text, html } => (
@@ -161,51 +196,9 @@ impl PipelineStage for DiscoveryStage {
                 if f.len() == 1 {
                     let path = &f[0];
                     let lower = path.to_lowercase();
-                    if lower.ends_with(".gif") {
-                        ("image".to_string(), path.clone(), None)
-                    } else if lower.ends_with(".png")
-                        || lower.ends_with(".jpg")
-                        || lower.ends_with(".jpeg")
-                        || lower.ends_with(".bmp")
-                        || lower.ends_with(".webp")
-                    {
-                        if let Ok(img_data) = std::fs::read(path) {
-                            if is_gif_signature(&img_data) {
-                                let b64 =
-                                    base64::engine::general_purpose::STANDARD.encode(&img_data);
-                                (
-                                    "image".to_string(),
-                                    format!("data:image/gif;base64,{}", b64),
-                                    None,
-                                )
-                            } else if is_animated_webp_payload(&img_data) {
-                                let b64 =
-                                    base64::engine::general_purpose::STANDARD.encode(&img_data);
-                                (
-                                    "image".to_string(),
-                                    format!("data:image/webp;base64,{}", b64),
-                                    None,
-                                )
-                            } else if let Ok(img) = image::load_from_memory(&img_data) {
-                                let mut bytes: Vec<u8> = Vec::new();
-                                let mut cursor = std::io::Cursor::new(&mut bytes);
-                                if img.write_to(&mut cursor, image::ImageFormat::Png).is_ok() {
-                                    let b64 =
-                                        base64::engine::general_purpose::STANDARD.encode(bytes);
-                                    (
-                                        "image".to_string(),
-                                        format!("data:image/png;base64,{}", b64),
-                                        None,
-                                    )
-                                } else {
-                                    ("file".to_string(), content, None)
-                                }
-                            } else {
-                                ("file".to_string(), content, None)
-                            }
-                        } else {
-                            ("file".to_string(), content, None)
-                        }
+                    if let Some((mime, bytes)) = super::bounded_file_image(path, false) {
+                        let encoded = base64::engine::general_purpose::STANDARD.encode(bytes);
+                        ("image".to_string(), format!("data:{mime};base64,{encoded}"), None)
                     } else if lower.ends_with(".mp4")
                         || lower.ends_with(".mkv")
                         || lower.ends_with(".avi")
@@ -240,7 +233,7 @@ impl PipelineStage for DiscoveryStage {
             timestamp: ctx.timestamp,
             preview,
             is_pinned: false,
-            tags: Vec::new(),
+            tags: if sensitive { vec!["sensitive".into()] } else { Vec::new() },
             use_count: 0,
             is_external,
             pinned_order: 0,
@@ -310,37 +303,23 @@ impl PipelineStage for TransformationStage {
             }
         }
 
+        // Retain sensitivity found before cleanup. Inspect any text newly
+        // introduced by cleanup rules as well.
         if is_text_type(&entry.content_type) {
-            let current = &ctx.current_policy.privacy;
-            let captured = ctx.captured_privacy.as_ref().filter(|old| current.as_ref() != Some(*old));
-            if current.is_some() || captured.is_some() {
-                let fields = std::iter::once(entry.content.as_str()).chain(entry.html_content.as_deref());
-                if fields.clone().any(|text| !privacy_scan_complete(text)) {
+            let policies = ctx.current_policy.privacy.iter().chain(ctx.captured_privacy.iter());
+            if policies.clone().next().is_some() {
+                if !privacy_scan_complete(&entry.content) {
+                    ctx.privacy_pending = true;
                     ctx.persistent = false;
                 }
-                if current.iter().chain(captured).any(|(kinds, rules)| {
-                    fields.clone().any(|text| contains_sensitive_info(text, kinds, rules))
+                if !crate::database::has_sensitive_tag(&entry.tags) && policies.clone().any(|(kinds, rules)| {
+                    contains_sensitive_info(&entry.content, kinds, rules)
                 }) {
-                    entry.tags.push("sensitive".to_string());
+                    entry.tags.push("sensitive".into());
                 }
             }
         }
 
-        // Rich Text Image Processing
-        if let Some(html) = &entry.html_content {
-            let app_data_dir = &ctx.core.data_dir;
-            let data_dir = app_data_dir.0.lock().unwrap().clone();
-
-            entry.html_content = if ctx.persistent {
-                let html_with_local_assets = process_local_images_in_html(html, &data_dir);
-                Some(externalize_rich_image_fallback(
-                    &html_with_local_assets,
-                    &data_dir,
-                ))
-            } else {
-                Some(embed_local_images(html, &data_dir))
-            };
-        }
     }
 }
 
@@ -543,11 +522,17 @@ impl PipelineStage for PersistenceStage {
         let entry = ctx.entry.as_mut().unwrap();
         let db_state = &ctx.core.db;
 
+        let home = ctx.core.data_dir.0.lock().unwrap().clone();
+        let db = ctx.persistent.then(|| db_state.conn.lock().unwrap());
+        if ctx.persistent && ctx.core.settings.capture_notice_generation.load(Ordering::Acquire) != ctx.current_policy.generation {
+            ctx.persistent = false;
+            ctx.privacy_pending = true;
+        }
         if ctx.persistent {
-            let app_data_dir = &ctx.core.data_dir;
-            let data_dir = app_data_dir.0.lock().unwrap().clone();
-            let conn = db_state.conn.lock().unwrap();
-
+            let data_dir = home;
+            let conn = db.expect("persistent capture holds its database connection");
+            // Preserve HTML references. The capture path must not fetch remote
+            // assets or leave rich attachments behind before the SQL commit.
             let needs_stored_metadata = entry.id > 0 || entry.content_type == "image";
             if let Ok(id) = db_state.repo.save_with_conn(&conn, entry, Some(&data_dir)) {
                 entry.id = id;
@@ -576,6 +561,10 @@ impl PipelineStage for PersistenceStage {
                 eprintln!("[ERROR] Could not store clipboard capture");
             }
         } else {
+            drop(db);
+            // A stale persistence snapshot may have looked up a positive ID.
+            entry.id = 0;
+            ctx.pending_removals.clear();
             // Session-only items
             if let Some(reuse_id) = ctx.reuse_session_id {
                 let session_history = &ctx.core.session;
@@ -608,6 +597,9 @@ impl PipelineStage for PersistenceStage {
 
                         updated_entry = Some(existing.clone());
                     }
+                    if ctx.privacy_pending && updated_entry.is_some() {
+                        session.mark_privacy_pending(reuse_id);
+                    }
                 }
 
                 if let Some(updated) = updated_entry {
@@ -625,6 +617,7 @@ impl PipelineStage for PersistenceStage {
             let session_history = &ctx.core.session;
             let mut session = session_history.0.lock().unwrap();
             session.push_back(entry.clone());
+            if ctx.privacy_pending { session.mark_privacy_pending(id); }
             ctx.stored = true;
             if session.len() > 500 {
                 if let Some(removed) = session.pop_front() {
