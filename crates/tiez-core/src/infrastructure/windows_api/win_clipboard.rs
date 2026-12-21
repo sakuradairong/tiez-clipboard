@@ -129,27 +129,41 @@ unsafe fn clipboard_format_name(format_id: u32) -> Option<String> {
     Some(String::from_utf16_lossy(&buffer[..len as usize]))
 }
 
+struct ClipboardBuffer(HGLOBAL);
+
+impl ClipboardBuffer {
+    unsafe fn new(data: &[u8], trailing_nul: bool) -> Result<Self, String> {
+        let size = (data.len() + usize::from(trailing_nul)).max(1);
+        let memory = Self(GlobalAlloc(GHND, size).map_err(|e| e.to_string())?);
+        let bytes = GlobalLock(memory.0).cast::<u8>();
+        if bytes.is_null() {
+            return Err("GlobalLock failed".to_string());
+        }
+        std::ptr::copy_nonoverlapping(data.as_ptr(), bytes, data.len());
+        let _ = GlobalUnlock(memory.0);
+        Ok(memory)
+    }
+
+    unsafe fn publish(mut self, format_id: u32) -> Result<(), String> {
+        SetClipboardData(
+            format_id,
+            Some(windows::Win32::Foundation::HANDLE(self.0.0 as _)),
+        ).map_err(|e| e.to_string())?;
+        self.0 = HGLOBAL::default();
+        Ok(())
+    }
+}
+
+impl Drop for ClipboardBuffer {
+    fn drop(&mut self) {
+        if !self.0.0.is_null() {
+            let _ = unsafe { GlobalFree(Some(self.0)) };
+        }
+    }
+}
+
 unsafe fn set_named_clipboard_format_bytes(format_id: u32, data: &[u8]) -> Result<(), String> {
-    let alloc_len = data.len().max(1);
-    let h_global = GlobalAlloc(GHND, alloc_len).map_err(|e| e.to_string())?;
-    let p_mem = GlobalLock(h_global);
-    if p_mem.is_null() {
-        return Err("GlobalLock failed".to_string());
-    }
-
-    if !data.is_empty() {
-        std::ptr::copy_nonoverlapping(data.as_ptr(), p_mem as *mut u8, data.len());
-    } else {
-        *(p_mem as *mut u8) = 0;
-    }
-
-    let _ = GlobalUnlock(h_global);
-    SetClipboardData(
-        format_id,
-        Some(windows::Win32::Foundation::HANDLE(h_global.0 as _)),
-    )
-    .map_err(|e| e.to_string())?;
-    Ok(())
+    ClipboardBuffer::new(data, false)?.publish(format_id)
 }
 
 /// Try to get image from Windows clipboard using native API
@@ -501,60 +515,20 @@ unsafe fn write_clipboard<T>(
 pub(crate) unsafe fn set_clipboard_files(
     paths: Vec<String>, guard: Option<&dyn ClipboardWrite>,
 ) -> Result<(), String> {
-    // Prepare payload (Double null terminated list of wide strings)
-    let mut buffer: Vec<u16> = Vec::new();
+    // DROPFILES header, followed by a double-null-terminated UTF-16 path list.
+    let mut buffer = vec![0; 20];
+    buffer[0] = 20; // pFiles
+    buffer[16] = 1; // fWide
     for path in paths {
-        buffer.extend(path.encode_utf16());
-        buffer.push(0);
+        for unit in path.encode_utf16().chain(Some(0)) {
+            buffer.extend(unit.to_le_bytes());
+        }
     }
-    buffer.push(0); // Double null terminator
-
-    // Calculate size needed
-    // DROPFILES struct size + buffer size in bytes
-    // pFiles(4) + pt.x(4) + pt.y(4) + fNC(4) + fWide(4) = 20 bytes
-    let dropfiles_size = 20;
-    let buffer_size = buffer.len() * 2;
-    let total_size = dropfiles_size + buffer_size;
-
+    buffer.extend([0, 0]);
+    let payload = ClipboardBuffer::new(&buffer, false)?;
     write_clipboard(guard, || {
-    let h_global = GlobalAlloc(GHND, total_size).map_err(|e| e.to_string())?;
-
-    let p_mem = GlobalLock(h_global);
-    if p_mem.is_null() {
-        let _ = GlobalFree(Some(h_global));
-        return Err("GlobalLock failed".into());
-    }
-
-    // Write DROPFILES struct
-    // Offset 0: pFiles = 20 (size of struct)
-    *(p_mem as *mut u32) = 20;
-
-    // Offset 16: fWide = 1
-    *(p_mem.add(16) as *mut i32) = 1;
-
-    // Write file paths
-    let p_files = p_mem.add(20) as *mut u16;
-    std::ptr::copy_nonoverlapping(buffer.as_ptr(), p_files, buffer.len());
-
-    let _ = GlobalUnlock(h_global);
-
-    if let Err(error) = guard.map_or(Ok(()), ClipboardWrite::check)
-        .and_then(|_| EmptyClipboard().map_err(|e| e.to_string()))
-    {
-        let _ = GlobalFree(Some(h_global));
-        return Err(error);
-    }
-    if SetClipboardData(
-        CF_HDROP,
-        Some(windows::Win32::Foundation::HANDLE(h_global.0 as _)),
-    )
-    .is_err()
-    {
-        let _ = GlobalFree(Some(h_global));
-        return Err("SetClipboardData failed".into());
-    }
-
-    Ok(())
+        EmptyClipboard().map_err(|e| e.to_string())?;
+        payload.publish(CF_HDROP)
     })
 }
 
@@ -666,63 +640,26 @@ unsafe fn set_clipboard_text_and_html_inner(
 ) -> Result<(), String> {
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
 
+    let wide: Vec<_> = text.encode_utf16().chain(Some(0)).collect();
+    let text_bytes = std::slice::from_raw_parts(wide.as_ptr().cast::<u8>(), wide.len() * 2);
+    let text_payload = ClipboardBuffer::new(text_bytes, false)?;
+    let html_payload = if let Some(html) = cf_html {
+        let format = RegisterClipboardFormatW(windows::core::w!("HTML Format"));
+        if format == 0 {
+            return Err("RegisterClipboardFormatW failed".to_string());
+        }
+        Some((format, ClipboardBuffer::new(html.as_bytes(), true)?))
+    } else {
+        None
+    };
     write_clipboard(guard, || {
         if clear_existing {
             EmptyClipboard().map_err(|e| e.to_string())?;
         }
-
-        // 1) Set CF_UNICODETEXT
-        let mut wide: Vec<u16> = text.encode_utf16().collect();
-        wide.push(0);
-        let byte_len = wide.len() * 2;
-        let h_text = GlobalAlloc(GHND, byte_len).map_err(|e| e.to_string())?;
-        let p_text = GlobalLock(h_text);
-        if p_text.is_null() {
-            let _ = GlobalFree(Some(h_text));
-            return Err("GlobalLock failed".to_string());
+        text_payload.publish(CF_UNICODETEXT)?;
+        if let Some((format, html)) = html_payload {
+            html.publish(format)?;
         }
-        std::ptr::copy_nonoverlapping(wide.as_ptr() as *const u8, p_text as *mut u8, byte_len);
-        let _ = GlobalUnlock(h_text);
-        if SetClipboardData(
-            CF_UNICODETEXT,
-            Some(windows::Win32::Foundation::HANDLE(h_text.0 as _)),
-        )
-        .is_err()
-        {
-            let _ = GlobalFree(Some(h_text));
-            return Err("SetClipboardData (CF_UNICODETEXT) failed".to_string());
-        }
-
-        // 2) Set CF_HTML
-        let Some(cf_html) = cf_html else { return Ok(()); };
-        let format_name = "HTML Format";
-        let name_w: Vec<u16> = format_name
-            .encode_utf16()
-            .chain(std::iter::once(0))
-            .collect();
-        let format_id = RegisterClipboardFormatW(windows::core::PCWSTR(name_w.as_ptr()));
-        if format_id == 0 {
-            return Err("RegisterClipboardFormatW failed".to_string());
-        }
-
-        let html_bytes = cf_html.as_bytes();
-        let h_html = GlobalAlloc(GHND, html_bytes.len() + 1).map_err(|e| e.to_string())?;
-        let p_html = GlobalLock(h_html);
-        if p_html.is_null() {
-            let _ = GlobalFree(Some(h_html));
-            return Err("GlobalLock failed".to_string());
-        }
-        std::ptr::copy_nonoverlapping(html_bytes.as_ptr(), p_html as *mut u8, html_bytes.len());
-        *(p_html.add(html_bytes.len()) as *mut u8) = 0;
-        let _ = GlobalUnlock(h_html);
-        if let Err(error) = SetClipboardData(
-            format_id,
-            Some(windows::Win32::Foundation::HANDLE(h_html.0 as _)),
-        ) {
-            let _ = GlobalFree(Some(h_html));
-            return Err(error.to_string());
-        }
-
         Ok(())
     })
 }
