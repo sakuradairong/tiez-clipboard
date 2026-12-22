@@ -789,7 +789,7 @@ impl SqliteClipboardRepository {
             }
             if crate::managed_file::managed_image_name(std::path::Path::new(&name)) {
                 uncertain_names.insert(name);
-            } else if name.starts_with("img") && name.contains('~') {
+            } else if name.starts_with("im") && name.contains('~') {
                 // A legacy short-path alias may denote any managed image with
                 // this extension until Windows resolves the reference.
                 if let Some((_, extension)) = name.rsplit_once('.') {
@@ -834,7 +834,10 @@ impl SqliteClipboardRepository {
         for path in cleanup_paths {
             let name = path.file_name().and_then(|name| name.to_str()).unwrap_or_default().to_ascii_lowercase();
             if uncertain_names.contains(&name)
-                || name.rsplit_once('.').is_some_and(|(_, ext)| uncertain_extensions.contains(ext))
+                || name.rsplit_once('.').is_some_and(|(_, ext)| {
+                    uncertain_extensions.contains(ext)
+                        || ext.get(..3).is_some_and(|short| uncertain_extensions.contains(short))
+                })
             {
                 eprintln!("Attachment cleanup retained a file with an unverified surviving reference.");
                 continue;
