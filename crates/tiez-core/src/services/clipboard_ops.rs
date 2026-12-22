@@ -308,6 +308,42 @@ pub async fn copy_to_clipboard(
     ).await
 }
 
+fn authorize_entry_paste(
+    content: String, mut kind: String, mut html: Option<String>, source: &str, external: bool,
+) -> AppResult<(String, String, Option<String>)> {
+    use crate::domain::models::{is_legacy_sync_image_path, is_sync_source};
+    if is_legacy_sync_image_path(&kind, &content, source) {
+        return Err(AppError::Validation("旧同步图片的文件来源无法确认。".into()));
+    }
+    let from_sync = is_sync_source(source);
+    if matches!(kind.as_str(), "file" | "video") && (from_sync || !external) {
+        kind = "text".into();
+    }
+    if from_sync {
+        html = html.as_deref().and_then(crate::services::clipboard::strip_sync_rich_markers);
+    }
+    Ok((content, kind, html))
+}
+
+pub(crate) fn resolve_entry_paste(
+    state: &DbState, session: &SessionHistory, id: i64,
+) -> AppResult<Option<(String, String, Option<String>)>> {
+    if id > 0 {
+        let conn = state.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
+        let entry = state.repo.get_stored_content(&conn, id)?;
+        drop(conn);
+        return entry.map(|entry| authorize_entry_paste(
+            entry.content, entry.content_type, entry.html, &entry.source_app, entry.is_external,
+        )).transpose();
+    }
+    let entries = session.0.lock().map_err(|err| AppError::Internal(err.to_string()))?;
+    let entry = entries.iter().find(|entry| entry.id == id).cloned();
+    drop(entries);
+    entry.map(|entry| authorize_entry_paste(
+        entry.content, entry.content_type, entry.html_content, &entry.source_app, entry.is_external,
+    )).transpose()
+}
+
 pub(crate) async fn copy_to_clipboard_for_panel(
     core: &crate::Core,
     state: &DbState,
@@ -342,32 +378,15 @@ pub(crate) async fn copy_to_clipboard_for_panel(
         if expected.entry.id != id || !expected.same_revision(&core.entry_snapshot(id)?) {
             return Err(AppError::Validation("条目已更改，请重新打开详情。".into()));
         }
-        content = expected.entry.content.clone();
-        html_content = expected.entry.html_content.clone();
-        current_type = expected.entry.content_type.clone();
+        let entry = &expected.entry;
+        (content, current_type, html_content) = authorize_entry_paste(
+            entry.content.clone(), entry.content_type.clone(), entry.html_content.clone(),
+            &entry.source_app, entry.is_external,
+        )?;
     } else if id != 0 {
-        if id > 0 {
-            // Fetch from Database
-            if let Ok(Some((full_content, ctype, html))) =
-                state.repo.get_entry_content_with_html(id)
-            {
-                content = full_content;
-                html_content = html;
-                current_type = ctype;
-            } else if panel_paste.is_some() {
-                return Err(AppError::Validation("无法读取原条目，请刷新历史后再试。".into()));
-            }
-        } else {
-            // Fetch from Session
-            let session_items = session.0.lock().unwrap();
-            if let Some(item) = session_items.iter().find(|i| i.id == id) {
-                content = item.content.clone();
-                html_content = item.html_content.clone();
-                current_type = item.content_type.clone();
-            } else if panel_paste.is_some() {
-                return Err(AppError::Validation("原条目已经移除。".into()));
-            }
-        }
+        let resolved = resolve_entry_paste(state, session, id)?
+            .ok_or_else(|| AppError::Validation("无法读取原条目，请刷新历史后再试。".into()))?;
+        (content, current_type, html_content) = resolved;
     }
 
     if current_type == "rich_text" {
@@ -393,33 +412,13 @@ pub(crate) async fn copy_to_clipboard_for_panel(
         }
     }
 
-    // Synchronized paths are metadata, including when explicitly pasted.
-    // Only locally captured file rows can grant a target a CF_HDROP path.
-    let copy_type = if matches!(current_type.as_str(), "file" | "video") && id > 0 {
-        let external = if let Some(snapshot) = expected.as_ref() {
-            snapshot.entry.is_external && snapshot.entry.source_app != "云同步"
-        } else {
-            let conn = state.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
-            conn.query_row(
-                "SELECT is_external = 1 AND source_app != '云同步' FROM clipboard_history WHERE id = ? AND content_type = ?",
-                rusqlite::params![id, current_type], |row| row.get::<_, bool>(0),
-            )?
-        };
-        if external { current_type.as_str() } else { "text" }
-    } else {
-        current_type.as_str()
-    };
-
-    // 2. Copy to system clipboard
-    let attachment_root = core.data_dir.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.join("attachments");
-    prepare_clipboard_payload_for_panel(
+    prepare_saved_clipboard_payload(
+        core,
         &content,
-        copy_type,
+        &current_type,
         html_content.as_deref(),
-        paste_with_format
-            .unwrap_or(current_type == "rich_text" && html_content.as_deref().is_some()),
+        paste_with_format.unwrap_or(current_type == "rich_text" && html_content.is_some()),
         panel_paste.as_ref(),
-        Some(&attachment_root),
     )
     .await.map_err(|error| {
         if paste && panel_paste.is_none() {
@@ -527,22 +526,9 @@ pub async fn paste_content_transiently(
 
     let mut current_type = content_type;
     if id != 0 {
-        if id > 0 {
-            if let Ok(Some((full_content, ctype, html))) =
-                state.repo.get_entry_content_with_html(id)
-            {
-                content = full_content;
-                html_content = html;
-                current_type = ctype;
-            }
-        } else {
-            let session_items = session.0.lock().unwrap();
-            if let Some(item) = session_items.iter().find(|i| i.id == id) {
-                content = item.content.clone();
-                html_content = item.html_content.clone();
-                current_type = item.content_type.clone();
-            }
-        }
+        let resolved = resolve_entry_paste(state, session, id)?
+            .ok_or_else(|| AppError::Validation("无法读取原条目，请刷新历史后再试。".into()))?;
+        (content, current_type, html_content) = resolved;
     }
 
     if current_type == "rich_text" {
@@ -564,12 +550,14 @@ pub async fn paste_content_transiently(
         error
     })?;
 
-    prepare_clipboard_payload(
+    prepare_saved_clipboard_payload(
+        core,
         &content,
         &current_type,
         html_content.as_deref(),
         paste_with_format
             .unwrap_or(current_type == "rich_text" && html_content.as_deref().is_some()),
+        None,
     )
     .await.map_err(|error| {
         clear_recent_paste_marker(core);
@@ -782,6 +770,14 @@ pub async fn prepare_clipboard_payload(
     paste_with_format: bool,
 ) -> AppResult<()> {
     prepare_clipboard_payload_for_panel(content, content_type, html_content, paste_with_format, None, None).await
+}
+
+pub(crate) async fn prepare_saved_clipboard_payload(
+    core: &crate::Core, content: &str, content_type: &str, html: Option<&str>, rich: bool,
+    panel_paste: Option<&PanelPaste>,
+) -> AppResult<()> {
+    let root = core.data_dir.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.join("attachments");
+    prepare_clipboard_payload_for_panel(content, content_type, html, rich, panel_paste, Some(&root)).await
 }
 
 async fn prepare_clipboard_payload_for_panel(

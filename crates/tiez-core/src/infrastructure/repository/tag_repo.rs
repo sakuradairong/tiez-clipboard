@@ -212,21 +212,13 @@ impl SqliteTagRepository {
         let entries = {
             let mut stmt = tx
                 .prepare(
-                    "SELECT h.id, h.content, h.html_content, h.is_external
+                    "SELECT h.id
                      FROM clipboard_history h
                      INNER JOIN entry_tags t ON t.entry_id = h.id
                      WHERE t.tag = ?",
                 )
                 .map_err(|e| e.to_string())?;
-            let rows = stmt
-                .query_map(params![name], |row| {
-                    Ok((
-                        row.get::<_, i64>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, Option<String>>(2)?,
-                        row.get::<_, i32>(3)? == 1,
-                    ))
-                })
+            let rows = stmt.query_map(params![name], |row| row.get::<_, i64>(0))
                 .map_err(|e| e.to_string())?;
             let mut entries = Vec::new();
             for row in rows {
@@ -239,22 +231,17 @@ impl SqliteTagRepository {
         let mut cleanup_paths = HashSet::new();
         if let Some(dir) = data_dir {
             let attachments_dir = dir.join("attachments");
-            for (_, content, html, is_external) in &entries {
-                cleanup_paths.extend(clipboard_repo.collect_attachment_paths_for_cleanup(
-                    content,
-                    html.as_deref(),
-                    *is_external,
-                    &attachments_dir,
-                ));
+            for &id in &entries {
+                cleanup_paths.extend(clipboard_repo.attachment_cleanup_paths(&tx, id, &attachments_dir)?);
             }
         }
 
         // Tombstones, entry metadata/history, normalized tags, and the saved tag
         // are one database unit. Filesystem cleanup is deliberately deferred until
         // after commit so a database rollback never leaves retained rows without files.
-        for (id, _, _, _) in &entries {
-            Self::current_tags(&tx, *id)?;
-            clipboard_repo.delete_with_conn(&tx, *id, None)?;
+        for &id in &entries {
+            Self::current_tags(&tx, id)?;
+            clipboard_repo.delete_with_conn(&tx, id, None)?;
         }
         tx.execute("DELETE FROM saved_tags WHERE name = ?", params![name])
             .map_err(|e| e.to_string())?;

@@ -1518,7 +1518,7 @@ pub use utils::{
     build_entry_preview, derive_rich_text_content, extract_animated_image_data_url_from_html,
     extract_animated_image_data_url_from_text, extract_first_image_data_url_from_html,
     parse_cf_html, repair_html_fragment, split_rich_html_and_image_fallback,
-    split_rich_html_and_named_formats, truncate_html_for_preview,
+    split_rich_html_and_named_formats, strip_sync_rich_markers, truncate_html_for_preview,
 };
 
 /// Store typed cloud data without consulting the clipboard or dereferencing
@@ -1531,6 +1531,7 @@ pub(crate) fn import_sync_entry(
     tags: &[String],
 ) -> crate::error::AppResult<Option<(i64, bool)>> {
     use crate::database;
+    use crate::domain::models::{CLOUD_MANAGED_IMAGE_SOURCE, CLOUD_SYNC_SOURCE};
     use crate::error::AppError;
     use rusqlite::OptionalExtension;
 
@@ -1547,7 +1548,7 @@ pub(crate) fn import_sync_entry(
         return Ok(None);
     }
     let _capture = core.begin_capture().ok_or_else(|| AppError::Validation("剪贴板正在停止，稍后再同步。".into()))?;
-    let html = html.filter(|_| kind == "rich_text").map(utils::strip_sync_rich_markers);
+    let html = html.filter(|_| kind == "rich_text").and_then(utils::strip_sync_rich_markers);
     let (generation, policy) = {
         let generation = core.settings.capture_generation.read().map_err(|err| AppError::Internal(err.to_string()))?;
         (*generation, pipeline::CapturePolicy::read(core, *generation))
@@ -1561,39 +1562,57 @@ pub(crate) fn import_sync_entry(
     } else {
         database::calc_text_hash(content) as i64
     };
-    let entry = database::ClipboardEntry {
-        id: 0,
-        content_type: kind.to_string(),
-        content: content.to_string(),
-        html_content: html,
-        source_app: "云同步".into(),
-        source_app_path: None,
-        timestamp: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64,
-        preview: String::new(),
-        is_pinned: false,
-        tags: Vec::new(),
-        use_count: 0,
-        is_external: false,
-        pinned_order: 0,
-        file_preview_exists: false,
-    };
-    let mut entry = entry;
-    entry.preview = build_entry_preview(kind, &entry.content, entry.html_content.as_deref());
+    let data_dir = core.data_dir.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.clone();
     let mut conn = core.db.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
     if core.settings.capture_notice_generation.load(Ordering::Acquire) != generation {
         return Err(AppError::Validation("采集隐私设置已更改，稍后再同步。".into()));
     }
     let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
     let found = tx.query_row(
-        "SELECT id FROM clipboard_history WHERE content_type = ?1 AND content_hash = ?2
-         UNION ALL SELECT id FROM clipboard_history WHERE content_type = ?1 AND content = ?3 LIMIT 1",
-        rusqlite::params![kind, hash, content], |row| row.get::<_, i64>(0),
+        "SELECT id FROM clipboard_history WHERE content_type = ?1
+           AND (content_hash = ?2 OR content = ?3)
+           AND NOT (content_type = 'image' AND source_app = ?4 AND content NOT LIKE 'data:image/%')
+         LIMIT 1",
+        rusqlite::params![kind, hash, content, CLOUD_SYNC_SOURCE], |row| row.get::<_, i64>(0),
     ).optional()?;
     if found.is_some() {
         return Ok(Some((hash, false)));
     }
+
+    // Only the already-validated inline image is materialized. Hold the stage
+    // until the owner transaction commits, then grant managed provenance.
+    let staged_image = if kind == "image" {
+        Some(database::stage_image_file(content, &data_dir)
+            .ok_or_else(|| AppError::Validation("无法保存同步图片到托管附件目录，稍后可重试。".into()))?)
+    } else {
+        None
+    };
+    let stored_content = match &staged_image {
+        Some(image) => image.path.to_str().ok_or_else(|| AppError::Validation("同步图片附件路径无效。".into()))?,
+        None => content,
+    };
+    let entry = database::ClipboardEntry {
+        id: 0,
+        content_type: kind.into(),
+        content: stored_content.into(),
+        preview: build_entry_preview(kind, content, html.as_deref()),
+        html_content: html,
+        source_app: if staged_image.is_some() { CLOUD_MANAGED_IMAGE_SOURCE } else { CLOUD_SYNC_SOURCE }.into(),
+        source_app_path: None,
+        timestamp: SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default().as_millis() as i64,
+        is_pinned: false,
+        tags: Vec::new(),
+        use_count: 0,
+        is_external: staged_image.is_some(),
+        pinned_order: 0,
+        file_preview_exists: staged_image.is_some(),
+    };
+    if core.settings.capture_notice_generation.load(Ordering::Acquire) != generation {
+        return Err(AppError::Validation("采集隐私设置已更改，稍后再同步。".into()));
+    }
     core.db.repo.save_with_verified_hash(&tx, &entry, None, hash)?;
     tx.commit()?;
+    if let Some(image) = staged_image { image.keep(); }
     drop(conn);
     core.host.publish(crate::Event::ClipboardChanged);
     Ok(Some((hash, true)))

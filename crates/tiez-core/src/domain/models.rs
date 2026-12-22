@@ -25,6 +25,25 @@ pub struct ClipboardEntry {
     pub file_preview_exists: bool, // Transient field: does the file exist on disk?
 }
 
+pub const CLOUD_SYNC_SOURCE: &str = "云同步";
+pub const CLOUD_MANAGED_IMAGE_SOURCE: &str = "云同步（受管图片）";
+
+pub fn is_sync_source(source: &str) -> bool {
+    matches!(source, CLOUD_SYNC_SOURCE | CLOUD_MANAGED_IMAGE_SOURCE)
+}
+
+/// The legacy sync importer accepted paths as images. Only the typed importer
+/// may grant a synchronized image a separate managed-attachment provenance.
+pub fn is_legacy_sync_image_path(kind: &str, content: &str, source: &str) -> bool {
+    kind == "image" && source == CLOUD_SYNC_SOURCE && !content.starts_with("data:image/")
+}
+
+impl ClipboardEntry {
+    pub fn has_legacy_sync_image_path(&self) -> bool {
+        is_legacy_sync_image_path(&self.content_type, &self.content, &self.source_app)
+    }
+}
+
 fn default_true() -> bool {
     true
 }

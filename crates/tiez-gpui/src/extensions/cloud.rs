@@ -303,6 +303,21 @@ pub fn apply_items(core: &Core, items: &mut [Item], prefs: &Prefs) -> Result<(us
     }
     let generation = APPLY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     APPLYING.store(true, Ordering::SeqCst);
+    // Earlier entries may have committed before a later import fails. Check
+    // retention before returning the batch result in either case.
+    let mut checked_history = false;
+    let result = apply_history_items(core, items, prefs, &mut checked_history);
+    let retention = if checked_history {
+        core.enforce_sync_retention().map_err(|err| err.to_string())
+    } else {
+        Ok(())
+    };
+    Ok((result.and_then(|applied| retention.map(|()| applied))?, generation))
+}
+
+fn apply_history_items(
+    core: &Core, items: &mut [Item], prefs: &Prefs, checked_history: &mut bool,
+) -> Result<usize, String> {
     let mut applied = 0usize;
     for item in items {
         if !cloud_protocol::item_payload_is_public(item) { continue; }
@@ -328,10 +343,11 @@ pub fn apply_items(core: &Core, items: &mut [Item], prefs: &Prefs) -> Result<(us
         let Some((hash, inserted)) = core.import_sync_entry(
             &item.content_type, &item.content, item.html_content.as_deref(), &item.tags,
         ).map_err(|err| err.to_string())? else { continue; };
+        *checked_history = true;
         item.content_hash = hash;
         item.hash_version = 2;
         cloud_protocol::record_digest(core, item);
         applied += usize::from(inserted);
     }
-    Ok((applied, generation))
+    Ok(applied)
 }

@@ -82,10 +82,10 @@ impl Core {
             let (entry, revision) = self.persistent_snapshot(&conn, id)?;
             (entry, Some(revision))
         };
+        if entry.has_legacy_sync_image_path() {
+            return Err(AppError::Validation("旧同步图片的文件来源无法确认。".into()));
+        }
         let (image_identity, image_handle) = if entry.is_external && entry.content_type == "image" {
-            if entry.source_app == "云同步" {
-                return Err(AppError::Validation("旧同步图片的文件来源无法确认。".into()));
-            }
             let mut options = std::fs::OpenOptions::new();
             options.read(true);
             #[cfg(windows)]
@@ -148,9 +148,7 @@ impl Core {
             if entry != expected.entry || Some(revision) != expected.revision {
                 return Err(changed());
             }
-            let paths = self.db.repo.collect_attachment_paths_for_cleanup(
-                &entry.content, entry.html_content.as_deref(), entry.is_external, &root,
-            );
+            let paths = self.db.repo.attachment_cleanup_paths(&tx, id, &root)?;
             self.db.repo.delete_with_conn(&tx, id, None)?;
             tx.commit()?;
             self.db.repo.cleanup_unreferenced_attachment_paths_with_conn(&conn, paths, &root);
@@ -192,6 +190,20 @@ impl Core {
     /// Returns the canonical hash and whether a new row was inserted.
     pub fn import_sync_entry(&self, kind: &str, content: &str, html: Option<&str>, tags: &[String]) -> AppResult<Option<(i64, bool)>> {
         crate::services::clipboard::import_sync_entry(self, kind, content, html, tags)
+    }
+
+    /// Apply the same protected retention rules used by local capture.
+    pub fn enforce_sync_retention(&self) -> AppResult<()> {
+        use crate::error::AppError;
+        let directory = self.data_dir.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.clone();
+        let conn = self.db.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
+        let removed = self.db.repo.enforce_limit_with_conn(&conn, Some(&directory))?;
+        drop(conn);
+        if !removed.is_empty() {
+            crate::services::clipboard::invalidate_capture_dedup();
+            for id in removed { self.host.publish(crate::Event::ClipboardRemoved(id)); }
+        }
+        Ok(())
     }
 
     pub fn delete_from_sync(&self, kind: &str, hash: i64, deleted_at: i64) -> AppResult<bool> {

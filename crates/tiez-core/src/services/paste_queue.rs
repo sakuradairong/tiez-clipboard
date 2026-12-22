@@ -98,19 +98,11 @@ pub async fn paste_next_step(core: &crate::Core) {
 
     if let Some(id) = id_opt {
         let delete_after_use = core.settings.delete_after_paste.load(std::sync::atomic::Ordering::Relaxed);
-        let content = if id < 0 {
-            session.0.lock().map_err(|_| "会话历史无法读取".to_owned()).map(|items| {
-                items.iter().find(|entry| entry.id == id).map(|entry| {
-                    (entry.content.clone(), entry.content_type.clone(), entry.html_content.clone())
-                })
-            })
-        } else {
-            db_state.repo.get_entry_content_with_html(id)
-        };
+        let content = crate::services::clipboard_ops::resolve_entry_paste(db_state, session, id);
         let content_opt = match content {
             Ok(content) => content,
-            Err(_) => {
-                core.host.publish(crate::Event::PasteNotice("无法读取队首条目，已保留队列，可重试。".into()));
+            Err(error) => {
+                core.host.publish(crate::Event::PasteNotice(format!("无法准备队首条目，队列已保留。{error}")));
                 return;
             }
         };
@@ -123,11 +115,13 @@ pub async fn paste_next_step(core: &crate::Core) {
                 html_content.as_deref(),
             );
 
-            if let Err(err) = crate::services::clipboard_ops::prepare_clipboard_payload(
+            if let Err(err) = crate::services::clipboard_ops::prepare_saved_clipboard_payload(
+                core,
                 &content,
                 &c_type,
                 html_content.as_deref(),
                 c_type == "rich_text" && html_content.as_deref().is_some(),
+                None,
             )
             .await
             {

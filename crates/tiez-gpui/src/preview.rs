@@ -90,7 +90,7 @@ impl PreviewModel {
     ) {
         self.bg_image = bg;
         self.bg_opacity = bg_opacity;
-        let same = self.entry.as_ref().is_some_and(|e| e.id == entry.id && e.content == entry.content);
+        let same = self.entry.as_ref().is_some_and(|e| e.id == entry.id && e.content == entry.content && e.source_app == entry.source_app);
         if !same {
             let is_image = entry.content_type == "image";
             let id = entry.id;
@@ -157,12 +157,15 @@ impl PreviewModel {
     }
 
     fn decode_image(&mut self, cx: &mut Context<Self>) {
-        let Some(entry) = self.entry.as_ref().filter(|entry| entry.content_type == "image") else { return };
+        let Some(entry) = self.entry.as_ref().filter(|entry|
+            entry.content_type == "image" && !entry.has_legacy_sync_image_path()
+        ) else { return; };
         if self.decoding { return; }
         self.decoding = true;
         let id = entry.id;
         let path = entry.content.clone();
         let decode_path = path.clone();
+        let source = entry.source_app.clone();
         let job = cx.background_spawn(async move { crate::thumbnails::decode(&decode_path, None) });
         cx.spawn(async move |this, cx| {
             let decoded = job.await;
@@ -171,7 +174,7 @@ impl PreviewModel {
                 let still_current = this
                     .entry
                     .as_ref()
-                    .is_some_and(|e| e.id == id && e.content == path);
+                    .is_some_and(|e| e.id == id && e.content == path && e.source_app == source);
                 if still_current {
                     this.image = decoded;
                     cx.notify();

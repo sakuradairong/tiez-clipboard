@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tiez_core::database;
+use tiez_core::domain::models::{is_legacy_sync_image_path, is_sync_source, CLOUD_MANAGED_IMAGE_SOURCE};
 use tiez_core::services::local_image_resource::{managed_image_roots, read_managed_image};
 use tiez_core::Core;
 
@@ -235,12 +236,13 @@ fn collect_local<'a>(core: &'a Core, prefs: &Prefs, data_dir: &Path, notes: &mut
             if content_type == "image" && !content.starts_with("data:image/") {
                 // Older clients could hydrate a received path from the local
                 // machine. Its provenance cannot now be reconstructed.
-                let inline = (source != "云同步").then(|| inline_image(&content, data_dir)).flatten();
+                let inline = (!is_legacy_sync_image_path(&content_type, &content, &source))
+                    .then(|| inline_image(&content, &source, data_dir)).flatten();
                 match inline {
                     Some(data_url) => content = data_url,
                     None => {
                         if notes.is_empty() {
-                            notes.push("有图片来源不明、无法验证或超过 8MB。这些图片没有进入本次快照和操作日志。".into());
+                            notes.push("有图片来源不明、无法验证或超过同步限额。这些图片没有进入本次快照和操作日志。".into());
                         }
                         continue;
                     }
@@ -256,7 +258,11 @@ fn collect_local<'a>(core: &'a Core, prefs: &Prefs, data_dir: &Path, notes: &mut
                 content_hash: computed,
                 hash_version: if hash_version > 0 { hash_version } else { 2 },
                 deleted_at: 0,
-                html_content,
+                html_content: if is_sync_source(&source) {
+                    html_content.as_deref().and_then(tiez_core::services::clipboard::strip_sync_rich_markers)
+                } else {
+                    html_content
+                },
                 content_blob_hash: None,
                 html_blob_hash: None,
                 source_app: source,
@@ -1614,8 +1620,14 @@ pub fn normalize_id(id: &str) -> Option<String> {
     }
 }
 
-fn inline_image(content: &str, data_dir: &Path) -> Option<String> {
-    let resource = read_managed_image(Path::new(content), &managed_image_roots(data_dir), MAX_INLINE)?;
+fn inline_image(content: &str, source: &str, data_dir: &Path) -> Option<String> {
+    let roots = managed_image_roots(data_dir);
+    let (roots, limit) = if source == CLOUD_MANAGED_IMAGE_SOURCE {
+        (&roots[..1], database::MAX_ENCODED_IMAGE_BYTES)
+    } else {
+        (roots.as_slice(), MAX_INLINE)
+    };
+    let resource = read_managed_image(Path::new(content), roots, limit)?;
     let payload = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, resource.bytes);
     Some(format!("data:{};base64,{payload}", resource.mime))
 }
