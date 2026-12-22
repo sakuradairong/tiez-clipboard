@@ -15,6 +15,8 @@ The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0
 
 ### Changed
 
+- 本机历史超过容量上限时，只淘汰本机超限记录。用户主动删除仍按原有规则同步。
+
 - 旧云同步图片路径无法用于预览、粘贴、识别或附件清理。新同步图片保存为托管附件并遵循历史留存规则。
 - WebDAV 同时按条数和附件字节数分批。超出接收上限的快照会保留远端原快照和操作日志。
 
