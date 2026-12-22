@@ -69,6 +69,14 @@ fn is_syncable_content_type(content_type: &str) -> bool {
     )
 }
 
+pub(crate) struct StoredClipboardContent {
+    pub content: String,
+    pub content_type: String,
+    pub html: Option<String>,
+    pub source_app: String,
+    pub is_external: bool,
+}
+
 pub trait ClipboardRepository {
     fn save(
         &self,
@@ -375,21 +383,19 @@ impl SqliteClipboardRepository {
             .map_err(|err| err.to_string())?;
         let selected = {
             let mut stmt = tx.prepare_cached(&format!(
-                "SELECT ch.id, ({} AND ch.is_pinned = 0), ch.content, ch.html_content, ch.is_external,
-                        MAX(ch.timestamp, ch.sync_updated_at)
+                "SELECT ch.id, ({} AND ch.is_pinned = 0), MAX(ch.timestamp, ch.sync_updated_at)
                  FROM clipboard_history ch WHERE ch.content_type = ?1 AND ch.content_hash = ?2
                  ORDER BY ch.id DESC LIMIT 1", crate::database::public_history_payload_sql()
             )).map_err(|err| err.to_string())?;
             let mut rows = stmt.query(params![kind, hash]).map_err(|err| err.to_string())?;
             rows.next().map_err(|err| err.to_string())?.map(|row| -> rusqlite::Result<_> {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?, row.get::<_, String>(2)?,
-                    row.get::<_, Option<String>>(3)?, row.get::<_, bool>(4)?, row.get::<_, i64>(5)?))
+                Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?, row.get::<_, i64>(2)?))
             }).transpose().map_err(|err| err.to_string())?
         };
-        let Some((id, true, content, html, external, version)) = selected else { return Ok(None); };
+        let Some((id, true, version)) = selected else { return Ok(None); };
         if version > deleted_at { return Ok(None); }
         let root = data_dir.join("attachments");
-        let cleanup = self.collect_attachment_paths_for_cleanup(&content, html.as_deref(), external, &root);
+        let cleanup = self.attachment_cleanup_paths(&tx, id, &root)?;
         self.delete_with_conn(&tx, id, None)?;
         tx.commit().map_err(|err| err.to_string())?;
         self.cleanup_unreferenced_attachment_paths_with_conn(&conn, cleanup, &root);
@@ -704,38 +710,48 @@ impl SqliteClipboardRepository {
         }
     }
 
-    pub fn collect_attachment_paths_for_cleanup(
-        &self,
-        content_raw: &str,
-        html_raw: Option<&str>,
-        is_external: bool,
-        attachments_dir: &std::path::Path,
-    ) -> Vec<PathBuf> {
-        let mut paths = HashSet::new();
+    pub(crate) fn attachment_cleanup_paths(
+        &self, conn: &Connection, id: i64, root: &std::path::Path,
+    ) -> Result<Vec<PathBuf>, String> {
+        let (content, html, external, kind, source): (String, Option<String>, bool, String, String) =
+            conn.query_row(
+                "SELECT content, html_content, is_external, content_type, source_app
+                 FROM clipboard_history WHERE id = ?1",
+                [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?)),
+            ).map_err(|err| err.to_string())?;
+        let mut paths = Vec::new();
+        self.visit_attachment_references(&content, html.as_deref(), external, &kind, &source, |path| {
+            if path.starts_with(root) { paths.push(path.to_path_buf()); }
+        });
+        Ok(paths)
+    }
 
-        if is_external {
-            if let Some(content) = self.try_decrypt_text(content_raw) {
-                for path in content.lines().map(PathBuf::from) {
-                    if path.starts_with(attachments_dir) {
-                        paths.insert(path);
-                    }
+    /// Both deletion candidates and live references use persisted provenance.
+    /// False means at least one authorized reference could not be interpreted.
+    fn visit_attachment_references(
+        &self, content: &str, html: Option<&str>, external: bool, kind: &str, source: &str,
+        mut visit: impl FnMut(&std::path::Path),
+    ) -> bool {
+        use crate::domain::models::{is_sync_source, CLOUD_MANAGED_IMAGE_SOURCE};
+        if external && (!is_sync_source(source) || (kind == "image" && source == CLOUD_MANAGED_IMAGE_SOURCE)) {
+            let Some(content) = self.try_decrypt_text(content) else { return false; };
+            if matches!(kind, "file" | "video") {
+                for path in content.lines().filter(|path| !path.is_empty()) {
+                    visit(std::path::Path::new(path));
                 }
+            } else {
+                visit(std::path::Path::new(&content));
             }
         }
-
-        if let Some(html_raw_value) = html_raw {
-            if let Some(html) = self.try_decrypt_text(html_raw_value) {
-                if let Some(payload) = Self::extract_rich_image_fallback_payload(&html) {
-                    if let Some(path) = Self::fallback_payload_to_path(&payload) {
-                        if path.starts_with(attachments_dir) {
-                            paths.insert(path);
-                        }
-                    }
-                }
+        if let Some(html) = html.filter(|_| !is_sync_source(source)) {
+            let Some(html) = self.try_decrypt_text(html) else { return false; };
+            if let Some(path) = Self::extract_rich_image_fallback_payload(&html)
+                .and_then(|payload| Self::fallback_payload_to_path(&payload))
+            {
+                visit(&path);
             }
         }
-
-        paths.into_iter().collect()
+        true
     }
 
     pub fn cleanup_unreferenced_attachment_paths_with_conn(
@@ -754,7 +770,7 @@ impl SqliteClipboardRepository {
 
         let Ok(root) = crate::managed_file::directory(attachments_dir) else { return; };
         let mut stmt = match conn.prepare(
-            "SELECT content, html_content, is_external, content_type
+            "SELECT content, html_content, is_external, content_type, source_app
              FROM clipboard_history",
         ) {
             Ok(stmt) => stmt,
@@ -766,6 +782,7 @@ impl SqliteClipboardRepository {
                 row.get::<_, Option<String>>(1)?,
                 row.get::<_, i32>(2)? == 1,
                 row.get::<_, String>(3)?,
+                row.get::<_, String>(4)?,
             ))
         }) {
             Ok(rows) => rows,
@@ -798,36 +815,10 @@ impl SqliteClipboardRepository {
             }
         };
         for row in rows {
-            let Ok((content_raw, html_raw, is_external, content_type)) = row else {
+            let Ok((content, html, external, kind, source)) = row else { return; };
+            if !self.visit_attachment_references(&content, html.as_deref(), external, &kind, &source, &mut record_reference) {
+                eprintln!("Attachment cleanup retained files after an unreadable surviving reference.");
                 return;
-            };
-
-            if is_external {
-                let Some(content) = self.try_decrypt_text(&content_raw) else {
-                    // An unreadable encrypted field may contain any candidate path.
-                    // Preserve all files rather than risk deleting a live attachment.
-                    return;
-                };
-                if matches!(content_type.as_str(), "file" | "video") {
-                    for path in content.lines().filter(|path| !path.is_empty()) {
-                        record_reference(std::path::Path::new(path));
-                    }
-                } else {
-                    record_reference(std::path::Path::new(&content));
-                }
-            }
-
-            if let Some(html_raw) = html_raw {
-                let Some(html) = self.try_decrypt_text(&html_raw) else {
-                    // Rich-text fallbacks can also be persisted encrypted. As above,
-                    // inability to inspect a surviving row must fail closed.
-                    return;
-                };
-                if let Some(payload) = Self::extract_rich_image_fallback_payload(&html) {
-                    if let Some(path) = Self::fallback_payload_to_path(&payload) {
-                        record_reference(&path);
-                    }
-                }
             }
         }
 
@@ -869,6 +860,9 @@ impl SqliteClipboardRepository {
         entry: &ClipboardEntry,
         data_dir: Option<&std::path::Path>,
     ) -> Result<i64, String> {
+        if entry.has_legacy_sync_image_path() {
+            return Err("旧同步图片的文件来源无法确认。".into());
+        }
         let calculated_hash = if entry.content_type == "image" {
             calc_image_hash(&entry.content).unwrap_or(0)
         } else {
@@ -1071,11 +1065,7 @@ impl SqliteClipboardRepository {
         with_repository_savepoint(conn, || {
             for &id in ids {
                 if let Some(root) = &attachments {
-                    let (content, html, external): (String, Option<String>, bool) = conn.query_row(
-                        "SELECT content, html_content, is_external FROM clipboard_history WHERE id = ?1",
-                        [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
-                    ).map_err(|err| err.to_string())?;
-                    paths.extend(self.collect_attachment_paths_for_cleanup(&content, html.as_deref(), external, root));
+                    paths.extend(self.attachment_cleanup_paths(conn, id, root)?);
                 }
                 self.delete_with_conn(conn, id, None)?;
             }
@@ -1095,53 +1085,45 @@ impl SqliteClipboardRepository {
     ) -> Result<(), String> {
         let entry = conn
             .query_row(
-                &format!("SELECT content, html_content, is_external, content_type, content_hash,
-                        content_hash_version, {} FROM clipboard_history ch WHERE id = ?1",
+                &format!("SELECT content, content_type, content_hash, content_hash_version,
+                        {} FROM clipboard_history ch WHERE id = ?1",
                          crate::database::public_history_payload_sql()),
                 [id],
                 |row| {
                     Ok((
                         row.get::<_, String>(0)?,
-                        row.get::<_, Option<String>>(1)?,
-                        row.get::<_, i32>(2)? == 1,
-                        row.get::<_, String>(3)?,
-                        row.get::<_, i64>(4)?,
-                        row.get::<_, i64>(5)?,
-                        row.get::<_, bool>(6)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, i64>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, bool>(4)?,
                     ))
                 },
             )
             .map_err(|e| e.to_string())?;
 
-        let cleanup_paths = data_dir
-            .map(|dir| {
-                self.collect_attachment_paths_for_cleanup(
-                    &entry.0,
-                    entry.1.as_deref(),
-                    entry.2,
-                    &dir.join("attachments"),
-                )
-            })
-            .unwrap_or_default();
+        let cleanup_paths = match data_dir {
+            Some(dir) => self.attachment_cleanup_paths(conn, id, &dir.join("attachments"))?,
+            None => Vec::new(),
+        };
         let may_cleanup_after_savepoint = conn.is_autocommit();
 
         let readable_content = self.try_decrypt_text(&entry.0);
-        let (tombstone_hash, tombstone_hash_version) = if uses_text_content_hash(&entry.3) {
+        let (tombstone_hash, tombstone_hash_version) = if uses_text_content_hash(&entry.1) {
             if let Some(content_plain) = readable_content.as_deref() {
                 (calc_text_hash(content_plain) as i64, 2)
             } else {
-                (entry.4, entry.5)
+                (entry.2, entry.3)
             }
         } else {
-            (entry.4, entry.5)
+            (entry.2, entry.3)
         };
 
         with_repository_savepoint(conn, || {
             // Tombstone, history, and normalized tags are one database unit. If
             // legacy ciphertext cannot be decrypted, retain its stored hash
             // semantics rather than manufacturing a v2 hash from ciphertext bytes.
-            if entry.6 {
-                self.upsert_tombstone_with_conn(conn, &entry.3, tombstone_hash, tombstone_hash_version, now_ms())?;
+            if entry.4 {
+                self.upsert_tombstone_with_conn(conn, &entry.1, tombstone_hash, tombstone_hash_version, now_ms())?;
             }
             conn.execute("DELETE FROM clipboard_history WHERE id = ?", [id])
                 .map_err(|e| e.to_string())?;
@@ -1522,9 +1504,17 @@ impl SqliteClipboardRepository {
         conn: &Connection,
         id: i64,
     ) -> Result<Option<(String, String, Option<String>)>, String> {
+        self.get_stored_content(conn, id).map(|entry| {
+            entry.map(|entry| (entry.content, entry.content_type, entry.html))
+        })
+    }
+
+    pub(crate) fn get_stored_content(
+        &self, conn: &Connection, id: i64,
+    ) -> Result<Option<StoredClipboardContent>, String> {
         let mut stmt = conn
             .prepare(
-                "SELECT content, content_type, html_content FROM clipboard_history WHERE id = ?",
+                "SELECT content, content_type, html_content, source_app, is_external FROM clipboard_history WHERE id = ?",
             )
             .map_err(|e| e.to_string())?;
         let mut rows = stmt.query(params![id]).map_err(|e| e.to_string())?;
@@ -1535,11 +1525,13 @@ impl SqliteClipboardRepository {
             let decode = |raw: &str| self.try_decrypt_text(raw)
                 .ok_or_else(|| "无法读取受保护的条目，请保留记录并重试。".to_string());
             let html_content = html_raw.as_deref().map(decode).transpose()?;
-            Ok(Some((
-                decode(&content)?,
+            Ok(Some(StoredClipboardContent {
+                content: decode(&content)?,
                 content_type,
-                html_content,
-            )))
+                html: html_content,
+                source_app: row.get(3).map_err(|e| e.to_string())?,
+                is_external: row.get(4).map_err(|e| e.to_string())?,
+            }))
         } else {
             Ok(None)
         }

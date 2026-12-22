@@ -249,6 +249,10 @@ pub async fn analyze_image_entry(
         return Err(AppError::Validation("只有图片条目可以执行 OCR".to_string()));
     }
 
+    if entry.has_legacy_sync_image_path() {
+        return Err(AppError::Validation("旧同步图片的文件来源无法确认。".into()));
+    }
+
     let (content_hash, public): (i64, bool) = {
         let conn = state.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
         conn.query_row(

@@ -932,22 +932,26 @@ pub fn attach_rich_image_fallback(html: &str, payload: &str) -> String {
 }
 
 /// Private clipboard markers can contain machine-local paths or opaque formats.
-pub(crate) fn strip_sync_rich_markers(mut html: &str) -> String {
+pub fn strip_sync_rich_markers(mut html: &str) -> Option<String> {
     let mut clean = String::with_capacity(html.len());
     while let Some(start) = html.find("<!--") {
         clean.push_str(&html[..start]);
         let comment = &html[start..];
         let private = comment.starts_with(RICH_IMAGE_FALLBACK_PREFIX)
             || comment.starts_with(RICH_NAMED_FORMATS_PREFIX);
-        let Some(end) = comment.find("-->") else {
-            if !private { clean.push_str(comment); }
-            return clean;
-        };
+        let end = comment.find("-->")?;
+        // Nested comment openers are ambiguous to substring-based consumers.
+        if comment.get(4..end)?.contains("<!--") { return None; }
         if !private { clean.push_str(&comment[..end + 3]); }
         html = &comment[end + 3..];
     }
     clean.push_str(html);
-    clean
+    // Use the exact prefixes consumed by both clipboard and cleanup readers,
+    // including markers that could be joined across a removed comment.
+    if clean.contains(RICH_IMAGE_FALLBACK_PREFIX) || clean.contains(RICH_NAMED_FORMATS_PREFIX) {
+        return None;
+    }
+    Some(clean)
 }
 
 pub fn split_rich_html_and_image_fallback(html: &str) -> (String, Option<String>) {

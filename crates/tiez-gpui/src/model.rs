@@ -2517,7 +2517,7 @@ impl PanelModel {
     {
         let entry = &self.entries[entry_index];
         if entry.content.is_empty() || entry.content.starts_with("data:")
-            || (entry.is_external && entry.source_app == "云同步")
+            || entry.has_legacy_sync_image_path()
         {
             return Some(None);
         }
