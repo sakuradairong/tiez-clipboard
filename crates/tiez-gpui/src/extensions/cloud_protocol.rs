@@ -27,6 +27,8 @@ const MAX_DEVICES: usize = 24;
 const PAGE: i64 = 1000;
 const MAX_INLINE: usize = 8 * 1024 * 1024;
 const MAX_DOCUMENT: usize = 128 * 1024 * 1024;
+// Leave room for the batch envelope and JSON separators.
+const OP_PAYLOAD_BUDGET: usize = MAX_DOCUMENT - 1024 * 1024;
 const MAX_TEXT_BLOB: usize = 24 * 1024 * 1024;
 const CONTENT_BLOB: usize = 12 * 1024;
 const HTML_BLOB: usize = 24 * 1024;
@@ -384,26 +386,25 @@ async fn sync_webdav(
     if !deltas.is_empty() {
         let published = head.devices.get(&cfg.device_id).map(|d| d.latest_op_seq).unwrap_or(0);
         let mut next_seq = setting_i64(core, LOCAL_SEQ, 0).max(published);
-        let mut prepared = deltas.clone();
-        externalize(&client, cfg, &paths.blobs, &mut cache, &mut prepared, revision).await?;
-        for chunk in prepared.chunks(OP_BATCH) {
-            next_seq = next_seq.saturating_add(1);
-            let rel = format!("{}/{}", paths.ops.trim_end_matches('/'), ops_name(&cfg.device_id, next_seq));
-            let batch = serde_json::json!({
-                "device_id": cfg.device_id,
-                "seq": next_seq,
-                "updated_at": cloud::now_ms(),
-                "entries": chunk,
-            });
-            let body = serde_json::to_vec(&batch).map_err(|e| e.to_string())?;
-            put_guarded(&client, cfg, &rel, body, Gate::Ops, Some(revision)).await?;
-            save_i64(core, LOCAL_SEQ, next_seq)?;
+        let count = deltas.len();
+        let mut batch = Vec::with_capacity(OP_BATCH);
+        let mut batch_bytes = 0;
+        for item in deltas {
+            let (op, bytes) = PendingOp::prepare(item)?;
+            if batch.len() == OP_BATCH || bytes > OP_PAYLOAD_BUDGET - batch_bytes {
+                next_seq = publish_ops_batch(&client, cfg, &paths, &mut cache, &batch, next_seq, revision).await?;
+                batch.clear();
+                batch_bytes = 0;
+            }
+            batch_bytes += bytes;
+            batch.push(op);
         }
+        next_seq = publish_ops_batch(&client, cfg, &paths, &mut cache, &batch, next_seq, revision).await?;
         bump(&mut head, &cfg.device_id, |device| device.latest_op_seq = device.latest_op_seq.max(next_seq));
         head.updated_at = cloud::now_ms();
         put_head(&client, cfg, &paths.head, &head).await?;
         replace_index(core, &collapsed)?;
-        uploaded += deltas.len();
+        uploaded += count;
     }
 
     let (mut received, mut generation, stale) = pull_ops(core, &client, cfg, &paths, &head, &mut notes).await?;
@@ -432,7 +433,11 @@ async fn sync_webdav(
     }
 
     if cfg.prefs.emoji {
-        if let Some(op) = emoji_op(core, &cfg.device_id) {
+        if let Some(op) = emoji_op(core, &cfg.device_id).filter(|op| {
+            if op.content.len() <= super::emoji::MAX_SYNC_PAYLOAD_BYTES { return true; }
+            notes.push("表情同步数据超过接收限额，本轮未上传表情。".into());
+            false
+        }) {
             let published = head.devices.get(&cfg.device_id).map(|d| d.latest_op_seq).unwrap_or(0);
             let next_seq = setting_i64(core, LOCAL_SEQ, 0).max(published).saturating_add(1);
             let hash = op.content_hash;
@@ -442,7 +447,7 @@ async fn sync_webdav(
                 "updated_at": cloud::now_ms(),
                 "entries": [op],
             });
-            let body = serde_json::to_vec(&batch).map_err(|e| e.to_string())?;
+            let body = encode_document(&batch)?;
             let rel = format!("{}/{}", paths.ops.trim_end_matches('/'), ops_name(&cfg.device_id, next_seq));
             put_guarded(&client, cfg, &rel, body, Gate::Ops, None).await?;
             bump(&mut head, &cfg.device_id, |device| device.latest_op_seq = device.latest_op_seq.max(next_seq));
@@ -484,10 +489,9 @@ async fn sync_webdav(
             Err(snapshot_notes.join(" "))
         };
         match result {
-            Ok(count) => {
+            Ok((count, seq)) => {
                 uploaded += count;
                 save_i64(core, LAST_PUSH, now).ok();
-                let seq = setting_i64(core, LOCAL_SEQ, 0);
                 if let Err(err) = cleanup_own_ops(&client, cfg, &paths.ops, seq).await {
                     notes.push(format!("快照已发布，清理自己的旧操作日志失败：{err}"));
                 }
@@ -520,15 +524,22 @@ async fn push_full_snapshot(
     local: &[Item],
     head: &mut SyncHead,
     revision: UploadRevision<'_>,
-) -> Result<usize, String> {
+) -> Result<(usize, i64), String> {
+    #[derive(Serialize)]
+    struct Snapshot<'a> {
+        device_id: &'a str,
+        updated_at: i64,
+        latest_op_seq: i64,
+        entries: &'a [Item],
+    }
+
     let seq = setting_i64(core, LOCAL_SEQ, 0);
-    let snapshot = serde_json::json!({
-        "device_id": cfg.device_id,
-        "updated_at": cloud::now_ms(),
-        "latest_op_seq": seq,
-        "entries": local,
-    });
-    let body = serde_json::to_vec(&snapshot).map_err(|e| e.to_string())?;
+    let body = encode_document(&Snapshot {
+        device_id: &cfg.device_id,
+        updated_at: cloud::now_ms(),
+        latest_op_seq: seq,
+        entries: local,
+    }).map_err(|err| format!("设备快照未发布，已有快照和操作日志已保留。{err}"))?;
     let rel = format!("{}/{}.json", paths.devices.trim_end_matches('/'), cfg.device_id);
     if let Err(err) = put_guarded(client, cfg, &rel, body, Gate::Snapshot, Some(revision)).await {
         return Err(format!("{err} 本次没有覆盖设备快照。"));
@@ -555,7 +566,7 @@ async fn push_full_snapshot(
     put_head(client, cfg, &paths.head, head).await.map_err(|err| {
         format!("{err} 快照文件已上传，但 head.json 没有更新，其他设备不会把它当作新快照，操作日志也没有删除。")
     })?;
-    Ok(local.len() + settings.len())
+    Ok((local.len() + settings.len(), seq))
 }
 
 async fn resolve_head(
@@ -890,62 +901,102 @@ async fn cleanup_own_ops(client: &reqwest::Client, cfg: &Config, ops: &str, max_
     Ok(())
 }
 
-async fn externalize(
-    client: &reqwest::Client,
-    cfg: &Config,
-    blobs: &str,
-    cache: &mut HashMap<String, i64>,
-    items: &mut [Item],
-    revision: UploadRevision<'_>,
-) -> Result<(), String> {
-    for item in items {
-        if item.deleted_at > 0 {
-            continue;
+struct PendingBlob {
+    kind: &'static str,
+    hash: String,
+    bytes: Vec<u8>,
+}
+
+impl PendingBlob {
+    fn new(kind: &'static str, data: String) -> Result<Self, String> {
+        if data.len() > blob_limit(kind) {
+            return Err("操作日志中的单个附件超过接收限额。".into());
         }
-        if item.content_type == "image" {
-            if item.content.is_empty() {
-                return Err("图片条目没有正文，已停止上传操作日志。没有覆盖快照。".into());
-            }
-            let hash = sha256_hex(item.content.as_bytes());
-            upload_blob(client, cfg, blobs, "image", item.content.as_bytes(), cache, revision).await?;
-            item.content_blob_hash = Some(hash);
-            item.content.clear();
-        } else if item.content.len() > CONTENT_BLOB {
-            let hash = sha256_hex(item.content.as_bytes());
-            upload_blob(client, cfg, blobs, "content", item.content.as_bytes(), cache, revision).await?;
-            item.content_blob_hash = Some(hash);
-            item.content.clear();
-        }
-        if let Some(html) = item.html_content.clone() {
-            if html.len() > HTML_BLOB {
-                let hash = sha256_hex(html.as_bytes());
-                upload_blob(client, cfg, blobs, "html", html.as_bytes(), cache, revision).await?;
-                item.html_blob_hash = Some(hash);
-                item.html_content = None;
-            }
-        }
+        let bytes = data.into_bytes();
+        let hash = sha256_hex(&bytes);
+        Ok(Self { kind, hash, bytes })
     }
-    Ok(())
+}
+
+struct PendingOp {
+    item: Item,
+    blobs: Vec<PendingBlob>,
+}
+
+impl PendingOp {
+    fn prepare(mut item: Item) -> Result<(Self, usize), String> {
+        let mut blobs = Vec::new();
+        if item.deleted_at == 0 {
+            let image = item.content_type == "image";
+            if image && item.content.is_empty() {
+                return Err("图片条目没有正文，已停止上传操作日志。".into());
+            }
+            if image || item.content.len() > CONTENT_BLOB {
+                let blob = PendingBlob::new(if image { "image" } else { "content" }, std::mem::take(&mut item.content))?;
+                item.content_blob_hash = Some(blob.hash.clone());
+                blobs.push(blob);
+            }
+            if item.html_content.as_ref().is_some_and(|html| html.len() > HTML_BLOB) {
+                let blob = PendingBlob::new("html", item.html_content.take().unwrap_or_default())?;
+                item.html_blob_hash = Some(blob.hash.clone());
+                blobs.push(blob);
+            }
+        }
+        let encoded_len = encode_document(&item)?.len();
+        // Account for each reference, including repeats and server cache hits:
+        // the receiver may download the same attachment more than once.
+        let bytes = encoded_len + blobs.iter().map(|blob| blob.bytes.len()).sum::<usize>();
+        if bytes > OP_PAYLOAD_BUDGET {
+            return Err("单条操作及其附件超过一批的接收限额。".into());
+        }
+        Ok((Self { item, blobs }, bytes))
+    }
+}
+
+async fn publish_ops_batch(
+    client: &reqwest::Client, cfg: &Config, paths: &Paths, cache: &mut HashMap<String, i64>,
+    batch: &[PendingOp], last_seq: i64, revision: UploadRevision<'_>,
+) -> Result<i64, String> {
+    #[derive(Serialize)]
+    struct Batch<'a> {
+        device_id: &'a str,
+        seq: i64,
+        updated_at: i64,
+        entries: Vec<&'a Item>,
+    }
+
+    let seq = last_seq.saturating_add(1);
+    let body = encode_document(&Batch {
+        device_id: &cfg.device_id,
+        seq,
+        updated_at: cloud::now_ms(),
+        entries: batch.iter().map(|op| &op.item).collect(),
+    })?;
+    for blob in batch.iter().flat_map(|op| &op.blobs) {
+        upload_blob(client, cfg, &paths.blobs, blob, cache, revision).await?;
+    }
+    let rel = format!("{}/{}", paths.ops.trim_end_matches('/'), ops_name(&cfg.device_id, seq));
+    put_guarded(client, cfg, &rel, body, Gate::Ops, Some(revision)).await?;
+    save_i64(revision.core, LOCAL_SEQ, seq)?;
+    Ok(seq)
 }
 
 async fn upload_blob(
     client: &reqwest::Client,
     cfg: &Config,
     blobs: &str,
-    kind: &str,
-    data: &[u8],
+    blob: &PendingBlob,
     cache: &mut HashMap<String, i64>,
     revision: UploadRevision<'_>,
 ) -> Result<(), String> {
-    let hash = sha256_hex(data);
-    let rel = blob_rel(blobs, kind, &hash);
+    let rel = blob_rel(blobs, blob.kind, &blob.hash);
     let key = format!("{}|{rel}", cfg.url.trim_end_matches('/'));
     if cache.contains_key(&key) {
         return Ok(());
     }
-    let prefix = if hash.len() >= 2 { &hash[..2] } else { "xx" };
+    let prefix = &blob.hash[..2];
     mkcol(client, cfg, &format!("{blobs}/{prefix}")).await?;
-    put_bytes(client, cfg, &rel, data.to_vec(), "application/octet-stream", Some(revision)).await?;
+    put_bytes(client, cfg, &rel, blob.bytes.clone(), "application/octet-stream", Some(revision)).await?;
     cache.insert(key, cloud::now_ms());
     Ok(())
 }
@@ -961,9 +1012,8 @@ async fn enrich(client: &reqwest::Client, cfg: &Config, blobs: &str, items: &mut
                 continue;
             }
             let kind = if item.content_type == "image" { "image" } else { "content" };
-            let bytes = download_blob(client, cfg, blobs, kind, &hash).await?;
+            let bytes = download_blob(client, cfg, blobs, kind, &hash, MAX_DOCUMENT - downloaded).await?;
             downloaded += bytes.len();
-            if downloaded > MAX_DOCUMENT { return Err("云同步批次的附件总大小超过限制。".into()); }
             if sha256_hex(&bytes) != hash {
                 item.content.clear();
                 item.content_blob_hash = None;
@@ -983,9 +1033,8 @@ async fn enrich(client: &reqwest::Client, cfg: &Config, blobs: &str, items: &mut
                 item.content.clear();
                 continue;
             }
-            let bytes = download_blob(client, cfg, blobs, "html", &hash).await?;
+            let bytes = download_blob(client, cfg, blobs, "html", &hash, MAX_DOCUMENT - downloaded).await?;
             downloaded += bytes.len();
-            if downloaded > MAX_DOCUMENT { return Err("云同步批次的附件总大小超过限制。".into()); }
             if sha256_hex(&bytes) != hash {
                 item.html_content = None;
                 item.content.clear();
@@ -1017,7 +1066,7 @@ pub(super) fn item_payload_is_public(item: &Item) -> bool {
             })
 }
 
-async fn download_blob(client: &reqwest::Client, cfg: &Config, blobs: &str, kind: &str, hash: &str) -> Result<Vec<u8>, String> {
+async fn download_blob(client: &reqwest::Client, cfg: &Config, blobs: &str, kind: &str, hash: &str, remaining: usize) -> Result<Vec<u8>, String> {
     let rel = blob_rel(blobs, kind, hash);
     let response = send_retry(|| authed(client.get(resource_url(cfg, &rel)), cfg)).await?;
     if !response.status().is_success() {
@@ -1026,12 +1075,38 @@ async fn download_blob(client: &reqwest::Client, cfg: &Config, blobs: &str, kind
             response.status()
         ));
     }
-    let limit = if kind == "image" {
+    read_response_limited(response, blob_limit(kind).min(remaining)).await
+}
+
+fn blob_limit(kind: &str) -> usize {
+    if kind == "image" {
         database::MAX_ENCODED_IMAGE_BYTES.div_ceil(3) * 4 + 64
     } else {
         MAX_TEXT_BLOB
-    };
-    read_response_limited(response, limit).await
+    }
+}
+
+fn encode_document(document: &impl Serialize) -> Result<Vec<u8>, String> {
+    use std::io;
+
+    #[derive(Default)]
+    struct Document(Vec<u8>);
+
+    impl io::Write for Document {
+        fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+            if bytes.len() > MAX_DOCUMENT - self.0.len() {
+                return Err(io::Error::other("序列化文档超过接收方的 128 MiB 限额。"));
+            }
+            self.0.extend_from_slice(bytes);
+            Ok(bytes.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> { Ok(()) }
+    }
+
+    let mut output = Document::default();
+    serde_json::to_writer(&mut output, document).map_err(|err| err.to_string())?;
+    Ok(output.0)
 }
 
 async fn read_response_limited(mut response: reqwest::Response, limit: usize) -> Result<Vec<u8>, String> {
@@ -1067,6 +1142,7 @@ async fn put_head(client: &reqwest::Client, cfg: &Config, rel: &str, head: &Sync
 }
 
 async fn put_guarded(client: &reqwest::Client, cfg: &Config, rel: &str, body: Vec<u8>, gate_kind: Gate, revision: Option<UploadRevision<'_>>) -> Result<(), String> {
+    if body.len() > MAX_DOCUMENT { return Err("待发布文档超过接收方的 128 MiB 限额。".into()); }
     match fetch_doc(client, cfg, rel).await? {
         Doc::Missing => {}
         Doc::Value(existing) => gate(&existing, gate_kind, rel)?,
