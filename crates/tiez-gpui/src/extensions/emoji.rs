@@ -13,6 +13,7 @@ const FAVORITES_KEY: &str = "app.emoji_favorites";
 pub const TAB_KEY: &str = "app.emoji_panel_tab";
 pub const ENABLED_KEY: &str = "app.emoji_panel_enabled";
 const MAX_FAVORITE_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_SYNC_PAYLOAD_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
 struct EmojiFile {
@@ -159,7 +160,7 @@ pub fn payload_hash(payload: &str) -> i64 {
 }
 
 pub fn merge_remote(core: &Core, raw: &str) -> Result<(), String> {
-    if raw.len() > 24 * 1024 * 1024 { return Err("表情同步数据超过大小限制。".into()); }
+    if raw.len() > MAX_SYNC_PAYLOAD_BYTES { return Err("表情同步数据超过大小限制。".into()); }
     let items: Vec<String> = serde_json::from_str(raw).map_err(|e| format!("表情同步数据无效: {e}"))?;
     let data_dir = data_dir(core);
     let mut paths = current_paths(core, &data_dir);
