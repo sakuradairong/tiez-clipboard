@@ -237,6 +237,31 @@ pub(crate) fn purge_for_restore(dir: &Path) -> io::Result<()> {
     Ok(())
 }
 
+pub(crate) fn set_retention_card_deferral(conn: &Connection, defer: bool) -> rusqlite::Result<bool> {
+    let installed = conn.query_row(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_temp_master WHERE type = 'table' AND name = 'tiez_card_retention')",
+        [], |row| row.get::<_, bool>(0),
+    )?;
+    if installed {
+        conn.execute("UPDATE temp.tiez_card_retention SET defer = ?1", [defer])?;
+    }
+    Ok(installed)
+}
+
+/// Only called after the retention savepoint commits. Cache I/O cannot undo
+/// the eviction. An orphaned cache entry can be removed on the next startup.
+pub(crate) fn purge_evicted_cards(conn: &Connection, ids: &[i64]) {
+    let Ok(mut purge) = conn.prepare_cached("SELECT tiez_forget_card(?1)") else {
+        eprintln!("Could not prepare thumbnail cleanup after local retention.");
+        return;
+    };
+    for &id in ids {
+        if purge.query_row([id], |row| row.get::<_, i64>(0)).is_err() {
+            eprintln!("Could not remove a thumbnail after local retention.");
+        }
+    }
+}
+
 pub(crate) fn install(conn: &Connection, dir: &Path) -> rusqlite::Result<Arc<Cards>> {
     let setup = (|| -> io::Result<Cards> {
         let root = managed_file::directory(dir)?.join(DIRECTORY);
@@ -286,8 +311,11 @@ pub(crate) fn install(conn: &Connection, dir: &Path) -> rusqlite::Result<Arc<Car
     })?;
     let tx = conn.unchecked_transaction()?;
     tx.execute_batch(
-        "CREATE TEMP TRIGGER tiez_card_delete BEFORE DELETE ON main.clipboard_history
-         WHEN old.content_type = 'image' BEGIN SELECT tiez_forget_card(old.id); END;
+        "CREATE TEMP TABLE tiez_card_retention (defer INTEGER NOT NULL);
+         INSERT INTO temp.tiez_card_retention VALUES (0);
+         CREATE TEMP TRIGGER tiez_card_delete BEFORE DELETE ON main.clipboard_history
+         WHEN old.content_type = 'image' AND NOT (SELECT defer FROM temp.tiez_card_retention)
+         BEGIN SELECT tiez_forget_card(old.id); END;
          CREATE TEMP TRIGGER tiez_card_update BEFORE UPDATE OF id, content_type, content, preview, html_content, tags, is_external ON main.clipboard_history
          WHEN old.content_type = 'image' AND (old.id IS NOT new.id OR old.content_type IS NOT new.content_type
            OR old.content IS NOT new.content OR old.preview IS NOT new.preview OR old.html_content IS NOT new.html_content

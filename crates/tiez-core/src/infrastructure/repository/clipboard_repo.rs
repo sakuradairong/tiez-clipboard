@@ -18,6 +18,12 @@ use urlencoding::decode;
 const RICH_IMAGE_FALLBACK_PREFIX: &str = "<!--TIEZ_RICH_IMAGE:";
 const RICH_IMAGE_FALLBACK_SUFFIX: &str = "-->";
 
+#[derive(Clone, Copy)]
+enum BatchDeletion {
+    Explicit,
+    LocalRetention,
+}
+
 fn now_ms() -> i64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -1058,21 +1064,40 @@ impl SqliteClipboardRepository {
         conn: &Connection,
         ids: &[i64],
         data_dir: Option<&std::path::Path>,
+        reason: BatchDeletion,
     ) -> Result<(), String> {
         if ids.is_empty() { return Ok(()); }
+        let local_retention = matches!(reason, BatchDeletion::LocalRetention);
+        if local_retention && !conn.is_autocommit() {
+            return Err("Local retention requires an outermost savepoint".into());
+        }
         let attachments = data_dir.map(|dir| dir.join("attachments"));
         let mut paths = HashSet::new();
-        with_repository_savepoint(conn, || {
+        let deferred_cards = with_repository_savepoint(conn, || {
+            let deferred_cards = local_retention
+                && crate::thumbnail_cache::set_retention_card_deferral(conn, true)
+                    .map_err(|err| err.to_string())?;
             for &id in ids {
                 if let Some(root) = &attachments {
                     paths.extend(self.attachment_cleanup_paths(conn, id, root)?);
                 }
-                self.delete_with_conn(conn, id, None)?;
+                match reason {
+                    BatchDeletion::Explicit => self.delete_with_conn(conn, id, None)?,
+                    // Local limits do not grant authority to delete another device's copy.
+                    BatchDeletion::LocalRetention => self.delete_metadata_with_conn(conn, id)?,
+                }
             }
-            Ok(())
+            if deferred_cards {
+                crate::thumbnail_cache::set_retention_card_deferral(conn, false)
+                    .map_err(|err| err.to_string())?;
+            }
+            Ok(deferred_cards)
         })?;
         if let Some(root) = &attachments {
             self.cleanup_unreferenced_attachment_paths_with_conn(conn, paths, root);
+        }
+        if deferred_cards {
+            crate::thumbnail_cache::purge_evicted_cards(conn, ids);
         }
         Ok(())
     }
@@ -1125,11 +1150,7 @@ impl SqliteClipboardRepository {
             if entry.4 {
                 self.upsert_tombstone_with_conn(conn, &entry.1, tombstone_hash, tombstone_hash_version, now_ms())?;
             }
-            conn.execute("DELETE FROM clipboard_history WHERE id = ?", [id])
-                .map_err(|e| e.to_string())?;
-            conn.execute("DELETE FROM entry_tags WHERE entry_id = ?", params![id])
-                .map_err(|e| e.to_string())?;
-            Ok(())
+            self.delete_metadata_with_conn(conn, id)
         })?;
 
         // Releasing the outermost savepoint commits the database operation. When
@@ -1272,8 +1293,7 @@ impl SqliteClipboardRepository {
                             .map_err(|e| e.to_string())?;
                         rows.collect::<Result<_, _>>().map_err(|err| err.to_string())?
                     };
-                    // Actually delete records (and files if needed)
-                    self.delete_batch_with_conn(conn, &deleted_ids, data_dir)?;
+                    self.delete_batch_with_conn(conn, &deleted_ids, data_dir, BatchDeletion::LocalRetention)?;
                     return Ok(deleted_ids);
                 }
             }
@@ -1659,7 +1679,7 @@ impl ClipboardRepository for SqliteClipboardRepository {
         };
 
         // Delete one-by-one so tombstones are recorded for cloud deletion sync.
-        self.delete_batch_with_conn(&conn, &ids, data_dir)?;
+        self.delete_batch_with_conn(&conn, &ids, data_dir, BatchDeletion::Explicit)?;
 
         // VACUUM to reclaim space
         let _ = conn.execute_batch("VACUUM;");
