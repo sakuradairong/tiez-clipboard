@@ -158,51 +158,57 @@ impl Drop for LockedClipboardBuffer<'_> {
     }
 }
 
-pub(crate) fn read_bounded_text() -> Result<Option<String>, ()> {
-    unsafe { read_text_locked(&OpenClipboardGuard::read().ok_or(())?, 4 * 1024 * 1024) }
+pub(crate) enum DecodedText {
+    Unicode(String),
+    RecoveredUtf8(String),
+    RecoveredAnsi(String),
 }
 
-unsafe fn read_text_locked(clipboard: &OpenClipboardGuard, max_bytes: usize) -> Result<Option<String>, ()> {
-    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
-    // Windows synthesizes Unicode from correctly published ANSI/OEM text, using
-    // the clipboard locale where applicable. Use that path for standard text.
-    if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() { return Ok(None); }
-    let memory = LockedClipboardBuffer::read(CF_UNICODETEXT, max_bytes, clipboard).ok_or(())?;
-    let bytes = memory.bytes();
-    let unicode_end = bytes.chunks_exact(2).position(|unit| unit == [0, 0]).map(|units| units * 2);
-
-    // GlobalSize is allocation capacity, so zero padding can make a wrongly
-    // published byte string look like terminated, valid UTF-16LE.
-    if let Some(byte_end) = bytes.iter().position(|&byte| byte == 0) {
-        let byte_text = &bytes[..byte_end];
-        if let Some(utf8) = byte_text.strip_prefix(b"\xEF\xBB\xBF") {
-            if let Ok(text) = std::str::from_utf8(utf8) {
-                return Ok(Some(text.to_owned()));
-            }
-        }
-        if !byte_text.is_empty() && unicode_end.is_none_or(|end| byte_end >= end.saturating_sub(1)) {
-            // For ambiguous zero-padded data, require byte-for-byte agreement
-            // with a byte format. Do not guess from the decoded characters.
-            if let Some(ansi) = LockedClipboardBuffer::read(CF_TEXT, max_bytes, clipboard) {
-                if ansi.bytes().get(byte_end) == Some(&0) && ansi.bytes().get(..byte_end) == Some(byte_text) {
-                    if let Some(text) = decode_clipboard_ansi(byte_text, clipboard) {
-                        return Ok(Some(text));
-                    }
-                }
-            }
-            // A single-byte terminator without an aligned wide terminator is
-            // invalid CF_UNICODETEXT. Accept well-formed UTF-8 from that buffer.
-            if unicode_end.is_none() && bytes[byte_end..].iter().all(|&byte| byte == 0) {
-                if let Ok(text) = std::str::from_utf8(byte_text) {
-                    return Ok(Some(text.to_owned()));
-                }
-            }
+impl DecodedText {
+    pub(crate) fn as_str(&self) -> &str {
+        match self {
+            Self::Unicode(text) | Self::RecoveredUtf8(text) | Self::RecoveredAnsi(text) => text,
         }
     }
 
-    let units: Vec<_> = bytes[..unicode_end.ok_or(())?].chunks_exact(2)
-        .map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect();
-    String::from_utf16(&units).map(Some).map_err(|_| ())
+    pub(crate) fn into_string(self) -> String {
+        match self {
+            Self::Unicode(text) | Self::RecoveredUtf8(text) | Self::RecoveredAnsi(text) => text,
+        }
+    }
+}
+
+pub(crate) fn read_bounded_text() -> Result<Option<DecodedText>, ()> {
+    unsafe { read_text_locked(&OpenClipboardGuard::read().ok_or(())?, 4 * 1024 * 1024) }
+}
+
+unsafe fn read_text_locked(clipboard: &OpenClipboardGuard, max_bytes: usize) -> Result<Option<DecodedText>, ()> {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    // Windows also synthesizes Unicode from correctly published ANSI/OEM text.
+    if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() { return Ok(None); }
+    let memory = LockedClipboardBuffer::read(CF_UNICODETEXT, max_bytes, clipboard).ok_or(())?;
+    let bytes = memory.bytes();
+    // A valid declared representation wins even when padding makes a byte
+    // string equally plausible. Neither BOM bytes nor CF_TEXT override it.
+    if let Some(end) = bytes.chunks_exact(2).position(|unit| unit == [0, 0]) {
+        let units: Vec<_> = bytes[..end * 2].chunks_exact(2)
+            .map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect();
+        return String::from_utf16(&units).map(DecodedText::Unicode).map(Some).map_err(|_| ());
+    }
+
+    // No wide terminator. Require a nonempty byte string followed only by
+    // NUL padding. Do not salvage arbitrary prefixes of damaged wide data.
+    let end = bytes.iter().position(|&byte| byte == 0).ok_or(())?;
+    if end == 0 || bytes[end..].iter().any(|&byte| byte != 0) { return Err(()); }
+    let payload = &bytes[..end];
+    let utf8 = payload.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(payload);
+    if utf8.is_empty() { return Err(()); }
+    if let Ok(text) = std::str::from_utf8(utf8) {
+        return Ok(Some(DecodedText::RecoveredUtf8(text.to_owned())));
+    }
+    let ansi = LockedClipboardBuffer::read(CF_TEXT, max_bytes, clipboard).ok_or(())?;
+    if ansi.bytes().get(..=end) != Some(&bytes[..=end]) { return Err(()); }
+    decode_clipboard_ansi(payload, clipboard).map(DecodedText::RecoveredAnsi).map(Some).ok_or(())
 }
 
 unsafe fn decode_clipboard_ansi(bytes: &[u8], clipboard: &OpenClipboardGuard) -> Option<String> {
@@ -861,7 +867,7 @@ fn animation_clipboard_snapshot() -> Option<AnimationClipboardSnapshot> {
         } else {
             Vec::new()
         };
-        let text = read_text_locked(&clipboard, MAX_TEXT).ok()?;
+        let text = read_text_locked(&clipboard, MAX_TEXT).ok()?.map(DecodedText::into_string);
         let mut named = Vec::new();
         let mut remaining = MAX_NAMED_TOTAL;
         for format in formats {

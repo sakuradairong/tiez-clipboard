@@ -761,6 +761,13 @@ pub fn derive_rich_text_content(content: &str, html_content: Option<&str>) -> St
         return normalized_source;
     }
 
+    // Ordinary copied text already wins. Avoid extracting the parallel
+    // HTML representation at all unless the text looks like leaked markup.
+    let readable = !sanitized_plain.trim().is_empty() && !plain_text_has_rich_html_signals(content);
+    let markup = looks_like_html_fragment(content);
+    if readable && !markup {
+        return normalized_source;
+    }
     let html_text = html_content
         .map(extract_plain_text_from_htmlish)
         .filter(|text| !text.is_empty());
@@ -771,40 +778,20 @@ pub fn derive_rich_text_content(content: &str, html_content: Option<&str>) -> St
         // plain text is unreadable (see the WPS regressions below).
         let html_echoes_source =
             collapse_preview_whitespace(&text) == collapse_preview_whitespace(&normalized_source);
-        if !sanitized_plain.trim().is_empty()
-            && !plain_text_has_rich_html_signals(content)
-            && (!looks_like_html_fragment(content) || html_echoes_source)
-        {
+        if readable && html_echoes_source {
             return normalized_source;
         }
         return text;
     }
 
-    if looks_like_html_fragment(content) {
+    if markup {
         let content_text = extract_plain_text_from_htmlish(content);
         if !content_text.is_empty() {
             return content_text;
         }
     }
 
-    if !sanitized_plain.trim().is_empty() && !plain_text_has_rich_html_signals(content) {
-        normalized_source
-    } else {
-        sanitized_plain
-    }
-}
-
-/// Only use an alternate byte interpretation when independently supplied
-/// CF_HTML yields the same text. Apply this while capturing the clipboard.
-pub(super) fn recover_capture_text_with_html(text: &str, html: &str) -> Option<String> {
-    if text.is_empty() || text.is_ascii() { return None; }
-    let bytes: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
-    let bytes = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
-    if bytes.contains(&0) { return None; }
-    let candidate = std::str::from_utf8(bytes).ok()?;
-    let normalized = normalize_plain_text_layout(candidate);
-    (!normalized.is_empty() && normalized == extract_plain_text_from_htmlish(html))
-        .then(|| candidate.to_owned())
+    if readable { normalized_source } else { sanitized_plain }
 }
 
 pub fn build_entry_preview(
