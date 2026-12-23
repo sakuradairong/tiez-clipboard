@@ -1259,9 +1259,18 @@ impl PanelModel {
                         self.status_hint = None;
                         // The original open action never explicitly hid a passive
                         // window. An activated editor may lose focus on launch.
-                        if active && !self.pinned_mode && !self.pasting && !self.settings_open
-                            && self.extensions.lane.is_none() && self.list_shortcuts_enabled() {
-                            self.hide_without_restore(cx);
+                        if active {
+                            cx.spawn(async move |this, cx| {
+                                smol::Timer::after(std::time::Duration::from_millis(200)).await;
+                                let _ = this.update(cx, |m, cx| {
+                                    if m.panel_epoch == epoch && m.visible && !m.pinned_mode && !m.pasting
+                                        && !m.settings_open && !m.desktop.open && !m.desktop.quitting
+                                        && m.extensions.lane.is_none() && m.list_shortcuts_enabled()
+                                        && !win32::panel_is_foreground(win32::HWND(m.shared.hwnd() as *mut _)) {
+                                        m.hide_without_restore(cx);
+                                    }
+                                });
+                            }).detach();
                         }
                     }
                 }

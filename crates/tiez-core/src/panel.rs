@@ -12,6 +12,14 @@ pub struct EntrySnapshot {
     revision: Option<crate::infrastructure::repository::tag_repo::TagRevision>,
 }
 
+impl EntrySnapshot {
+    #[cfg(windows)]
+    pub(crate) fn protected(&self) -> bool {
+        crate::database::has_sensitive_tag(&self.entry.tags)
+            || self.revision.as_ref().is_some_and(|revision| revision.encrypted)
+    }
+}
+
 impl Core {
     /// The offset counts persistent rows only. Page zero also includes all session rows.
     pub fn history(

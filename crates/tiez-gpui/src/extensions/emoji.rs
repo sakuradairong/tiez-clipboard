@@ -89,9 +89,8 @@ pub fn add_files(core: &Core, sources: Vec<PathBuf>) -> Result<(Vec<String>, usi
 }
 
 pub fn collect_entry(core: &Core, id: i64) -> Result<(Vec<String>, usize), String> {
-    let entry = core.entry_snapshot(id).map_err(|e| e.to_string())?.entry;
-    if entry.content_type != "image" || entry.has_legacy_sync_image_path()
-        || tiez_core::database::has_sensitive_tag(&entry.tags) {
+    let entry = core.exportable_entry(id).map_err(|e| e.to_string())?;
+    if entry.content_type != "image" || entry.has_legacy_sync_image_path() {
         return Err("无法收藏此条目，请检查图片来源和敏感标签。".into());
     }
     let dir = data_dir(core);
