@@ -8,6 +8,8 @@ pub mod infrastructure;
 pub mod logger;
 pub mod migration;
 mod managed_file;
+#[cfg(windows)]
+mod default_open;
 mod panel;
 pub use panel::DetailSnapshot;
 mod shutdown;

@@ -1,0 +1,339 @@
+//! Prepare an owned target on the ops thread. Only the host invokes the shell.
+use crate::domain::models::is_sync_source;
+use crate::infrastructure::repository::clipboard_repo::ClipboardRepository;
+use crate::services::clipboard::strip_sync_rich_markers;
+use crate::{
+    database,
+    error::{AppError, AppResult},
+    managed_file, Core,
+};
+use base64::Engine;
+use std::{
+    ffi::OsStr,
+    fs,
+    io::Write,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+const MAX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_FILES: usize = 32;
+const EXTENSIONS: &[&str] = &["txt", "html", "png", "jpg", "gif", "webp", "bmp"];
+
+fn invalid(message: &str) -> AppError {
+    AppError::Validation(message.into())
+}
+
+impl Core {
+    pub fn open_with_default(
+        &self,
+        id: i64,
+        launch: impl FnOnce(&OsStr) -> AppResult<()>,
+    ) -> AppResult<()> {
+        // This snapshot checks both tag stores, reads the full payload by signed
+        // ID and releases the session/connection guard before any filesystem I/O.
+        let entry = self
+            .delete_snapshot(id)
+            .map_err(|_| invalid("无法读取原条目或核对标签，请刷新后重试。"))?
+            .entry;
+        if database::has_sensitive_tag(&entry.tags) {
+            return Err(invalid("敏感条目不能导出到外部程序。"));
+        }
+        let content = entry.content.as_str();
+        let kind = entry.content_type.as_str();
+        let from_sync = is_sync_source(&entry.source_app);
+        match kind {
+            "url" | "link" => launch(OsStr::new(&network_url(content)?))?,
+            "file" | "folder" | "directory" | "video" | "image" if entry.is_external => {
+                let image = kind == "image";
+                if from_sync {
+                    if !image || entry.has_legacy_sync_image_path() {
+                        return Err(invalid("无法确认同步文件的本地来源。"));
+                    }
+                    let path = Path::new(content);
+                    let root = self
+                        .data_dir
+                        .0
+                        .lock()
+                        .map_err(|_| invalid("无法读取附件目录。"))?
+                        .join("attachments");
+                    if path.parent() != Some(&root)
+                        || !managed_file::managed_image_name(path)
+                        || managed_file::open_image_source(&root, path).is_err()
+                    {
+                        return Err(invalid("无法确认同步文件的本地来源。"));
+                    }
+                }
+                let path = local_path(content, image)?;
+                launch(path.as_os_str())?;
+            }
+            "image" => {
+                let (header, payload) = content
+                    .split_once(',')
+                    .ok_or_else(|| invalid("图片数据无效。"))?;
+                let ext = match header {
+                    "data:image/png;base64" => "png",
+                    "data:image/jpeg;base64" => "jpg",
+                    "data:image/gif;base64" => "gif",
+                    "data:image/webp;base64" => "webp",
+                    "data:image/bmp;base64" => "bmp",
+                    _ => return Err(invalid("不支持此图片格式。")),
+                };
+                if payload.len() > MAX_BYTES.div_ceil(3) * 4
+                    || database::sync_inline_image_hash(content).is_none()
+                {
+                    return Err(invalid("图片损坏或超过尺寸限制。"));
+                }
+                let bytes = base64::engine::general_purpose::STANDARD
+                    .decode(payload)
+                    .map_err(|_| invalid("图片解码失败。"))?;
+                open_temp(&bytes, ext, launch)?;
+            }
+            "rich_text" | "html" => {
+                let html = entry
+                    .html_content
+                    .as_deref()
+                    .or((kind == "html").then_some(content))
+                    .filter(|html| !html.trim().is_empty());
+                if html.is_some_and(|html| html.len() > MAX_BYTES) {
+                    return Err(invalid("富文本超过 16 MiB。"));
+                }
+                if let Some(html) = html
+                    .and_then(strip_sync_rich_markers)
+                    .filter(|s| !s.trim().is_empty())
+                {
+                    open_temp(inert_html(&html).as_bytes(), "html", launch)?;
+                } else {
+                    open_temp(content.as_bytes(), "txt", launch)?;
+                }
+            }
+            "text" | "code" => open_temp(content.as_bytes(), "txt", launch)?,
+            _ => return Err(invalid("无法确认此条目的文件来源或内容类型。")),
+        }
+        if id > 0 {
+            let _ = self.db.repo.increment_use_count(id);
+        }
+        Ok(())
+    }
+}
+
+fn network_url(raw: &str) -> AppResult<String> {
+    if raw.len() > 8192 || raw.chars().any(char::is_control) {
+        return Err(invalid("链接过长或含控制字符。"));
+    }
+    let raw = raw.trim();
+    let lower = raw.to_ascii_lowercase();
+    let normalized = if lower.starts_with("www.") {
+        format!("https://{raw}")
+    } else {
+        raw.to_owned()
+    };
+    let lower = normalized.to_ascii_lowercase();
+    if !["https://", "http://", "mailto:"]
+        .iter()
+        .any(|prefix| lower.starts_with(prefix))
+        || normalized.contains(['\\', '"'])
+        || lower.contains("%00")
+        || lower.contains("%0a")
+        || lower.contains("%0d")
+    {
+        return Err(invalid("只支持安全的 HTTP、HTTPS 或邮件链接。"));
+    }
+    let url = reqwest::Url::parse(&normalized).map_err(|_| invalid("链接格式无效。"))?;
+    match url.scheme() {
+        "http" | "https" if url.host_str().is_some() => Ok(url.into()),
+        "mailto" if !url.path().is_empty() && !url.has_host() => Ok(url.into()),
+        _ => Err(invalid("链接缺少主机或邮件地址。")),
+    }
+}
+
+fn local_path(content: &str, image: bool) -> AppResult<PathBuf> {
+    use std::path::{Component, Prefix};
+    let raw = content.lines().next().unwrap_or_default();
+    // Canonical local attachment paths can carry the extended drive prefix.
+    let raw = raw.strip_prefix(r"\\?\").unwrap_or(raw);
+    let path = Path::new(raw);
+    if !path.is_absolute()
+        || !matches!(path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
+        || raw[2..].contains(':')
+        || raw.chars().any(char::is_control)
+        || raw.ends_with([' ', '.'])
+        || path.components().any(|part| part == Component::ParentDir)
+    {
+        return Err(invalid("请选择有效的本地绝对路径。"));
+    }
+    let missing = |_| invalid("文件或文件夹不存在，或没有读取权限。");
+    let metadata = fs::symlink_metadata(path).map_err(missing)?;
+    if managed_file::is_reparse(&metadata) {
+        return Err(invalid("不允许打开重解析点。"));
+    }
+    if metadata.is_dir() && !image {
+        fs::read_dir(path).map_err(missing)?;
+    } else {
+        let ext = path
+            .extension()
+            .and_then(OsStr::to_str)
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if !metadata.is_file()
+            || (image
+                && !matches!(
+                    ext.as_str(),
+                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
+                ))
+            || matches!(
+                ext.as_str(),
+                "exe"
+                    | "com"
+                    | "cmd"
+                    | "bat"
+                    | "msi"
+                    | "msp"
+                    | "scr"
+                    | "pif"
+                    | "lnk"
+                    | "url"
+                    | "scf"
+                    | "hta"
+                    | "ps1"
+                    | "psm1"
+                    | "vbs"
+                    | "vbe"
+                    | "js"
+                    | "jse"
+                    | "wsf"
+                    | "wsh"
+                    | "reg"
+                    | "cpl"
+                    | "msc"
+                    | "appref-ms"
+            )
+        {
+            return Err(invalid("不支持直接运行程序、脚本、快捷方式或无效图片。"));
+        }
+        fs::File::open(path).map_err(missing)?;
+    }
+    Ok(path.to_owned())
+}
+
+// Reconstruct only simple formatting. Never forward clipboard attributes,
+// active content, private format markers or remote resources to the browser.
+fn inert_html(mut input: &str) -> String {
+    let mut output = String::from(
+        r#"<!doctype html><meta charset="utf-8"><meta http-equiv="Content-Security-Policy" content="default-src 'none'; base-uri 'none'; form-action 'none'">"#,
+    );
+    while let Some((text, rest)) = input.split_once('<') {
+        output.push_str(text);
+        let Some((tag, after)) = rest.split_once('>') else {
+            output.push_str("&lt;");
+            output.push_str(&rest.replace('<', "&lt;"));
+            return output;
+        };
+        let name = tag
+            .trim_start_matches('/')
+            .split_ascii_whitespace()
+            .next()
+            .unwrap_or("")
+            .trim_end_matches('/')
+            .to_ascii_lowercase();
+        if matches!(
+            name.as_str(),
+            "br" | "p"
+                | "div"
+                | "span"
+                | "b"
+                | "strong"
+                | "i"
+                | "em"
+                | "u"
+                | "s"
+                | "blockquote"
+                | "pre"
+                | "code"
+                | "ul"
+                | "ol"
+                | "li"
+                | "table"
+                | "tr"
+                | "th"
+                | "td"
+                | "h1"
+                | "h2"
+                | "h3"
+                | "h4"
+                | "h5"
+                | "h6"
+        ) {
+            output.push('<');
+            if tag.starts_with('/') {
+                output.push('/');
+            }
+            output.push_str(&name);
+            output.push('>');
+        }
+        input = after;
+    }
+    output.push_str(input);
+    output
+}
+
+fn open_temp(
+    bytes: &[u8],
+    ext: &str,
+    launch: impl FnOnce(&OsStr) -> AppResult<()>,
+) -> AppResult<()> {
+    if bytes.len() > MAX_BYTES || !EXTENSIONS.contains(&ext) {
+        return Err(invalid("临时文件格式无效或超过 16 MiB。"));
+    }
+    let dir = std::env::temp_dir().join("TieZ-GPUI-Open");
+    fs::create_dir_all(&dir).map_err(|_| invalid("无法创建临时打开目录。"))?;
+    managed_file::directory(&dir).map_err(|_| invalid("无法确认临时打开目录的安全性。"))?;
+    trim_temp(&dir).map_err(|_| invalid("临时目录已满或无法清理，请关闭旧文件后重试。"))?;
+    let path = dir.join(format!("clip-{}.{ext}", uuid::Uuid::new_v4().simple()));
+    let mut file =
+        managed_file::create_new(&dir, &path).map_err(|_| invalid("无法新建临时文件。"))?;
+    let written = file.write_all(bytes).and_then(|_| file.flush());
+    drop(file);
+    let result = written
+        .map_err(|_| invalid("写入临时文件失败。"))
+        .and_then(|_| launch(path.as_os_str()));
+    if result.is_err() {
+        let _ = managed_file::remove(&dir, &path);
+    }
+    result
+}
+
+fn trim_temp(dir: &Path) -> std::io::Result<()> {
+    let mut files = Vec::new();
+    for item in fs::read_dir(dir)? {
+        let item = item?;
+        let path = item.path();
+        let name = path
+            .file_stem()
+            .and_then(OsStr::to_str)
+            .and_then(|s| s.strip_prefix("clip-"));
+        if !name.is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+            || !path
+                .extension()
+                .and_then(OsStr::to_str)
+                .is_some_and(|ext| EXTENSIONS.contains(&ext))
+            || !item.file_type()?.is_file()
+        {
+            continue;
+        }
+        files.push((item.metadata()?.modified()?, path));
+    }
+    files.sort_unstable();
+    let excess = files.len().saturating_sub(MAX_FILES - 1);
+    for (index, (time, path)) in files.into_iter().enumerate() {
+        if index < excess
+            || time
+                .elapsed()
+                .is_ok_and(|age| age >= Duration::from_secs(86400))
+        {
+            managed_file::remove(dir, &path)?;
+        }
+    }
+    Ok(())
+}
