@@ -1314,7 +1314,7 @@ impl PanelModel {
                                     if m.panel_epoch == epoch && m.visible && !m.pinned_mode && !m.pasting
                                         && !m.settings_open && !m.desktop.open && !m.desktop.quitting
                                         && m.extensions.lane.is_none() && m.list_shortcuts_enabled()
-                                        && !win32::panel_is_foreground(win32::HWND(m.shared.hwnd() as *mut _)) {
+                                        && win32::outside::foreground_changed(win32::HWND(m.shared.hwnd() as *mut _)) {
                                         m.hide_without_restore(cx);
                                     }
                                 });
@@ -1478,8 +1478,10 @@ impl PanelModel {
                 let (hint, reload) = self.extensions.apply(reply);
                 if let Some(hint) = hint {
                     // A delayed tab-save/boot reply must not erase a paste error.
-                    if self.status_hint != self.paste_status || self.paste_status.is_none()
-                        || hint.contains("失败") {
+                    let paste_error = self.paste_status.is_some() && self.status_hint == self.paste_status;
+                    let keep_error = self.status_hint.as_ref().is_some_and(|s| s.contains("失败"))
+                        && hint != "已更新表情收藏";
+                    if (!paste_error && !keep_error) || hint.contains("失败") {
                         self.status_hint = Some(hint);
                     }
                 }

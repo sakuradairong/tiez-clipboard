@@ -101,7 +101,7 @@ impl Drop for Listener {
     }
 }
 
-pub fn external(hwnd: HWND, x: i32, y: i32) -> bool {
+fn dismissible(hwnd: HWND) -> bool {
     // Only the panel thread may inspect frame state and capture.
     unsafe {
         if !IsWindowVisible(hwnd).as_bool()
@@ -124,21 +124,40 @@ pub fn external(hwnd: HWND, x: i32, y: i32) -> bool {
                 return false;
             }
         }
+        true
+    }
+}
+
+fn belongs_to_tiez(target: HWND) -> bool {
+    unsafe {
+        for window in [target, GetAncestor(target, GA_ROOTOWNER)] {
+            let mut pid = 0;
+            GetWindowThreadProcessId(window, Some(&mut pid));
+            if pid == std::process::id() {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub fn foreground_changed(hwnd: HWND) -> bool {
+    let foreground = unsafe { GetForegroundWindow() };
+    !foreground.is_invalid() && !belongs_to_tiez(foreground) && dismissible(hwnd)
+}
+
+pub fn external(hwnd: HWND, x: i32, y: i32) -> bool {
+    if !dismissible(hwnd) {
+        return false;
+    }
+    unsafe {
         let mut rect = RECT::default();
         if GetWindowRect(hwnd, &mut rect).is_err()
             || ((rect.left..rect.right).contains(&x) && (rect.top..rect.bottom).contains(&y))
         {
             return false;
         }
-        let target = WindowFromPoint(POINT { x, y });
-        for window in [target, GetAncestor(target, GA_ROOTOWNER)] {
-            let mut pid = 0;
-            GetWindowThreadProcessId(window, Some(&mut pid));
-            if pid == std::process::id() {
-                return false;
-            }
-        }
-        true
+        !belongs_to_tiez(WindowFromPoint(POINT { x, y }))
     }
 }
 
