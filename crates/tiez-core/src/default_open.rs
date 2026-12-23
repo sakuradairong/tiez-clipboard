@@ -324,18 +324,33 @@ fn open_temp(
     fs::create_dir_all(&dir).map_err(|_| invalid("无法创建临时打开目录。"))?;
     managed_file::directory(&dir).map_err(|_| invalid("无法确认临时打开目录的安全性。"))?;
     trim_temp(&dir).map_err(|_| invalid("临时目录已满或无法清理，请关闭旧文件后重试。"))?;
-    let path = dir.join(format!("clip-{}.{ext}", uuid::Uuid::new_v4().simple()));
-    let mut file =
-        managed_file::create_new(&dir, &path).map_err(|_| invalid("无法新建临时文件。"))?;
-    let written = file.write_all(bytes).and_then(|_| file.flush());
-    drop(file);
-    let result = written
-        .map_err(|_| invalid("写入临时文件失败。"))
-        .and_then(|_| launch(path.as_os_str()));
-    if result.is_err() {
-        let _ = managed_file::remove(&dir, &path);
+    let nonce = uuid::Uuid::new_v4().simple();
+    let staging = dir.join(format!(".{nonce}.pending"));
+    let mut owned = managed_file::OwnedFile::create(&dir, &staging)
+        .map_err(|_| invalid("无法新建临时文件。"))?;
+    let prepared = (|| -> std::io::Result<_> {
+        let identity = managed_file::identity(&owned.file)?;
+        owned.file.write_all(bytes)?;
+        owned.file.flush()?;
+        let name = format!("clip-{nonce}-{identity:032x}.{ext}");
+        owned.rename(OsStr::new(&name))?;
+        Ok((dir.join(name), identity))
+    })();
+    let Ok((path, identity)) = prepared else {
+        return Err(invalid(if owned.delete().is_err() {
+            "临时文件写入失败，暂存文件清理也失败。"
+        } else {
+            "临时文件写入失败，已清理暂存文件。"
+        }));
+    };
+    drop(owned);
+    if let Err(error) = launch(path.as_os_str()) {
+        if managed_file::remove_identical(&dir, &path, identity).is_err() {
+            return Err(invalid("打开失败，临时副本身份已变化或无法清理。"));
+        }
+        return Err(error);
     }
-    result
+    Ok(())
 }
 
 fn trim_temp(dir: &Path) -> std::io::Result<()> {
@@ -347,7 +362,12 @@ fn trim_temp(dir: &Path) -> std::io::Result<()> {
             .file_stem()
             .and_then(OsStr::to_str)
             .and_then(|s| s.strip_prefix("clip-"));
-        if !name.is_some_and(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        let Some((nonce, identity)) = name.and_then(|name| name.split_once('-')) else {
+            continue;
+        };
+        if ![nonce, identity]
+            .iter()
+            .all(|s| s.len() == 32 && s.bytes().all(|b| b.is_ascii_hexdigit()))
             || !path
                 .extension()
                 .and_then(OsStr::to_str)
@@ -356,17 +376,20 @@ fn trim_temp(dir: &Path) -> std::io::Result<()> {
         {
             continue;
         }
-        files.push((item.metadata()?.modified()?, path));
+        let Ok(id) = u128::from_str_radix(identity, 16) else {
+            continue;
+        };
+        files.push((item.metadata()?.modified()?, path, id));
     }
     files.sort_unstable();
     let excess = files.len().saturating_sub(MAX_FILES - 1);
-    for (index, (time, path)) in files.into_iter().enumerate() {
+    for (index, (time, path, id)) in files.into_iter().enumerate() {
         if index < excess
             || time
                 .elapsed()
                 .is_ok_and(|age| age >= Duration::from_secs(86400))
         {
-            managed_file::remove(dir, &path)?;
+            managed_file::remove_identical(dir, &path, id)?;
         }
     }
     Ok(())
