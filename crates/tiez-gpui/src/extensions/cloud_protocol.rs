@@ -6,7 +6,6 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
-use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -46,7 +45,6 @@ const LAST_REBUILD: &str = "cloud_sync_webdav_last_head_rebuild_at";
 const SETTINGS_APPLIED: &str = "cloud_sync_settings_applied_at";
 const HTTP_CURSOR: &str = "cloud_sync_cursor";
 
-static LAST_EMOJI: AtomicI64 = AtomicI64::new(0);
 static KNOWN_DIRS: Mutex<Option<HashSet<String>>> = Mutex::new(None);
 
 #[derive(Debug)]
@@ -124,6 +122,7 @@ struct Paths {
     ops: String,
     head: String,
     blobs: String,
+    emoji: String,
 }
 
 enum Doc {
@@ -446,26 +445,11 @@ async fn sync_webdav(
     }
 
     if cfg.prefs.emoji {
-        if let Some(op) = emoji_op(core, &cfg.device_id)? {
-            let published = head.devices.get(&cfg.device_id).map(|d| d.latest_op_seq).unwrap_or(0);
-            let next_seq = setting_i64(core, LOCAL_SEQ, 0).max(published).saturating_add(1);
-            let hash = op.content_hash;
-            let batch = serde_json::json!({
-                "device_id": cfg.device_id,
-                "seq": next_seq,
-                "updated_at": cloud::now_ms(),
-                "entries": [op],
-            });
-            let body = encode_document(&batch)?;
-            let rel = format!("{}/{}", paths.ops.trim_end_matches('/'), ops_name(&cfg.device_id, next_seq));
-            put_guarded(&client, cfg, &rel, body, Gate::Ops, None).await?;
-            bump(&mut head, &cfg.device_id, |device| device.latest_op_seq = device.latest_op_seq.max(next_seq));
-            head.updated_at = cloud::now_ms();
-            put_head(&client, cfg, &paths.head, &head).await?;
-            save_i64(core, LOCAL_SEQ, next_seq)?;
-            LAST_EMOJI.store(hash, Ordering::SeqCst);
-            uploaded += 1;
+        let pull = force_snapshot || stale || due(setting_i64(core, LAST_PULL, 0), now, cfg.snapshot_interval_secs);
+        if pull {
+            received += pull_emoji(core, &client, cfg, &paths, &blocked, &mut notes).await?;
         }
+        uploaded += push_emoji(core, &client, cfg, &paths, &mut head).await?;
     }
     save_map(core, BLOB_CACHE, &cache);
 
@@ -501,7 +485,7 @@ async fn sync_webdav(
             Ok((count, seq)) => {
                 uploaded += count;
                 save_i64(core, LAST_PUSH, now).ok();
-                if let Err(err) = cleanup_own_ops(&client, cfg, &paths.ops, seq).await {
+                if let Err(err) = cleanup_own_ops(&client, cfg, &paths.ops, seq, &fresh).await {
                     notes.push(format!("快照已发布，清理自己的旧操作日志失败：{err}"));
                 }
             }
@@ -864,19 +848,31 @@ async fn pull_settings(
     Ok(changed)
 }
 
-async fn cleanup_own_ops(client: &reqwest::Client, cfg: &Config, ops: &str, max_seq: i64) -> Result<(), String> {
+async fn cleanup_own_ops(client: &reqwest::Client, cfg: &Config, ops: &str, max_seq: i64, snapshot: &[Item]) -> Result<(), String> {
     if max_seq <= 0 {
         return Ok(());
     }
+    let mut coverage = HashMap::new();
+    for item in snapshot {
+        if let Some(key) = sync_key(item) {
+            let version = coverage.entry(key).or_insert(0);
+            *version = (*version).max(revision(item));
+        }
+    }
     for (device_id, seq) in list_ops(client, cfg, ops).await? {
-        if !same_device(&device_id, &cfg.device_id) || seq > max_seq {
+        if device_id != cfg.device_id || seq > max_seq {
             continue;
         }
         let rel = format!("{}/{}", ops.trim_end_matches('/'), ops_name(&device_id, seq));
-        match fetch_doc(client, cfg, &rel).await? {
-            Doc::Value(value) if gate(&value, Gate::Ops, &rel).is_err() => continue,
-            Doc::Missing => continue,
-            _ => delete_if_exists(client, cfg, &rel).await?,
+        let Doc::Value(value) = fetch_doc(client, cfg, &rel).await? else { continue };
+        let Ok(batch) = checked_batch(value, &device_id, seq, &rel) else { continue };
+        // History snapshots cannot acknowledge emoji (or a mixed batch),
+        // a filtered-out key, or a revision newer than the published one.
+        if !batch.entries.is_empty() && batch.entries.iter().all(|item| {
+            item.content_type != "emoji_sync" && sync_key(item)
+                .and_then(|key| coverage.get(&key)).is_some_and(|v| *v >= revision(item))
+        }) {
+            delete_if_exists(client, cfg, &rel).await?;
         }
     }
     Ok(())
@@ -946,7 +942,7 @@ async fn publish_ops_batch(
         entries: Vec<&'a Item>,
     }
 
-    let seq = last_seq.saturating_add(1);
+    let seq = last_seq.checked_add(1).ok_or("历史操作序号已达上限。")?;
     let body = encode_document(&Batch {
         device_id: &cfg.device_id,
         seq,
@@ -971,7 +967,7 @@ async fn upload_blob(
     revision: UploadRevision<'_>,
 ) -> Result<(), String> {
     let rel = blob_rel(blobs, blob.kind, &blob.hash);
-    let key = format!("{}|{rel}", cfg.url.trim_end_matches('/'));
+    let key = format!("{:?}", (cfg.url.trim_end_matches('/'), &cfg.username, &rel));
     if cache.contains_key(&key) {
         return Ok(());
     }
@@ -1124,6 +1120,8 @@ async fn put_guarded(client: &reqwest::Client, cfg: &Config, rel: &str, body: Ve
     if body.len() > MAX_DOCUMENT { return Err("待发布文档超过接收方的 128 MiB 限额。".into()); }
     match fetch_doc(client, cfg, rel).await? {
         Doc::Missing => {}
+        Doc::Value(_) if matches!(gate_kind, Gate::Ops) =>
+            return Err("日志序号已被占用，已保留原批次，请刷新远端设备头后重试。".into()),
         Doc::Value(existing) => gate(&existing, gate_kind, rel)?,
     }
     put_bytes(client, cfg, rel, body, "application/json", revision).await
@@ -1264,17 +1262,21 @@ fn unknown(object: &Map<String, Value>, allowed: &[&str], label: &str) -> Result
 }
 
 async fn fetch_doc(client: &reqwest::Client, cfg: &Config, rel: &str) -> Result<Doc, String> {
+    fetch_bounded(client, cfg, rel, MAX_DOCUMENT).await
+}
+
+async fn fetch_bounded(client: &reqwest::Client, cfg: &Config, rel: &str, limit: usize) -> Result<Doc, String> {
     let response = send_retry(|| authed(client.get(resource_url(cfg, rel)), cfg)).await?;
     let status = response.status().as_u16();
-    if status == 404 || status == 409 {
+    if status == 404 {
         return Ok(Doc::Missing);
     }
     if !response.status().is_success() {
         return Err(format!("读取 {rel} 失败（{status}）。已停止写入。{HOST_LIMIT}"));
     }
-    let bytes = read_response_limited(response, MAX_DOCUMENT).await.map_err(|e| format!("读取 {rel} 失败，{e}"))?;
+    let bytes = read_response_limited(response, limit).await.map_err(|e| format!("读取 {rel} 失败，{e}"))?;
     if bytes.iter().all(u8::is_ascii_whitespace) {
-        return Ok(Doc::Missing);
+        return Err(format!("{rel} 是空文档，已停止覆盖。"));
     }
     match serde_json::from_slice::<Value>(&bytes) {
         Ok(value) => Ok(Doc::Value(value)),
@@ -1291,6 +1293,7 @@ async fn ensure_dirs(client: &reqwest::Client, cfg: &Config) -> Result<Paths, St
         ops: join("ops"),
         head: if base.is_empty() { "head.json".into() } else { format!("{base}/head.json") },
         blobs: join("blobs"),
+        emoji: join("emoji"),
     };
     let mut current = String::new();
     for segment in base.split('/').filter(|s| !s.is_empty()) {
@@ -1305,7 +1308,7 @@ async fn ensure_dirs(client: &reqwest::Client, cfg: &Config) -> Result<Paths, St
 }
 
 async fn mkcol(client: &reqwest::Client, cfg: &Config, rel: &str) -> Result<(), String> {
-    let key = format!("{}|{rel}", cfg.url);
+    let key = format!("{:?}", (&cfg.url, &cfg.username, rel));
     if KNOWN_DIRS.lock().ok().and_then(|g| g.as_ref().map(|s| s.contains(&key))).unwrap_or(false) {
         return Ok(());
     }
@@ -1568,15 +1571,108 @@ pub fn record_digest(core: &Core, item: &Item) {
     );
 }
 
+// Each device publishes an independent full collection with its own
+// recoverable sequence. Only the legacy operation shares the history log.
+const EMOJI_DOCUMENT: usize = super::emoji::MAX_SYNC_PAYLOAD_BYTES + 1024 * 1024;
+
+async fn read_emoji(
+    client: &reqwest::Client, cfg: &Config, paths: &Paths, id: &str,
+) -> Result<Option<(i64, Item)>, String> {
+    let rel = format!("{}/{id}.json", paths.emoji);
+    let Doc::Value(value) = fetch_bounded(client, cfg, &rel, EMOJI_DOCUMENT).await? else {
+        return Ok(None);
+    };
+    let seq = value.get("seq").and_then(Value::as_i64).ok_or("表情快照缺少版本。")?;
+    let mut batch = checked_batch(value, id, seq, &rel)?;
+    if batch.entries.len() != 1 { return Err("表情快照必须包含一份完整集合。".into()); }
+    let item = batch.entries.remove(0);
+    if item.content_type != "emoji_sync" || item.deleted_at != 0 || item.updated_by != id
+        || item.updated_at <= 0 || item.hash_version != 2 || !item_payload_is_public(&item)
+        || item.content_blob_hash.is_some() || item.html_blob_hash.is_some() || item.html_content.is_some()
+        || item.content.len() > super::emoji::MAX_SYNC_PAYLOAD_BYTES
+        || !item.content.starts_with("[\"data:image/") || !item.content.ends_with("\"]")
+        || item.content_hash != super::emoji::payload_hash(&item.content)
+    {
+        return Err("表情快照格式、版本、内容或大小无法核对，已保留原文件。".into());
+    }
+    Ok(Some((seq, item)))
+}
+
+async fn push_emoji(
+    core: &Core, client: &reqwest::Client, cfg: &Config, paths: &Paths, head: &mut SyncHead,
+) -> Result<usize, String> {
+    let Some(op) = emoji_op(core, &cfg.device_id)? else { return Ok(0); };
+    mkcol(client, cfg, &paths.emoji).await?;
+    let id = &cfg.device_id;
+    let published = head.devices.get(id).map_or(0, |d| d.latest_op_seq);
+    let mut previous = published.max(setting_i64(core, LOCAL_SEQ, 0));
+    if let Some((seq, saved)) = read_emoji(client, cfg, paths, id).await? {
+        // Never skip on a process-global content hash. Consult the live
+        // account, base collection, device and recoverable remote version.
+        if seq <= published && saved.content == op.content { return Ok(0); }
+        previous = previous.max(seq);
+        super::emoji::validate_remote(&saved.content)?;
+    }
+    let seq = previous.checked_add(1).ok_or("表情快照序号已达上限。")?;
+    let body = encode_document(&serde_json::json!({
+        "device_id": id, "seq": seq, "updated_at": op.updated_at, "entries": [op],
+    }))?;
+    if body.len() > EMOJI_DOCUMENT { return Err("表情快照封包超限。".into()); }
+    let log = format!("{}/{}", paths.ops, ops_name(id, seq));
+    put_guarded(client, cfg, &log, body.clone(), Gate::Ops, None).await?;
+    save_i64(core, LOCAL_SEQ, seq)?;
+    bump(head, id, |device| device.latest_op_seq = seq);
+    head.updated_at = cloud::now_ms();
+    put_head(client, cfg, &paths.head, head).await?;
+    // Keep the compatible log even if writing the independent copy fails.
+    let rel = format!("{}/{id}.json", paths.emoji);
+    put_bytes(client, cfg, &rel, body, "application/json", None).await?;
+    Ok(1)
+}
+
+async fn pull_emoji(
+    core: &Core, client: &reqwest::Client, cfg: &Config, paths: &Paths,
+    blocked: &HashSet<String>, notes: &mut Vec<String>,
+) -> Result<usize, String> {
+    use std::hash::{Hash, Hasher};
+    let mut count = 0;
+    // This is an independent receipt, never an acknowledgement of history.
+    // A new destination must not inherit a previous account's success.
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (&cfg.url, &cfg.username, &paths.emoji, &cfg.device_id).hash(&mut hasher);
+    let key = format!("cloud_sync_emoji_receipts_{:x}", hasher.finish());
+    let mut receipts = load_map(core, &key);
+    for id in list_json_ids(client, cfg, &paths.emoji).await? {
+        if same_device(&id, &cfg.device_id) || blocked.contains(&id)
+            || normalize_id(&id).as_ref() != Some(&id) { continue; }
+        let (seq, mut item) = match read_emoji(client, cfg, paths, &id).await {
+            Ok(Some(snapshot)) => snapshot,
+            Ok(None) => continue,
+            Err(e) => { notes.push(format!("表情快照读取失败：{e}")); continue; }
+        };
+        let receipt = format!("{id}:{}", item.content_hash);
+        if receipts.get(&receipt) == Some(&seq) { continue; }
+        match apply_complete(core, std::slice::from_mut(&mut item), &cfg.prefs) {
+            Ok((1, _)) => {
+                count += 1;
+                receipts.retain(|k, _| !k.starts_with(&format!("{id}:")));
+                receipts.insert(receipt, seq);
+            }
+            Ok(_) => notes.push("表情快照未完整应用，下次重试。".into()),
+            Err(err) => notes.push(format!("表情同步失败，未确认此快照。{err}")),
+        }
+    }
+    core.save_setting(key, serde_json::to_string(&receipts).map_err(|e| e.to_string())?)
+        .map_err(|_| "表情快照接收记录保存失败，下次重试。")?;
+    Ok(count)
+}
+
 fn emoji_op(core: &Core, device_id: &str) -> Result<Option<Item>, String> {
     let Some(payload) = crate::extensions::emoji::encode_for_sync(core)? else { return Ok(None); };
     if payload.trim().is_empty() || payload == "[]" {
         return Ok(None);
     }
     let hash = crate::extensions::emoji::payload_hash(&payload);
-    if hash == LAST_EMOJI.load(Ordering::SeqCst) {
-        return Ok(None);
-    }
     let now = cloud::now_ms();
     Ok(Some(Item {
         content_type: "emoji_sync".into(),

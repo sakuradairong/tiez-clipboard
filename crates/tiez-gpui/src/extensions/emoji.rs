@@ -301,14 +301,26 @@ pub fn payload_hash(payload: &str) -> i64 {
     hasher.finish() as i64
 }
 
-pub fn merge_remote(core: &Core, raw: &str) -> Result<(), String> {
+fn remote_items(raw: &str) -> Result<Vec<String>, String> {
     if raw.len() > MAX_SYNC_PAYLOAD_BYTES {
         return Err("表情同步数据超过 24 MiB。".into());
     }
     let items: Vec<String> = serde_json::from_str(raw).map_err(|_| "表情同步数据无效。")?;
+    if items.is_empty() { return Err("不能用空集合确认表情同步。".into()); }
+    Ok(items)
+}
+
+pub(super) fn validate_remote(raw: &str) -> Result<(), String> {
+    for item in remote_items(raw)? {
+        images::favorite_from_data_url(&item).ok_or("已有表情快照包含无法核对的图片，已停止覆盖。")?;
+    }
+    Ok(())
+}
+
+pub fn merge_remote(core: &Core, raw: &str) -> Result<(), String> {
     add_batch(
         core,
-        items.into_iter().map(|item| {
+        remote_items(raw)?.into_iter().map(|item| {
             images::favorite_from_data_url(item.trim())
                 .map(Some)
                 .ok_or_else(|| "远端收藏格式或尺寸无效。".to_string())
