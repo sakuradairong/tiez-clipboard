@@ -626,7 +626,7 @@ impl PanelModel {
                     || self.settings_open || self.desktop.open || self.picking_images
                     || self.input_is_composing(window, cx) || self.input.read(cx).is_composing()
                     || self.pin_drag_source.is_some() || cx.has_active_drag()
-                    || !win32::outside::external(win32::HWND(self.shared.hwnd() as *mut _), x, y)
+                    || !win32::outside::external(win32::HWND(self.shared.hwnd() as *mut _), x, y, self.editing_panel)
                     { return; }
                 let tray = self.desktop.hit_tray(x, y);
                 if tray == crate::desktop::TrayHit::Hit { return; }
@@ -1331,7 +1331,7 @@ impl PanelModel {
                                         && !m.settings_open && !m.desktop.open && !m.desktop.quitting
                                         && m.extensions.lane.is_none() && m.list_shortcuts_enabled()
                                         && !m.input.read(cx).is_composing()
-                                        && win32::outside::foreground_changed(win32::HWND(m.shared.hwnd() as *mut _)) {
+                                        && win32::outside::foreground_changed(win32::HWND(m.shared.hwnd() as *mut _), m.editing_panel) {
                                         m.hide_without_restore(cx);
                                     }
                                 });

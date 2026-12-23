@@ -268,20 +268,19 @@ fn belongs_to_tiez(target: HWND) -> bool {
 
 // Candidate UI is commonly hosted by a different process. Query both the
 // leaf and the root, even when the composition finished before UI dispatch.
-fn input_surface(target: HWND) -> bool {
+fn input_surface(target: HWND, editing: bool) -> bool {
     unsafe {
         for window in [target, GetAncestor(target, GA_ROOT)] {
             let mut class = [0u16; 128];
             let len = GetClassNameW(window, &mut class);
             let name = String::from_utf16_lossy(&class[..len as usize]).to_ascii_lowercase();
-            if name == "ime"
-                || name.starts_with("msctfime")
-                || name.starts_with("cicero")
-                || name.contains("candidate")
-                || name.contains("imeui")
-                || name.contains("imewnd")
-                || name.contains("imeclass")
-                || name == "iptip_main_window"
+            if matches!(name.as_str(), "ime" | "msctfime ui" | "iptip_main_window") {
+                return true;
+            }
+            if !editing { continue; }
+            if name.starts_with("msctfime") || name.starts_with("cicero")
+                || name.contains("candidate") || name.contains("imeui")
+                || name.contains("imewnd") || name.contains("imeclass")
             {
                 return true;
             }
@@ -297,15 +296,15 @@ fn input_surface(target: HWND) -> bool {
     }
 }
 
-pub fn foreground_changed(hwnd: HWND) -> bool {
+pub fn foreground_changed(hwnd: HWND, editing: bool) -> bool {
     let foreground = unsafe { GetForegroundWindow() };
     !foreground.is_invalid()
         && !belongs_to_tiez(foreground)
-        && !input_surface(foreground)
+        && !input_surface(foreground, editing)
         && dismissible(hwnd)
 }
 
-pub fn external(hwnd: HWND, x: i32, y: i32) -> bool {
+pub fn external(hwnd: HWND, x: i32, y: i32, editing: bool) -> bool {
     if !dismissible(hwnd) {
         return false;
     }
@@ -317,7 +316,7 @@ pub fn external(hwnd: HWND, x: i32, y: i32) -> bool {
             return false;
         }
         let target = WindowFromPoint(POINT { x, y });
-        !belongs_to_tiez(target) && !input_surface(target)
+        !belongs_to_tiez(target) && !input_surface(target, editing)
     }
 }
 

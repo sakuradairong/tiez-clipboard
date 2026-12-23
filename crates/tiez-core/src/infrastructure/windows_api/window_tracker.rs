@@ -208,8 +208,8 @@ pub fn is_input_process(pid: u32) -> bool {
         let name = path.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
         matches!(name.as_str(), "textinputhost.exe" | "inputapp.exe" | "ctfmon.exe"
             | "chxsmartimeshim.exe" | "tabtip.exe" | "weaselserver.exe"
-            | "sogoucloud.exe" | "sogouimeservice.exe" | "baidupinyin.exe" | "qqpinyin.exe")
-            || name.ends_with("ime.exe")
+            | "sogoucloud.exe" | "sogouimeservice.exe" | "baidupinyin.exe" | "qqpinyin.exe"
+            | "sogouime.exe" | "baiduime.exe" | "googlepinyinime.exe" | "msime.exe")
     })
 }
 
