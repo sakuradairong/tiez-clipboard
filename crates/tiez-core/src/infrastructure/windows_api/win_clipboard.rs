@@ -464,10 +464,11 @@ unsafe fn get_files_locked(clipboard: &OpenClipboardGuard, max_files: usize, max
     (!files.is_empty()).then_some(files)
 }
 
-pub(crate) trait ClipboardWrite: Sync {
+pub(crate) trait ClipboardWrite {
     fn owner(&self) -> HWND;
     fn check(&self) -> Result<(), String>;
     fn written(&self, sequence: u32);
+    fn take_snapshot(&self) -> Option<TransientSnapshot> { None }
 }
 
 type ClipboardFormats = Vec<(u32, ClipboardBuffer)>;
@@ -512,7 +513,17 @@ unsafe fn write_clipboard(
         if let Some(guard) = guard { guard.check()?; }
         EmptyClipboard().map_err(|_| "无法清空系统剪贴板。".to_string())?;
         for (format, payload) in formats {
-            payload.publish(format).map_err(|_| "系统剪贴板只写入了部分格式，请重新复制或粘贴。".to_string())?;
+            if payload.publish(format).is_err() {
+                // We still own this open clipboard after EmptyClipboard.
+                // Only this operation may consume the preallocated snapshot.
+                if let Some(original) = guard.and_then(ClipboardWrite::take_snapshot) {
+                    return Err(match original.replace_locked() {
+                        Ok(()) => "临时粘贴写入失败，已恢复原剪贴板内容。".to_string(),
+                        Err(error) => format!("临时粘贴写入失败，恢复原剪贴板时也出错。{error}"),
+                    });
+                }
+                return Err("系统剪贴板只写入了部分格式，请重新复制或粘贴。".to_string());
+            }
             if format == CF_HDROP {
                 if let Some(file) = animation.as_mut() { file.published = true; }
             }
@@ -522,7 +533,13 @@ unsafe fn write_clipboard(
     let closed = CloseClipboard();
     let sequence = get_clipboard_sequence_number();
     let path = animation.as_ref().filter(|file| file.published).and_then(|file| file.path.to_str().map(str::to_owned));
-    result?;
+    if let Err(error) = result {
+        return Err(if closed.is_err() {
+            format!("{error} 无法确认剪贴板已关闭。")
+        } else {
+            error
+        });
+    }
     closed.map_err(|_| "剪贴板格式已写入，但无法确认关闭，请重试。".to_string())?;
     if let Some(guard) = guard {
         use windows::Win32::System::DataExchange::GetClipboardOwner;
@@ -637,6 +654,20 @@ impl TransientSnapshot {
         }
     }
 
+    // The caller must keep the clipboard open, either immediately after
+    // a failed write or after confirming the temporary owner and sequence.
+    unsafe fn replace_locked(self) -> Result<(), String> {
+        EmptyClipboard().map_err(|_| "无法清除临时格式。")?;
+        let mut incomplete = false;
+        if let SnapshotContents::Saved(formats) = self.0 {
+            for (format, payload) in formats {
+                // Continue to salvage the other formats even if one fails.
+                incomplete |= payload.publish(format).is_err();
+            }
+        }
+        if incomplete { Err("部分原剪贴板格式无法恢复。".into()) } else { Ok(()) }
+    }
+
     // The guarded write established a nonzero sequence and owner after
     // CloseClipboard. Recheck under the lock even if the target lost focus.
     pub(crate) fn restore(self, owner: HWND, written: u32) -> Result<(), String> {
@@ -645,18 +676,14 @@ impl TransientSnapshot {
             if written == 0 || get_clipboard_sequence_number() != written { return Ok(()); }
             OpenClipboard(Some(owner)).map_err(|_| "剪贴板被占用，无法恢复临时粘贴前的内容。")?;
             let _clipboard = OpenClipboardGuard;
-            if GetClipboardOwner().ok() != Some(owner) || EnumClipboardFormats(0) == 0
-                || get_clipboard_sequence_number() != written
-            {
-                return Ok(());
+            if get_clipboard_sequence_number() != written { return Ok(()); }
+            let current = GetClipboardOwner().map_err(|_| "无法确认临时剪贴板所有者，已跳过恢复。")?;
+            if current != owner { return Ok(()); }
+            if EnumClipboardFormats(0) == 0 {
+                return Err("无法确认临时剪贴板格式，已跳过恢复。".into());
             }
-            EmptyClipboard().map_err(|_| "无法恢复临时粘贴前的剪贴板。")?;
-            if let SnapshotContents::Saved(formats) = self.0 {
-                for (format, payload) in formats {
-                    payload.publish(format).map_err(|_| "原剪贴板格式未能完整恢复。")?;
-                }
-            }
-            Ok(())
+            if get_clipboard_sequence_number() != written { return Ok(()); }
+            self.replace_locked()
         }
     }
 }
