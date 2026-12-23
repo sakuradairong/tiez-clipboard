@@ -43,6 +43,15 @@ pub struct Handle {
 }
 
 impl Handle {
+    pub fn hit_icon(&self, x: i32, y: i32) -> bool {
+        let id = NOTIFYICONIDENTIFIER {
+            cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
+            hWnd: HWND(self.hwnd as *mut _), uID: 1, ..Default::default()
+        };
+        unsafe { Shell_NotifyIconGetRect(&id) }.is_ok_and(|rect|
+            (rect.left..rect.right).contains(&x) && (rect.top..rect.bottom).contains(&y))
+    }
+
     pub fn tray_available(&self) -> bool {
         self.tray_available.load(Ordering::Acquire)
     }
@@ -352,8 +361,7 @@ impl State {
         match msg {
             CALLBACK => match lp as u32 {
                 WM_LBUTTONUP => {
-                    if let Some(target) = TrayFocus::capture() { target.restore(None); }
-                    self.emit(UiEvent::Show);
+                    self.emit(UiEvent::TrayToggle(TrayFocus::capture()));
                 }
                 NIN_BALLOONUSERCLICK => self.emit(UiEvent::Show),
                 WM_RBUTTONUP | WM_CONTEXTMENU => self.menu(hwnd),

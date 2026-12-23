@@ -60,6 +60,8 @@ pub enum UiMsg {
 
 pub enum WinEvent {
     HotkeyToggle,
+    MousePress { epoch: u32, x: i32, y: i32 },
+    MouseUnavailable,
     HotkeyReady { label: String, ok: bool },
     ReconcileFrame(std::sync::Arc<std::sync::atomic::AtomicBool>),
     UserResize { before: (f32, f32), after: (f32, f32) },

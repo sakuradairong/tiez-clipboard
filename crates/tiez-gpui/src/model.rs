@@ -257,9 +257,11 @@ pub struct PanelModel {
     global_tag_edit: Option<tiez_core::services::history::GlobalTagEdit>,
     pub shared: Arc<HostShared>,
     pub visible: bool,
+    pub(crate) panel_epoch: u32,
+    last_outside: Option<std::time::Instant>,
+    pub(crate) picking_images: bool,
     pub pinned_mode: bool,
-    /// A `PasteEntry` op is in flight: blur-hide is deferred (see the
-    /// activation observer) and re-pastes are single-flighted.
+    /// Entry and emoji pastes share one in-flight destination.
     pub pasting: bool,
     editing_target: Option<PasteTarget>,
     editing_panel: bool,
@@ -385,20 +387,14 @@ impl PanelModel {
         });
         let extensions = crate::extensions::Hub::new(extension_draft);
 
-        // Auto-hide when the panel loses activation (activate mode only; in
-        // no-activate mode the window never becomes active in the first
-        // place). During a paste handoff, wait for the operation reply before
-        // hiding the panel so Windows can keep the destination in foreground.
-        let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
-            if window.is_window_active() {
-                this.shared.focused.store(true, std::sync::atomic::Ordering::SeqCst);
-            } else {
-                let was_active = this.shared.focused.swap(false, std::sync::atomic::Ordering::SeqCst);
+        // Activation alone cannot distinguish an external click from a picker,
+        // another TieZ window or a paste handoff. MousePress owns dismissal.
+        let activation_sub = cx.observe_window_activation(window, |this, window, _cx| {
+            let active = window.is_window_active();
+            this.shared.focused.store(active, std::sync::atomic::Ordering::SeqCst);
+            if !active {
                 this.editing_panel = false;
                 this.editing_target = None;
-                if was_active && this.visible && !this.pinned_mode && !this.pasting {
-                    this.hide_panel(cx);
-                }
             }
         });
 
@@ -425,7 +421,7 @@ impl PanelModel {
             tags_info: HashMap::new(),
             tag_colors: HashMap::new(),
             shared,
-            visible: false,
+            visible: false, panel_epoch: 0, last_outside: None, picking_images: false,
             pinned_mode: config.pinned,
             pasting: false,
             editing_target: None,
@@ -606,6 +602,19 @@ impl PanelModel {
 
     fn handle_win_event(&mut self, event: WinEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
+            WinEvent::MouseUnavailable => {
+                self.status_hint = Some("无法监听窗口外点击，请用热键或关闭按钮收起。".into());
+                cx.notify();
+            }
+            WinEvent::MousePress { epoch, x, y } => {
+                if epoch != self.panel_epoch || !self.visible || self.pinned_mode
+                    || self.settings_open || self.desktop.open || self.picking_images
+                    || self.pin_drag_source.is_some() || cx.has_active_drag()
+                    || !win32::outside::external(win32::HWND(self.shared.hwnd() as *mut _), x, y)
+                    || self.desktop.hit_tray(x, y) { return; }
+                self.last_outside = Some(std::time::Instant::now());
+                self.hide_without_restore(cx);
+            }
             WinEvent::HotkeyToggle => {
                 if self.visible {
                     self.hide_panel(cx);
@@ -650,6 +659,7 @@ impl PanelModel {
                 self.invalidate_list_actions();
                 // Core-initiated hide (paste flow): mirror the state so the
                 // next hotkey toggle shows instead of hides.
+                self.panel_epoch = win32::outside::watch(false);
                 self.visible = false;
                 self.editing_target = None;
                 self.editing_panel = false;
@@ -1876,6 +1886,7 @@ impl PanelModel {
 
     pub fn on_toggle_pin_mode(&mut self, _: &TogglePinModeAct, _w: &mut Window, cx: &mut Context<Self>) {
         self.pinned_mode = !self.pinned_mode;
+        self.panel_epoch = win32::outside::watch(self.visible && !self.pinned_mode);
         self.shared
             .pinned
             .store(self.pinned_mode, std::sync::atomic::Ordering::SeqCst);
@@ -2421,6 +2432,8 @@ impl PanelModel {
         // GPUI's resize callback cannot reborrow the App during this update.
         window.bounds_changed(cx);
         self.visible = true;
+        self.last_outside = None;
+        self.panel_epoch = win32::outside::watch(!self.pinned_mode);
         // Fresh summon: reset the previous search (TieZ keeps the query only
         // while the panel stays open).
         if !self.query.is_empty() {
@@ -2431,6 +2444,24 @@ impl PanelModel {
         // Fresh summon: any stale compact preview goes away.
         self.hover_preview_ended(cx);
         cx.notify();
+    }
+
+    pub(crate) fn tray_toggle(&mut self,
+        target: Option<tiez_core::infrastructure::windows_api::window_tracker::TrayFocus>,
+        window: &mut Window, cx: &mut Context<Self>,
+    ) {
+        if self.visible {
+            self.hide_without_restore(cx);
+        } else if !self.last_outside.take().is_some_and(|at| at.elapsed().as_millis() < 350) {
+            // Fallback for Explorer restarts where the icon rectangle was unavailable.
+            if let Some(target) = target { target.restore(None); }
+            self.show_panel(window, cx);
+        }
+    }
+
+    fn hide_without_restore(&mut self, cx: &mut Context<Self>) {
+        self.editing_target = None;
+        self.hide_panel(cx);
     }
 
     pub fn hide_panel(&mut self, cx: &mut Context<Self>) {
@@ -2447,6 +2478,10 @@ impl PanelModel {
         if let Some(cancelled) = &self.paste_cancelled {
             cancelled.store(true, std::sync::atomic::Ordering::Release);
         }
+        self.panel_epoch = win32::outside::watch(false);
+        self.tools_open = false;
+        self.overlay = Overlay::None;
+        self.extensions.editing = None;
         let editing_target = self.editing_target.take();
         self.editing_panel = false;
         self.shared.focused.store(false, std::sync::atomic::Ordering::SeqCst);
