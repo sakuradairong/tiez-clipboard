@@ -26,7 +26,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SetForegroundWindow,
+    GetForegroundWindow, GetWindowThreadProcessId,
 };
 
 #[cfg(any(not(windows), test))]
@@ -170,7 +170,7 @@ impl PanelPaste {
         }
     }
 
-    fn validate_target(&self) -> Result<(), String> {
+    pub fn validate_target(&self) -> Result<(), String> {
         if self.cancelled.load(Ordering::Acquire) {
             return Err("粘贴已取消。".into());
         }
@@ -368,6 +368,22 @@ pub(crate) async fn copy_to_clipboard_for_panel(
     Ok(())
 }
 
+#[cfg(windows)]
+pub async fn paste_text_directly(
+    core: &crate::Core, content: String, destination: PanelPaste,
+) -> AppResult<()> {
+    if content.is_empty() { return Ok(()); }
+    destination.validate_target().map_err(AppError::Validation)?;
+    // Unicode typing leaves the user's clipboard alone. It must never
+    // require the panel to own that clipboard.
+    send_paste_keystroke_guarded(
+        "game_mode", Some(&content), Some("text"), Some(InputGuard::Direct(&destination)),
+    )?;
+    play_paste_sound_if_enabled(core);
+    Ok(())
+}
+
+#[cfg(not(windows))]
 pub async fn paste_text_directly(core: &crate::Core, content: String) -> AppResult<()> {
     if content.is_empty() {
         return Ok(());
@@ -425,13 +441,8 @@ pub async fn paste_text_directly(core: &crate::Core, content: String) -> AppResu
 
         paste_result?;
         restore_result?;
-        return Ok(());
+        Ok(())
     }
-
-    #[cfg(target_os = "windows")]
-    paste_result?;
-
-    Ok(())
 }
 
 pub async fn paste_content_transiently(
@@ -442,7 +453,10 @@ pub async fn paste_content_transiently(
     content_type: String,
     id: i64,
     paste_with_format: Option<bool>,
+    #[cfg(windows)] mut destination: PanelPaste,
 ) -> AppResult<()> {
+    #[cfg(windows)]
+    destination.validate_target().map_err(AppError::Validation)?;
     #[cfg(windows)]
     let (previous_clipboard, sequence) =
         crate::infrastructure::windows_api::win_clipboard::TransientSnapshot::capture()
@@ -466,17 +480,16 @@ pub async fn paste_content_transiently(
         }
     }
 
-    handle_window_focus_for_paste(core).await?;
     #[cfg(windows)]
-    let destination = {
-        let target = PasteTarget::capture().ok_or_else(|| AppError::Validation(
-            "无法确认临时粘贴的目标窗口，已取消。".into()))?;
-        let panel = core.host.panel_hwnd().ok_or_else(|| AppError::Validation(
-            "无法确认临时剪贴板所有者，已取消。".into()))?;
-        PanelPaste::new(target, panel, sequence, Default::default())
+    let guard = {
+        // The snapshot belongs to this worker operation. Only its sequence
+        // changes here. The target and cancellation token came from the UI.
+        destination.sequence = std::sync::Arc::new(sequence.into());
+        destination.validate_target().map_err(AppError::Validation)?;
+        Some(&destination)
     };
-    #[cfg(windows)]
-    let guard = Some(&destination);
+    #[cfg(not(windows))]
+    handle_window_focus_for_paste(core).await?;
     #[cfg(not(windows))]
     let guard = None;
     #[cfg(not(windows))]
@@ -581,16 +594,12 @@ pub async fn paste_history_item_by_index(
 }
 
 async fn handle_window_focus_for_paste(core: &crate::Core) -> AppResult<()> {
-    // 1. Only restore focus if our window actually took focus; avoids unnecessary focus flips
-    // that can force fullscreen apps into windowed mode.
-    if core.host.panel_focused() {
-        #[cfg(target_os = "windows")]
-        restore_focus_before_paste(core).await?;
-        #[cfg(not(target_os = "windows"))]
-        let _ = restore_focus_before_paste(core).await;
+    // Legacy callers have no UI-captured destination. Never reactivate an
+    // older application on their behalf.
+    #[cfg(windows)]
+    if core.host.panel_focused() || core.host.panel_hwnd() == Some(unsafe { GetForegroundWindow() }.0 as usize) {
+        return Err(AppError::Validation("没有已绑定的粘贴目标，请点回目标窗口再试。".into()));
     }
-
-    // 2. Then handle the specific visibility logic based on pinned state
     if core.host.panel_pinned() {
         // In pinned mode, stay visible but ensure window does NOT have focus
         core.host.disable_panel_focus();
@@ -603,69 +612,7 @@ async fn handle_window_focus_for_paste(core: &crate::Core) -> AppResult<()> {
     Ok(())
 }
 
-async fn restore_focus_before_paste(_core: &crate::Core) -> AppResult<()> {
-    let last_hwnd_val = crate::LAST_ACTIVE_HWND.load(Ordering::Relaxed);
-    if last_hwnd_val == 0 {
-        return Err(AppError::Internal(
-            "No last active window captured".to_string(),
-        ));
-    }
-
-    {
-        #[cfg(target_os = "windows")]
-        let target_hwnd = HWND(last_hwnd_val as _);
-        #[cfg(target_os = "windows")]
-        unsafe {
-            if _core.host.panel_hwnd() == Some(last_hwnd_val) {
-                return Err(AppError::Internal(
-                    "粘贴已中止：目标窗口是 TieZ，历史记录已保留".to_string(),
-                ));
-            }
-            if !crate::infrastructure::windows_api::window_tracker::can_restore_application(target_hwnd) {
-                return Err(AppError::Validation("无法确认原应用的窗口身份，已取消粘贴。".into()));
-            }
-
-            let fg_hwnd = GetForegroundWindow();
-            if fg_hwnd.0 != target_hwnd.0 {
-                let fg_thread_id = GetWindowThreadProcessId(fg_hwnd, None);
-                let target_thread_id = GetWindowThreadProcessId(target_hwnd, None);
-
-                if fg_thread_id != 0 && target_thread_id != 0 && fg_thread_id != target_thread_id {
-                    let _ = AttachThreadInput(fg_thread_id, target_thread_id, true);
-                    let _ = SetForegroundWindow(target_hwnd);
-                    if IsIconic(target_hwnd).as_bool() {
-                        let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                            target_hwnd,
-                            windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
-                        );
-                    }
-                    let _ = windows::Win32::UI::WindowsAndMessaging::BringWindowToTop(target_hwnd);
-                    let _ = AttachThreadInput(fg_thread_id, target_thread_id, false);
-                } else {
-                    let _ = SetForegroundWindow(target_hwnd);
-                    if IsIconic(target_hwnd).as_bool() {
-                        let _ = windows::Win32::UI::WindowsAndMessaging::ShowWindow(
-                            target_hwnd,
-                            windows::Win32::UI::WindowsAndMessaging::SW_RESTORE,
-                        );
-                    }
-                    let _ = windows::Win32::UI::WindowsAndMessaging::BringWindowToTop(target_hwnd);
-                }
-            }
-        }
-    }
-
-    // Settling time for Windows to process focus change msg
-    // Increased to 150ms for heavy games/apps
-    tokio::time::sleep(std::time::Duration::from_millis(150)).await;
-    #[cfg(target_os = "windows")]
-    unsafe {
-        validate_restored_paste_focus(last_hwnd_val, GetForegroundWindow().0 as usize)?;
-    }
-    Ok(())
-}
-
-#[cfg(any(target_os = "windows", test))]
+#[cfg(any(windows, test))]
 fn validate_restored_paste_focus(target: usize, foreground: usize) -> AppResult<()> {
     if target != 0 && foreground == target {
         Ok(())
@@ -1223,11 +1170,8 @@ async fn perform_paste_action(
     let stole_focus = false;
 
     if stole_focus && panel_paste.is_none() {
-        println!("[WARN] Clipboard window STOLE focus back, attempting one last restore...");
-        restore_focus_before_paste(core).await.map_err(|error| {
-            clear_recent_paste_marker(core);
-            error
-        })?;
+        clear_recent_paste_marker(core);
+        return Err(AppError::Validation("面板已获得焦点，已停止粘贴。".into()));
     }
 
     // Get paste method from settings
@@ -1244,7 +1188,7 @@ async fn perform_paste_action(
         if let Some(destination) = panel_paste {
             destination.validate_input()?;
         }
-        send_paste_keystroke_guarded(&paste_method, content, Some(content_type), panel_paste)
+        send_paste_keystroke_guarded(&paste_method, content, Some(content_type), panel_paste.map(InputGuard::Clipboard))
     })();
     result.map_err(|error| {
         if panel_paste.is_none() {
@@ -1271,9 +1215,7 @@ async fn perform_paste_action(
 
 async fn hide_window_after_paste(core: &crate::Core) {
     if core.host.panel_pinned() {
-        // In pinned mode, keep window non-focusable and restore focus back to last app
         core.host.disable_panel_focus();
-        let _ = restore_focus_before_paste(core).await;
         return;
     }
 
@@ -1368,11 +1310,18 @@ pub fn send_paste_keystroke(
     send_paste_keystroke_guarded(method, content, content_type, None)
 }
 
+#[derive(Clone, Copy)]
+enum InputGuard<'a> {
+    Clipboard(&'a PanelPaste),
+    #[cfg(windows)]
+    Direct(&'a PanelPaste),
+}
+
 fn send_paste_keystroke_guarded(
     method: &str,
     content: Option<&str>,
     content_type: Option<&str>,
-    destination: Option<&PanelPaste>,
+    destination: Option<InputGuard<'_>>,
 ) -> AppResult<()> {
     #[cfg(not(target_os = "windows"))]
     let _ = destination;
@@ -1394,12 +1343,11 @@ fn send_paste_keystroke_guarded(
             None
         };
         let validate = || -> AppResult<()> {
-            if let Some(destination) = destination {
-                destination.validate_input()
-            } else if fallback.is_some_and(PasteTarget::is_foreground) {
-                Ok(())
-            } else {
-                Err(AppError::Validation("粘贴目标已改变或无法确认，已停止发送按键。".into()))
+            match destination {
+                Some(InputGuard::Clipboard(paste)) => paste.validate_input(),
+                Some(InputGuard::Direct(paste)) => paste.validate_target().map_err(AppError::Validation),
+                None if fallback.is_some_and(PasteTarget::is_foreground) => Ok(()),
+                None => Err(AppError::Validation("粘贴目标已改变或无法确认，已停止发送按键。".into())),
             }
         };
         // Do not synthesize releases for keys the user still holds.
@@ -1511,13 +1459,15 @@ fn send_paste_keystroke_guarded(
                 send(&inputs_up, &mut pending_keys)?;
             } else if effective_method == "game_mode" {
                 if let Some(text) = content {
-                    let target_hwnd = if let Some(destination) = destination {
-                        destination.validate_input()?;
-                        destination.target.window_handle()
+                    let target_hwnd = if let Some(InputGuard::Clipboard(paste) | InputGuard::Direct(paste)) = destination {
+                        validate()?;
+                        paste.target.window_handle()
                     } else {
                         std::thread::sleep(std::time::Duration::from_millis(250));
                         validate()?;
-                        GetForegroundWindow()
+                        let target = fallback.ok_or_else(|| AppError::Validation("粘贴目标已失效。".into()))?;
+                        validate_restored_paste_focus(target.window_handle().0 as usize, GetForegroundWindow().0 as usize)?;
+                        target.window_handle()
                     };
                     let target_thread = GetWindowThreadProcessId(target_hwnd, None);
                     let current_thread = windows::Win32::System::Threading::GetCurrentThreadId();

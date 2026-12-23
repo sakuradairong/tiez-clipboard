@@ -54,6 +54,7 @@ pub enum OpRequest {
     /// Resolve and paste the full stored entry to the captured external target.
     /// Must run on the Tokio runtime (core sleeps with tokio::time).
     PasteEntry { entry_id: i64, rich: bool, expected: Option<tiez_core::DetailSnapshot>, destination: tiez_core::services::clipboard_ops::PanelPaste },
+    PasteEmoji(crate::extensions::EmojiRequest),
     LoadGlobalTagEdit { name: String, deleting: bool, token: u64 },
     ManageTag { token: u64, expected: Option<tiez_core::services::history::GlobalTagEdit>, name: String },
     DeleteTag { token: u64, expected: tiez_core::services::history::GlobalTagEdit },
@@ -106,7 +107,7 @@ pub enum OpReply {
     Settings(HashMap<String, String>),
     AppearanceSaved { error: Option<String> },
     Injected { kind: &'static str, error: Option<String> },
-    PasteDone { entry_id: i64, rich: bool, error: Option<String> },
+    PasteDone { result: Result<String, String> },
     TagManaged { token: u64, session_conflict: bool, error: Option<String> },
     PreferencesReset { error: Option<String> },
     BackupDone { action: BackupAction, result: Result<tiez_core::services::backup::BackupInfo, String> },
@@ -390,13 +391,19 @@ fn handle(
         }
         OpRequest::PasteEntry { entry_id, rich, expected, destination } => {
             let result = runtime.block_on(core.paste_panel_entry(entry_id, rich, destination, expected));
-            match result {
-                Ok(()) => OpReply::PasteDone { entry_id, rich, error: None },
-                Err(tiez_core::error::AppError::Validation(message)) =>
-                    OpReply::PasteDone { entry_id, rich, error: Some(message) },
-                Err(e) => OpReply::PasteDone { entry_id, rich, error: Some(e.to_string()) },
-            }
+            let result = result.map(|()| if rich {
+                format!("已发送富文本粘贴按键，条目 #{entry_id}")
+            } else {
+                format!("已发送纯文本粘贴按键，条目 #{entry_id}")
+            }).map_err(|error| match error {
+                tiez_core::error::AppError::Validation(message) => message,
+                other => other.to_string(),
+            });
+            OpReply::PasteDone { result }
         }
+        OpRequest::PasteEmoji(request) => OpReply::PasteDone {
+            result: crate::extensions::perform_emoji(core, runtime, request),
+        },
         OpRequest::Ext(request) => OpReply::Ext(crate::extensions::perform(core, request, runtime, requeue)),
     }
 }

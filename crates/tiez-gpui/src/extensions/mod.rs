@@ -24,7 +24,7 @@ use crate::model::PanelModel;
 use crate::ops::OpRequest;
 
 pub use cloud::Status as CloudStatus;
-pub use emoji::EmojiGroup;
+pub use emoji::{EmojiGroup, EmojiRequest, perform_emoji};
 pub use ocr::Snapshot as OcrSnapshot;
 pub use transfer::Status as TransferStatus;
 
@@ -121,8 +121,6 @@ pub enum Request {
     TransferShare { path: String },
     EmojiAdd { path: String },
     EmojiRemove { path: String },
-    EmojiPaste { text: String },
-    EmojiPasteImage { path: String },
     Ocr { id: i64, force: bool },
     Copy { text: String },
     RelayStatus,
@@ -502,18 +500,6 @@ pub fn perform(
             }
             Err(err) => reply.hint = Some(err),
         },
-        Request::EmojiPaste { text } => {
-            reply.hint = Some(match emoji::paste_text(core, runtime, text) {
-                Ok(()) => "已粘贴表情".into(),
-                Err(err) => format!("粘贴失败: {err}"),
-            });
-        }
-        Request::EmojiPasteImage { path } => {
-            reply.hint = Some(match emoji::paste_image(core, runtime, path) {
-                Ok(()) => "已粘贴收藏表情".into(),
-                Err(err) => format!("粘贴失败: {err}"),
-            });
-        }
         Request::Ocr { .. } => unreachable!("OCR is dispatched before synchronous extension work"),
         Request::Copy { text } => {
             reply.hint = Some(match emoji::copy_text(runtime, text) {
@@ -563,8 +549,6 @@ fn write_kind(request: &Request) -> shutdown::WriteKind {
         | Request::TransferShare { .. } => shutdown::WriteKind::Transfer,
         Request::Save { key, .. } if key.starts_with("file_") => shutdown::WriteKind::Transfer,
         Request::Save { .. }
-        | Request::EmojiPaste { .. }
-        | Request::EmojiPasteImage { .. }
         | Request::Copy { .. }
         | Request::RelayStatus
         | Request::RelayGenerate

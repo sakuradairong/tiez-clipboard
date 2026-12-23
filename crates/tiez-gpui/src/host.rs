@@ -70,15 +70,10 @@ impl tiez_core::Host for PanelHost {
     }
 
     fn disable_panel_focus(&self) {
-        // Pinned-mode paste path: give focus back to the real target window
-        // while the panel stays visible. Runs on the paste worker thread;
-        // the Win32 focus dance is thread-safe (AttachThreadInput).
+        // Only the UI can hand focus back to an explicitly captured target.
         #[cfg(windows)]
-        {
-            let hwnd = self.shared.hwnd();
-            if hwnd != 0 {
-                crate::win32::deactivate_panel(crate::win32::HWND(hwnd as *mut _));
-            }
+        if let Some(hwnd) = self.panel_hwnd() {
+            crate::win32::set_noactivate(crate::win32::HWND(hwnd as *mut _), true);
         }
     }
 

@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use serde::Deserialize;
 use tiez_core::Core;
+use tiez_core::services::clipboard_ops::{self, PanelPaste};
 
 const FAVORITES_KEY: &str = "app.emoji_favorites";
 pub const TAB_KEY: &str = "app.emoji_panel_tab";
@@ -97,30 +98,34 @@ pub fn remove_favorite(core: &Core, path: &str) -> Result<Vec<String>, String> {
     Ok(paths)
 }
 
-pub fn paste_text(core: &Core, runtime: &'static tokio::runtime::Runtime, text: String) -> Result<(), String> {
-    let core = core.clone();
-    runtime
-        .block_on(async move { tiez_core::services::clipboard_ops::paste_text_directly(&core, text).await })
-        .map_err(|e| e.to_string())
+#[derive(Debug, Clone)]
+pub enum EmojiRequest {
+    EmojiPaste { text: String, destination: PanelPaste },
+    EmojiPasteImage { path: String, destination: PanelPaste },
 }
 
-pub fn paste_image(core: &Core, runtime: &'static tokio::runtime::Runtime, path: String) -> Result<(), String> {
-    let data_url = file_to_data_url(Path::new(&path))?;
-    let core = core.clone();
-    runtime
-        .block_on(async move {
-            tiez_core::services::clipboard_ops::paste_content_transiently(
-                &core,
-                &core.db,
-                &core.session,
-                data_url,
-                "image".into(),
-                0,
-                Some(false),
-            )
-            .await
-        })
-        .map_err(|e| e.to_string())
+pub fn perform_emoji(
+    core: &Core, runtime: &'static tokio::runtime::Runtime, request: EmojiRequest,
+) -> Result<String, String> {
+    use super::shutdown;
+    let _guard = shutdown::try_enter(shutdown::WriteKind::Other)
+        .ok_or("扩展宿主正在退出，已取消表情粘贴。")?;
+    let result = match request {
+        EmojiRequest::EmojiPaste { text, destination } => {
+            runtime.block_on(clipboard_ops::paste_text_directly(core, text, destination))
+        }
+        EmojiRequest::EmojiPasteImage { path, destination } => {
+            destination.validate_target()?;
+            let data_url = file_to_data_url(Path::new(&path))?;
+            runtime.block_on(clipboard_ops::paste_content_transiently(
+                core, &core.db, &core.session, data_url, "image".into(), 0, Some(false), destination,
+            ))
+        }
+    };
+    result.map(|()| "已发送表情粘贴按键".into()).map_err(|error| match error {
+        tiez_core::error::AppError::Validation(message) => message,
+        other => other.to_string(),
+    })
 }
 
 pub fn copy_text(runtime: &'static tokio::runtime::Runtime, text: String) -> Result<(), String> {

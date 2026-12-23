@@ -1,5 +1,5 @@
-//! GPUI for the four extension lanes. Clicks only post [`crate::extensions::Request`]
-//! through the panel model. This file does not touch `Core`.
+//! GPUI for the four extension lanes. The model binds paste targets and
+//! posts work to the ops thread. This file does not touch `Core`.
 
 use std::sync::Arc;
 
@@ -7,7 +7,7 @@ use gpui::{div, img, px, AnyElement, Context, SharedString, Window, prelude::*};
 use gpui_component::input::Input;
 use gpui_component::{ActiveTheme, Sizable as _, h_flex, v_flex};
 
-use crate::extensions::{Field, Lane};
+use crate::extensions::{EmojiRequest, Field, Lane};
 use crate::model::PanelModel;
 
 pub fn render_lane(model: &mut PanelModel, window: &mut Window, cx: &mut Context<PanelModel>) -> impl IntoElement {
@@ -257,8 +257,9 @@ fn render_emoji(model: &mut PanelModel, window: &mut Window, cx: &mut Context<Pa
                             .truncate()
                             .hover(|s| s.bg(theme.accent.opacity(0.12)))
                             .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _e, _w, cx| {
-                                this.post_ext(crate::extensions::Request::EmojiPasteImage { path: path_paste.clone() });
-                                cx.notify();
+                                this.paste_emoji(cx, |destination| EmojiRequest::EmojiPasteImage {
+                                    path: path_paste.clone(), destination,
+                                });
                             }))
                             .child(SharedString::from(name)),
                     )
@@ -296,8 +297,9 @@ fn render_emoji(model: &mut PanelModel, window: &mut Window, cx: &mut Context<Pa
                         .text_size(px(16.))
                         .hover(|s| s.bg(theme.accent.opacity(0.15)))
                         .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _e, _w, cx| {
-                            this.post_ext(crate::extensions::Request::EmojiPaste { text: text.clone() });
-                            cx.notify();
+                            this.paste_emoji(cx, |destination| EmojiRequest::EmojiPaste {
+                                text: text.clone(), destination,
+                            });
                         }))
                         .child(SharedString::from(emoji.clone())),
                 );
@@ -305,7 +307,7 @@ fn render_emoji(model: &mut PanelModel, window: &mut Window, cx: &mut Context<Pa
             body = body.child(row);
         }
     }
-    lane_shell("表情", "点击字符会直接粘贴到上一个窗口，与原来的表情面板相同。", model, window, cx, body)
+    lane_shell("表情", "点击时选定目标应用。编辑后会尝试把焦点交回原窗口。", model, window, cx, body)
 }
 
 fn render_ocr(model: &mut PanelModel, window: &mut Window, cx: &mut Context<PanelModel>) -> gpui::Div {
