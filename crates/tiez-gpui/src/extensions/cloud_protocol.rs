@@ -440,11 +440,7 @@ async fn sync_webdav(
     }
 
     if cfg.prefs.emoji {
-        if let Some(op) = emoji_op(core, &cfg.device_id).filter(|op| {
-            if op.content.len() <= super::emoji::MAX_SYNC_PAYLOAD_BYTES { return true; }
-            notes.push("表情同步数据超过接收限额，本轮未上传表情。".into());
-            false
-        }) {
+        if let Some(op) = emoji_op(core, &cfg.device_id)? {
             let published = head.devices.get(&cfg.device_id).map(|d| d.latest_op_seq).unwrap_or(0);
             let next_seq = setting_i64(core, LOCAL_SEQ, 0).max(published).saturating_add(1);
             let hash = op.content_hash;
@@ -1596,17 +1592,17 @@ pub fn record_digest(core: &Core, item: &Item) {
     );
 }
 
-fn emoji_op(core: &Core, device_id: &str) -> Option<Item> {
-    let payload = crate::extensions::emoji::encode_for_sync(core)?;
+fn emoji_op(core: &Core, device_id: &str) -> Result<Option<Item>, String> {
+    let Some(payload) = crate::extensions::emoji::encode_for_sync(core)? else { return Ok(None); };
     if payload.trim().is_empty() || payload == "[]" {
-        return None;
+        return Ok(None);
     }
     let hash = crate::extensions::emoji::payload_hash(&payload);
     if hash == LAST_EMOJI.load(Ordering::SeqCst) {
-        return None;
+        return Ok(None);
     }
     let now = cloud::now_ms();
-    Some(Item {
+    Ok(Some(Item {
         content_type: "emoji_sync".into(),
         content: payload,
         content_hash: hash,
@@ -1624,7 +1620,7 @@ fn emoji_op(core: &Core, device_id: &str) -> Option<Item> {
         tags: Vec::new(),
         use_count: 0,
         pinned_order: 0,
-    })
+    }))
 }
 
 const SYNCABLE_SETTINGS: &[&str] = &[
