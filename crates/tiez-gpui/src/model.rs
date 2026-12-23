@@ -611,7 +611,7 @@ impl PanelModel {
                     || self.pin_drag_source.is_some() || cx.has_active_drag()
                     || !win32::outside::external(win32::HWND(self.shared.hwnd() as *mut _), x, y)
                     || self.desktop.hit_tray(x, y) { return; }
-                self.last_outside = Some(std::time::Instant::now());
+                self.last_outside = win32::outside::taskbar_at(x, y).then(std::time::Instant::now);
                 self.hide_without_restore(cx);
             }
             WinEvent::HotkeyToggle => {
