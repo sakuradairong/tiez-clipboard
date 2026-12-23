@@ -14,7 +14,7 @@ use crate::UiMsg;
 pub struct HostShared {
     pub hwnd: AtomicUsize,
     pub focused: AtomicBool,
-    /// Pinned mode == `WS_EX_NOACTIVATE` summon mode.
+    /// Pinning controls dismissal. Both modes initially summon without activation.
     pub pinned: AtomicBool,
 }
 

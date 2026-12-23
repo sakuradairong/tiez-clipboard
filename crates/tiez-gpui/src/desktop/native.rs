@@ -244,7 +244,7 @@ impl State {
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         data.hIcon = self.icon;
         data.uCallbackMessage = CALLBACK;
-        copy_wide(&mut data.szTip, "TieZ · 左键显示，右键菜单");
+        copy_wide(&mut data.szTip, "TieZ · 左键切换显隐，右键菜单");
         if !Shell_NotifyIconW(if self.added { NIM_MODIFY } else { NIM_ADD }, &data).as_bool() {
             if self.added { let _ = Shell_NotifyIconW(NIM_DELETE, &data); }
             self.added = false;

@@ -216,6 +216,7 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
             }
         }
         UiEvent::OpenSettings => {
+            if !model.visible { model.show_panel(window, cx); }
             model.desktop.open = false;
             model.on_open_settings(&crate::model::OpenSettingsAct, window, cx);
         }
