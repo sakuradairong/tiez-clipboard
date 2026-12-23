@@ -221,12 +221,15 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
             model.on_open_settings(&crate::model::OpenSettingsAct, window, cx);
         }
         UiEvent::OpenExtension(lane) => {
+            if lane == crate::extensions::Lane::Emoji && !model.extensions.emoji_enabled { return; }
+            if model.settings_open && model.extensions.lane == Some(lane) { model.extensions.close(); }
             model.extensions_from_settings = model.settings_open;
             model.settings_open = false;
             model.desktop.open = false;
             model.toggle_lane(lane, cx);
         }
         UiEvent::OpenDesktopSettings => {
+            model.release_gallery(cx);
             model.desktop.open = true;
             cx.notify();
         }
@@ -279,6 +282,7 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
                 if !model.desktop.updater.enabled {
                     model.desktop.status = "更新服务未启用；需由维护者配置本 GPUI 发行版的更新源".into();
                     model.show_panel(window, cx);
+                    model.release_gallery(cx);
                     model.desktop.open = true;
                 } else {
                     model.desktop.checking = true;
@@ -310,6 +314,7 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
                 Err(e) => format!("检查更新失败: {e}"),
             };
             model.show_panel(window, cx);
+            model.release_gallery(cx);
             model.desktop.open = true;
         }
         UiEvent::DownloadUpdate => {
@@ -440,6 +445,7 @@ fn begin_shutdown(model: &mut PanelModel, install: bool, window: &mut Window, cx
     let deadline = std::time::Instant::now() + crate::extensions::shutdown::EXIT_DRAIN_TIMEOUT;
     model.desktop.quitting = true;
     model.set_aux_quitting(true, cx);
+    model.release_gallery(cx);
     model.desktop.open = true;
     model.desktop.waiting_writes = true;
     model.desktop.install_after_drain = install;
