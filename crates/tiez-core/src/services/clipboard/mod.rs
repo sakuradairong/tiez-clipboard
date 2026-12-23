@@ -522,7 +522,10 @@ fn probe_rich_text_payload(
             if !still_current() { return None; }
             let plain_text = latest_text
                 .as_deref()
-                .map(|text| derive_rich_text_content(text, Some(&html)))
+                .map(|text| {
+                    let recovered = recover_capture_text_with_html(text, &html);
+                    derive_rich_text_content(recovered.as_deref().unwrap_or(text), Some(&html))
+                })
                 .unwrap_or_else(|| derive_rich_text_content("", Some(&html)));
             let normalized_text = if plain_text.trim().is_empty() {
                 latest_text
@@ -841,7 +844,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
             Ok(text) => text,
             Err(()) => {
                 if still_current() {
-                    app.host.publish(crate::Event::CaptureStatus(Some("无法安全读取剪贴板文本，内容可能过大或正被占用。".into())));
+                    app.host.publish(crate::Event::CaptureStatus(Some("无法读取剪贴板文本，数据格式无效、内容过大或剪贴板正被占用。".into())));
                 }
                 return;
             }
