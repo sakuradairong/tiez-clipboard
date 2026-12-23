@@ -52,10 +52,14 @@ fn default_true() -> bool {
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum ExportOrigin { Local, Synchronized, Unknown }
 
-pub fn export_origin(source: &str, process: Option<&str>, kind: &str, external: bool, content: &str) -> ExportOrigin {
+pub fn export_origin(
+    source: &str, process: Option<&str>, kind: &str, external: bool,
+    content: &str, preview: &str, html: Option<&str>,
+) -> ExportOrigin {
     use ExportOrigin::*;
+    if reserved_payload(content, preview, html) { return Unknown; }
     if is_sync_source(source) {
-        if process.is_some() { return Unknown; }
+        if process.is_some() || !sync_html_matches(kind, html) { return Unknown; }
         return match (source, kind, external) {
             (CLOUD_MANAGED_IMAGE_SOURCE, "image", true) if !content.starts_with("data:") => Synchronized,
             (CLOUD_SYNC_SOURCE, "image", false) if content.starts_with("data:image/") => Synchronized,
@@ -78,6 +82,10 @@ pub fn export_origin(source: &str, process: Option<&str>, kind: &str, external: 
         ("text" | "code" | "rich_text" | "html" | "url" | "link", false) => Local,
         _ => Unknown,
     }
+}
+
+pub fn sync_html_matches(kind: &str, html: Option<&str>) -> bool {
+    kind == "rich_text" || html.is_none_or(str::is_empty)
 }
 
 pub fn reserved_payload(content: &str, preview: &str, html: Option<&str>) -> bool {
