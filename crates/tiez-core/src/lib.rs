@@ -11,7 +11,7 @@ mod managed_file;
 #[cfg(windows)]
 mod default_open;
 mod panel;
-pub use panel::DetailSnapshot;
+pub use panel::EntrySnapshot;
 mod shutdown;
 pub mod relocate;
 pub mod services;

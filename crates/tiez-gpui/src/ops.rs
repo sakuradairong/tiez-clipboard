@@ -29,14 +29,14 @@ pub enum OpRequest {
     Search { term: String, limit: i32, tag_only: bool, epoch: u64 },
     TagItems { tag: String, epoch: u64 },
     Content { id: i64 },
-    Detail { id: i64, token: u64 },
+    OpenDefault { id: i64, epoch: u32, active: bool },
     Pin { id: i64, pinned: bool },
     LoadTagEdit { id: i64, token: u64 },
     SetTags { token: u64, id: i64, expected: tiez_core::services::entries::EntryTagRevision, tags: Vec<String> },
     ReorderPins { orders: Vec<(i64, i64)> },
     Delete { id: i64 },
     LoadDelete { id: i64, token: u64 },
-    DeleteConfirmed { expected: std::sync::Arc<tiez_core::DetailSnapshot> },
+    DeleteConfirmed { expected: std::sync::Arc<tiez_core::EntrySnapshot> },
     ClearHistory,
     CardThumbnail(crate::thumbnails::DiskRequest),
     /// `get_all_tags_info` + `TagRepository::get_colors` in one reply.
@@ -53,7 +53,7 @@ pub enum OpRequest {
     InjectEntry { data: ClipboardData, source: String },
     /// Resolve and paste the full stored entry to the captured external target.
     /// Must run on the Tokio runtime (core sleeps with tokio::time).
-    PasteEntry { entry_id: i64, rich: bool, expected: Option<tiez_core::DetailSnapshot>, destination: tiez_core::services::clipboard_ops::PanelPaste },
+    PasteEntry { entry_id: i64, rich: bool, destination: tiez_core::services::clipboard_ops::PanelPaste },
     PasteEmoji(crate::extensions::EmojiRequest),
     LoadGlobalTagEdit { name: String, deleting: bool, token: u64 },
     ManageTag { token: u64, expected: Option<tiez_core::services::history::GlobalTagEdit>, name: String },
@@ -89,13 +89,13 @@ pub enum OpReply {
     },
     TagItemsDone { tag: String, entries: Vec<ClipboardEntry>, epoch: u64, error: Option<String> },
     ContentDone { id: i64, text: String, error: Option<String> },
-    DetailDone { token: u64, entry: Result<tiez_core::DetailSnapshot, String> },
+    Opened { epoch: u32, active: bool, result: Result<(), String> },
     PinDone { old_id: i64, new_id: i64, pinned: bool, session_conflict: bool, error: Option<String> },
     TagEditLoaded { token: u64, expected: Result<tiez_core::services::entries::EntryTagRevision, String> },
     GlobalTagEditLoaded { token: u64, deleting: bool, expected: Result<tiez_core::services::history::GlobalTagEdit, String> },
     TagsDone { token: u64, old_id: i64, new_id: i64, tags: Vec<String>, session_conflict: bool, error: Option<String> },
     ReorderDone { error: Option<String> },
-    DeleteLoaded { token: u64, entry: Result<tiez_core::DetailSnapshot, String> },
+    DeleteLoaded { token: u64, entry: Result<tiez_core::EntrySnapshot, String> },
     Deleted { id: i64, error: Option<String> },
     Cleared { error: Option<String> },
     TagsInfoDone {
@@ -310,8 +310,9 @@ fn handle(
             Ok(text) => OpReply::ContentDone { id, text, error: None },
             Err(e) => OpReply::ContentDone { id, text: String::new(), error: Some(e.to_string()) },
         },
-        OpRequest::Detail { id, token } => OpReply::DetailDone {
-            token, entry: core.entry_snapshot(id).map_err(|err| err.to_string()),
+        OpRequest::OpenDefault { id, epoch, active } => OpReply::Opened {
+            epoch, active, result: core.open_with_default(id, crate::win32::open_default)
+                .map_err(|error| error.to_string()),
         },
         OpRequest::Pin { id, pinned } => match core.pin_with_result(id, pinned) {
             Ok(result) => OpReply::PinDone { old_id: id, new_id: result.id, pinned, session_conflict: result.session_conflict, error: None },
@@ -329,7 +330,7 @@ fn handle(
             Err(e) => OpReply::ReorderDone { error: Some(e.to_string()) },
         },
         OpRequest::LoadDelete { id, token } => OpReply::DeleteLoaded {
-            token, entry: core.delete_snapshot(id).map_err(|err| err.to_string()),
+            token, entry: core.entry_snapshot(id).map_err(|err| err.to_string()),
         },
         OpRequest::DeleteConfirmed { expected } => OpReply::Deleted {
             id: expected.entry.id, error: core.delete_confirmed(&expected).err().map(|err| err.to_string()),
@@ -389,8 +390,8 @@ fn handle(
             tiez_core::services::clipboard::process_new_entry(core, data, Some(source), None);
             OpReply::Injected { kind, error: None }
         }
-        OpRequest::PasteEntry { entry_id, rich, expected, destination } => {
-            let result = runtime.block_on(core.paste_panel_entry(entry_id, rich, destination, expected));
+        OpRequest::PasteEntry { entry_id, rich, destination } => {
+            let result = runtime.block_on(core.paste_panel_entry(entry_id, rich, destination));
             let result = result.map(|()| if rich {
                 format!("已发送富文本粘贴按键，条目 #{entry_id}")
             } else {

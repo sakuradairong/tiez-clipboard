@@ -423,6 +423,25 @@ pub fn window_dpi_scale(hwnd: HWND) -> f32 {
     (unsafe { GetDpiForWindow(hwnd) }).max(96) as f32 / 96.
 }
 
+/// Shell associations are invoked exclusively by the ops worker.
+pub fn open_default(target: &std::ffi::OsStr) -> tiez_core::error::AppResult<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use tiez_core::error::AppError;
+    use windows::Win32::UI::{Shell::ShellExecuteW, WindowsAndMessaging::SW_SHOWNORMAL};
+    let mut wide: Vec<_> = target.encode_wide().collect();
+    if wide.is_empty() || wide.contains(&0) {
+        return Err(AppError::Validation("打开目标为空或含空字符。".into()));
+    }
+    wide.push(0);
+    let result = unsafe {
+        ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), None, None, SW_SHOWNORMAL)
+    };
+    if result.0 as isize <= 32 {
+        return Err(AppError::IO("系统无法打开，请检查文件权限及默认程序关联。".into()));
+    }
+    Ok(())
+}
+
 pub fn hide_panel_window(hwnd: HWND) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);

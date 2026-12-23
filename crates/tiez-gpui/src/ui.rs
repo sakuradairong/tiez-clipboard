@@ -1,5 +1,5 @@
 //! Panel UI: search bar, category/tag filter bar, virtual list, cards with
-//! quick actions, overlays (detail / tag editor / clear confirm), footer.
+//! quick actions, overlays (tag editor / clear confirm), footer.
 //! TieZ-like dark/light look built on gpui-component theme tokens.
 
 
@@ -46,7 +46,7 @@ pub fn render_panel(
         .on_action(cx.listener(PanelModel::on_tag_editor))
         .on_action(cx.listener(PanelModel::on_move_pinned_up))
         .on_action(cx.listener(PanelModel::on_move_pinned_down))
-        .on_action(cx.listener(PanelModel::on_open_detail))
+        .on_action(cx.listener(PanelModel::on_open_default))
         .on_action(cx.listener(PanelModel::on_request_clear_history))
         )
         )
@@ -95,7 +95,7 @@ pub fn render_panel(
             root.child(div().px_2().py_1().text_size(px(11.)).child(SharedString::from(message)))
         })
         .child(render_menu(model, cx))
-        .child(render_overlay(model, window, cx))
+        .child(render_overlay(model, cx))
         .child(crate::desktop::render(model, cx)))
 }
 
@@ -407,6 +407,10 @@ fn render_card(model: &mut PanelModel, row: usize, window: &Window, cx: &mut Con
     div().id(SharedString::from(format!("card-row-{id}"))).group("card")
         .w_full().h(px(layout.height)).pb_1().relative()
         .track_focus(model.row_focus.get(&id).expect("virtual row focus"))
+        .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |m, _, _, cx| {
+            cx.stop_propagation();
+            m.open_entry_menu(id, cx);
+        }))
         .when(pinned, |card| card
             .on_drop(cx.listener(move |m, drag: &PinnedDrag, window, cx| {
                 let current_row = m.row_for_entry(id);
@@ -428,7 +432,7 @@ fn render_card(model: &mut PanelModel, row: usize, window: &Window, cx: &mut Con
                 .child(gpui::svg().path(type_icon(&entry.content_type)).size(px(14.)).text_color(theme.muted_foreground))
                 .child(div().flex_1().min_w_0())
                 .when(matches!(entry.content_type.as_str(), "text" | "rich_text"), |row| row.child(card_button("act-plain", "copy", "纯文本粘贴 · Shift+Enter", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.paste_selected(false, w, cx); } }))))
-                .child(card_button("act-detail", "detail", "查看详情 · Alt+D", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.on_open_detail(&crate::model::OpenDetailAct, w, cx); } })))
+                .child(card_button("act-open", "external-link", "使用默认程序打开 · Alt+D", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.on_open_default(&crate::model::OpenDefaultAct, w, cx); } })))
                 .child(card_button("act-pin", "pin", "置顶 / 取消置顶 · Alt+P", if pinned { theme.accent } else { theme.muted_foreground }, cx.listener(move |m, _, w, cx| {
                     if m.select_entry(id) { m.on_pin_selected(&crate::model::PinSelectedAct, w, cx); }
                 })))
@@ -496,11 +500,11 @@ fn render_menu(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEleme
         }
         menu = menu.child(menu_item("tool-ocr", "识别所选图片", theme.accent, cx.listener(|m, _, _, cx| { m.tools_open = false; m.recognize_selected(cx); })));
     } else if let Some(target) = model.action_menu.filter(|target| model.target_is_current(*target)) {
-        menu = menu.child(menu_item("menu-detail", "查看详情             Alt+D", theme.accent, cx.listener(move |m, _, _, cx| {
-                if m.take_menu_target(target) { m.open_detail_for(target, cx); } cx.notify();
+        menu = menu.child(menu_item("menu-open", "使用默认程序打开    Alt+D", theme.accent, cx.listener(move |m, _, _, cx| {
+                if m.take_menu_target(target) { m.open_default_for(target, cx); } cx.notify();
             })))
             .child(menu_item("menu-plain", "纯文本粘贴    Shift+Enter", theme.accent, cx.listener(move |m, _, _, cx| {
-                if m.take_menu_target(target) { m.paste_target_entry(target, false, None, cx); } cx.notify();
+                if m.take_menu_target(target) { m.paste_target_entry(target, false, cx); } cx.notify();
             })))
             .child(menu_item("menu-tag", "管理标签             Alt+G", theme.accent, cx.listener(move |m, _, w, cx| {
                 if m.take_menu_target(target) { m.open_tag_editor_for(target, w, cx); } cx.notify();
@@ -559,10 +563,9 @@ fn render_footer(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
 // Overlays
 // ---------------------------------------------------------------------------
 
-fn render_overlay(model: &mut PanelModel, window: &Window, cx: &mut Context<PanelModel>) -> AnyElement {
+fn render_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElement {
     match &model.overlay {
         Overlay::None => div().into_any_element(),
-        Overlay::Detail { .. } => render_detail_overlay(model, window, cx).into_any_element(),
         Overlay::TagEditorLoading { .. } => overlay_backdrop(cx).p_3().child("正在读取标签…").into_any_element(),
         Overlay::TagEditor { .. } => render_tag_editor_overlay(model, cx).into_any_element(),
         Overlay::ConfirmClear => render_confirm_clear_overlay(model, cx).into_any_element(),
@@ -643,107 +646,6 @@ fn render_tag_manager(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> A
         items = items.child(row);
     }
     root.child(items).into_any_element()
-}
-
-fn render_detail_overlay(model: &mut PanelModel, window: &Window, cx: &mut Context<PanelModel>) -> AnyElement {
-    let theme = cx.theme().clone();
-    let Overlay::Detail { loading, text, snapshot, .. } = &model.overlay else {
-        return div().into_any_element();
-    };
-    let loading = *loading;
-    let text = SharedString::from(text.clone());
-    let snapshot = snapshot.clone();
-    let entry = snapshot.as_ref().map(|snapshot| &snapshot.entry);
-    let is_image = entry.as_ref().is_some_and(|e| e.content_type == "image");
-    let image_thumb = if is_image {
-        model.detail_thumbnail(window, cx)
-    } else {
-        None
-    };
-
-    let header = h_flex()
-        .px_3()
-        .py_2()
-        .gap_2()
-        .justify_between()
-        .border_b_1()
-        .border_color(theme.border)
-        .child(div().id("detail-drag-title").flex_1().min_w_0()
-            .window_control_area(gpui::WindowControlArea::Drag).truncate().child(SharedString::from(match &entry {
-            Some(e) => format!("详情 · {} · {} · 使用 {} 次", type_name(&e.content_type), e.source_app, e.use_count),
-            None => "详情".to_string(),
-        })))
-        .child(
-            div()
-                .id("detail-close")
-                .cursor_pointer()
-                .px_2()
-                .rounded(px(6.))
-                .text_size(px(11.))
-                .hover(|s| s.bg(theme.accent.opacity(0.15)))
-                .on_mouse_down(gpui::MouseButton::Left, cx.listener(|m, _, _, cx| { m.overlay = Overlay::None; cx.notify(); }))
-                .child("返回 (Esc)"),
-        );
-
-    let mut body = v_flex().flex_1().min_h_0().px_3().py_2().gap_2();
-    if is_image {
-        match image_thumb.clone().flatten() {
-            Some(thumb) => {
-                body = body.child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .overflow_hidden()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .child(img(thumb).max_size_full().object_fit(gpui::ObjectFit::Contain)),
-                );
-            }
-            None => {
-                body = body.child(
-                    div()
-                        .flex_1()
-                        .min_h_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_color(theme.muted_foreground)
-                        .child(if image_thumb.is_some() { "无法读取图片" } else { "解码图片中…" }),
-                );
-            }
-        }
-    } else if loading {
-        body = body.child(div().text_color(theme.muted_foreground).child("读取全文中…"));
-    } else {
-        body = body.child(
-            div()
-                .id("detail-text")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .text_size(px(12.))
-                .line_height(relative(1.5))
-                .text_color(theme.foreground)
-                .child(text),
-        );
-    }
-    if let Some(e) = &entry {
-        if e.content_type == "rich_text" {
-            body = body.child(
-                div()
-                    .text_size(px(10.))
-                    .text_color(theme.accent)
-                    .child("富文本条目：粘贴时保留 HTML 格式"),
-            );
-        }
-    }
-
-    overlay_backdrop(cx)
-        .id("overlay-detail")
-        .child(header)
-        .child(body)
-        .into_any_element()
 }
 
 fn render_tag_editor_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElement {
@@ -1037,7 +939,7 @@ pub struct UiAssets;
 impl gpui::AssetSource for UiAssets {
     fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
         let bytes: &[u8] = match path {
-            "ui/detail.svg" => include_bytes!("../../../assets/ui/detail.svg"),
+            "ui/external-link.svg" => include_bytes!("../../../assets/ui/external-link.svg"),
             "ui/trash.svg" => include_bytes!("../../../assets/ui/trash.svg"),
             "ui/tag.svg" => include_bytes!("../../../assets/ui/tag.svg"),
             "ui/smile.svg" => include_bytes!("../../../assets/ui/smile.svg"),

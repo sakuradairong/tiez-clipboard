@@ -20,46 +20,6 @@ pub(crate) struct Key {
     pub(crate) external: bool,
 }
 
-#[derive(Debug, Default)]
-pub enum DetailImage {
-    #[default]
-    Idle,
-    Pending { _job: DetailJob },
-    Ready(Option<Arc<RenderImage>>),
-}
-
-#[derive(Debug, Default)]
-pub struct DetailJob {
-    pub(crate) cancelled: Arc<AtomicBool>,
-}
-
-impl Drop for DetailJob {
-    fn drop(&mut self) {
-        self.cancelled.store(true, Ordering::Release);
-    }
-}
-
-pub(crate) fn decode_detail(
-    snapshot: &tiez_core::DetailSnapshot, (width, height): (u32, u32), cancelled: &AtomicBool,
-) -> Option<Arc<RenderImage>> {
-    let bounds = Some((width.clamp(1, 4096), height.clamp(1, 4096)));
-    if let Some(file) = snapshot.open_image().ok()? {
-        if file.metadata().ok()?.len() > tiez_core::database::MAX_ENCODED_IMAGE_BYTES as u64 {
-            return None;
-        }
-        return decode_file_with_cancel(file, bounds, cancelled);
-    }
-    let (header, payload) = snapshot.entry.content.split_once(',')?;
-    if !header.starts_with("data:image/") || !header.ends_with(";base64")
-        || payload.len() > tiez_core::database::MAX_ENCODED_IMAGE_BYTES.div_ceil(3) * 4
-    {
-        return None;
-    }
-    let bytes = base64::Engine::decode(&base64::engine::general_purpose::STANDARD, payload).ok()?;
-    if bytes.len() > tiez_core::database::MAX_ENCODED_IMAGE_BYTES { return None; }
-    decode_reader(std::io::Cursor::new(bytes), bounds, cancelled)
-}
-
 struct Entry {
     key: Key,
     image: Option<Arc<RenderImage>>,
@@ -69,16 +29,16 @@ struct Entry {
 
 #[derive(Default)]
 pub(crate) struct Cache {
-    entries: HashMap<(i64, bool), Entry>,
+    entries: HashMap<i64, Entry>,
     // A cancelled slot still counts against the cap until its decoder returns.
-    pending: HashMap<(i64, bool), (Key, Arc<AtomicBool>)>,
+    pending: HashMap<i64, (Key, Arc<AtomicBool>)>,
     bytes: usize,
     clock: u64,
 }
 
 impl Cache {
     /// A cached failure suppresses repeated file opens during paint.
-    pub(crate) fn get(&mut self, id: (i64, bool), path: &str, width: u32, height: u32)
+    pub(crate) fn get(&mut self, id: i64, path: &str, width: u32, height: u32)
         -> Option<Option<Arc<RenderImage>>>
     {
         let entry = self.entries.get_mut(&id).filter(|row|
@@ -88,7 +48,7 @@ impl Cache {
         Some(entry.image.clone())
     }
 
-    pub(crate) fn begin(&mut self, id: (i64, bool), key: &Key) -> Option<Arc<AtomicBool>> {
+    pub(crate) fn begin(&mut self, id: i64, key: &Key) -> Option<Arc<AtomicBool>> {
         if let Some((running, cancelled)) = self.pending.get(&id) {
             if running != key {
                 cancelled.store(true, Ordering::Release);
@@ -103,7 +63,7 @@ impl Cache {
         Some(cancelled)
     }
 
-    pub(crate) fn finish(&mut self, id: (i64, bool), image: Option<Arc<RenderImage>>, cx: &mut App) {
+    pub(crate) fn finish(&mut self, id: i64, image: Option<Arc<RenderImage>>, cx: &mut App) {
         let Some((key, cancelled)) = self.pending.remove(&id) else { return };
         if cancelled.load(Ordering::Acquire) { return; }
         let bytes = image.as_ref().map_or(0, |image| {
@@ -123,7 +83,7 @@ impl Cache {
         }
     }
 
-    fn remove(&mut self, id: (i64, bool), cx: &mut App) {
+    fn remove(&mut self, id: i64, cx: &mut App) {
         if let Some(entry) = self.entries.remove(&id) {
             self.bytes -= entry.bytes;
             if let Some(image) = entry.image { cx.drop_image(image, None); }
@@ -131,11 +91,8 @@ impl Cache {
     }
 
     pub(crate) fn invalidate(&mut self, id: i64, path: Option<&str>, cx: &mut App) {
-        for purpose in [false, true] {
-            let key = (id, purpose);
-            self.remove(key, cx);
-            if let Some((_, cancelled)) = self.pending.get(&key) { cancelled.store(true, Ordering::Release); }
-        }
+        self.remove(id, cx);
+        if let Some((_, cancelled)) = self.pending.get(&id) { cancelled.store(true, Ordering::Release); }
         if let Some(path) = path {
             let aliases: Vec<_> = self.entries.iter().filter_map(|(id, item)|
                 (item.key.path == path).then_some(*id)).collect();
@@ -168,7 +125,7 @@ impl Cache {
         !self.pending.is_empty()
     }
 
-    pub(crate) fn cancel_outside(&self, visible: impl Fn((i64, bool)) -> bool) {
+    pub(crate) fn cancel_outside(&self, visible: impl Fn(i64) -> bool) {
         for (&id, (_, cancelled)) in &self.pending {
             if !visible(id) { cancelled.store(true, Ordering::Release); }
         }
