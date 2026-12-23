@@ -81,7 +81,7 @@ pub fn render_panel(
         })
         .child(render_header(model, cx))
         .when(model.settings_open, |root| root.when_some(model.settings_page.clone(), |root, page| root.child(page)))
-        .when(!model.settings_open, |root| root
+        .when(!model.settings_open && !model.desktop.open, |root| root
             .when(model.extensions.lane.is_none(), |root| root
                 .child(render_search_bar(model, cx))
                 .child(render_category_bar(model, cx))
@@ -131,7 +131,7 @@ fn render_header(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
         .when(!settings_open && !subpage, |row| row
             .child(icon_button("clear-history", "trash", "清空历史（保留置顶与标签） · Ctrl+Shift+Del", muted, cx.listener(|m, _, w, cx| m.on_request_clear_history(&crate::model::RequestClearHistoryAct, w, cx))))
             .child(icon_button("tags", "tag", "标签管理", muted, cx.listener(|m, _, w, cx| m.open_tag_manager(w, cx))))
-            .child(icon_button("emoji", "smile", "表情包", muted, cx.listener(|m, _, _, cx| { m.extensions_from_settings = false; m.toggle_lane(crate::extensions::Lane::Emoji, cx); })))
+            .when(model.extensions.emoji_enabled, |row| row.child(icon_button("emoji", "smile", "表情包", muted, cx.listener(|m, _, _, cx| { m.extensions_from_settings = false; m.toggle_lane(crate::extensions::Lane::Emoji, cx); }))))
             .child(icon_button("settings", "settings", "设置 · Alt+S", muted, cx.listener(|m, _, w, cx| m.on_open_settings(&crate::model::OpenSettingsAct, w, cx)))))
         .when(!settings_open && model.extensions.transfer_enabled
             && model.extensions.lane == Some(crate::extensions::Lane::Emoji), |row| row
@@ -500,6 +500,7 @@ fn render_menu(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEleme
             .child(menu_item("tool-desktop", "桌面、托盘与更新", theme.accent, cx.listener(|m, _, w, cx| { m.tools_open = false; crate::desktop::dispatch(m, crate::desktop::UiEvent::OpenDesktopSettings, w, cx); })))
             .child(menu_item("tool-clear", "清空历史…", theme.accent, cx.listener(|m, _, w, cx| { m.tools_open = false; m.on_request_clear_history(&crate::model::RequestClearHistoryAct, w, cx); })));
         for (id, title, lane) in [("tool-cloud", "云端同步", crate::extensions::Lane::Cloud), ("tool-transfer", "局域网传输", crate::extensions::Lane::Transfer), ("tool-emoji", "表情包", crate::extensions::Lane::Emoji)] {
+            if lane == crate::extensions::Lane::Emoji && !model.extensions.emoji_enabled { continue; }
             menu = menu.child(menu_item(id, title, theme.accent, cx.listener(move |m, _, _, cx| { m.tools_open = false; m.extensions_from_settings = false; m.toggle_lane(lane, cx); })));
         }
         menu = menu.child(menu_item("tool-ocr", "识别所选图片", theme.accent, cx.listener(|m, _, _, cx| { m.tools_open = false; m.recognize_selected(cx); })));
@@ -523,7 +524,7 @@ fn render_menu(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEleme
             .child(menu_item("menu-down", "置顶条目下移      Alt+↓", theme.accent, cx.listener(move |m, _, _, cx| {
                 if m.take_menu_target(target) { m.move_pinned_entry(target.id, false, cx); } cx.notify();
             })))
-            .when(model.entries.iter().any(|e| e.id == target.id && e.content_type == "image"), |menu| {
+            .when(model.extensions.emoji_enabled && model.entries.iter().any(|e| e.id == target.id && e.content_type == "image"), |menu| {
                 menu.child(menu_item("menu-collect", "收藏为表情", theme.accent, cx.listener(move |m, _, _, cx| {
                     if m.take_menu_target(target) {
                         m.post_ext(crate::extensions::Request::EmojiCollect { id: target.id });

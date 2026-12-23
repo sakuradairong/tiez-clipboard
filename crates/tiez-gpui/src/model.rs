@@ -664,7 +664,7 @@ impl PanelModel {
                 // Core-initiated hide (paste flow): mirror the state so the
                 // next hotkey toggle shows instead of hides.
                 self.panel_epoch = win32::outside::watch(false);
-                self.extensions.previews.clear(cx);
+                self.release_gallery(cx);
                 self.visible = false;
                 self.editing_target = None;
                 self.editing_panel = false;
@@ -1463,6 +1463,13 @@ impl PanelModel {
                 self.desktop.apply_settings(&map);
                 self.apply_settings_snapshot(&map, window, cx);
                 self.extensions.ingest(&map);
+                if !self.extensions.emoji_enabled {
+                    self.transfer_from_emoji = false;
+                    if self.extensions.lane == Some(crate::extensions::Lane::Emoji) {
+                        self.release_gallery(cx);
+                        self.extensions.close();
+                    }
+                }
                 if transfer_was_enabled && !self.extensions.transfer_enabled && self.extensions.booted {
                     crate::extensions::queue_pulse(&self.ops_tx);
                 }
@@ -1473,7 +1480,7 @@ impl PanelModel {
                 cx.notify();
             }
             OpReply::Ext(reply) => {
-                if reply.favorites.is_some() { self.extensions.previews.clear(cx); }
+                if reply.favorites.is_some() { self.release_gallery(cx); }
                 let refresh = reply.refresh_settings;
                 let (hint, reload) = self.extensions.apply(reply);
                 if let Some(hint) = hint {
@@ -1873,7 +1880,7 @@ impl PanelModel {
             return;
         }
         if self.extensions.lane.is_some() {
-            self.extensions.previews.clear(cx);
+            self.release_gallery(cx);
             self.extensions.close();
             self.settings_open = self.extensions_from_settings;
             self.extensions_from_settings = false;
@@ -1931,6 +1938,7 @@ impl PanelModel {
             };
             self.settings_page = Some(cx.new(|cx| settings::SettingsModel::new(window, cx, config)));
         }
+        self.release_gallery(cx);
         self.settings_open = true;
         cx.notify();
     }
@@ -2283,14 +2291,19 @@ impl PanelModel {
         cx.notify();
     }
 
+    pub(crate) fn release_gallery(&mut self, cx: &mut Context<Self>) {
+        self.extensions.previews.clear(cx);
+        self.extensions.remove_target = None;
+    }
+
     pub fn toggle_lane(&mut self, lane: crate::extensions::Lane, cx: &mut Context<Self>) {
         if self.desktop.quitting || self.desktop.open { return; }
         self.hover_preview_ended(cx);
         self.transfer_from_emoji = self.extensions.lane == Some(crate::extensions::Lane::Emoji)
             && lane == crate::extensions::Lane::Transfer;
-        if self.transfer_from_emoji { self.extensions.previews.clear(cx); }
+        if lane == crate::extensions::Lane::Emoji && !self.extensions.emoji_enabled { return; }
+        self.release_gallery(cx);
         if self.extensions.lane == Some(lane) {
-            self.extensions.previews.clear(cx);
             self.extensions.close();
         } else {
             self.extensions.open(lane);
@@ -2346,7 +2359,7 @@ impl PanelModel {
         if tab == "favorites" {
             self.post_ext(crate::extensions::Request::EmojiRefresh);
         } else {
-            self.extensions.previews.clear(cx);
+            self.release_gallery(cx);
         }
         self.post_ext(crate::extensions::Request::Save {
             key: crate::extensions::emoji_tab_key().into(),
@@ -2455,6 +2468,7 @@ impl PanelModel {
         self.extensions.ocr.loading = true;
         self.extensions.ocr.entry_id = id;
         self.extensions.ocr.error = None;
+        self.release_gallery(cx);
         self.extensions.lane = Some(crate::extensions::Lane::Ocr);
         self.overlay = Overlay::None;
         self.post_ext(crate::extensions::Request::Ocr { id, force });
@@ -2588,7 +2602,7 @@ impl PanelModel {
             win32::hide_panel_window(win32::HWND(hwnd as *mut _));
         }
         self.thumbnails.cancel_outside(|_| false);
-        self.extensions.previews.clear(cx);
+        self.release_gallery(cx);
         self.hover_preview_ended(cx);
         cx.notify();
     }
@@ -2759,7 +2773,7 @@ impl PanelModel {
         if quitting {
             self.panel_epoch = win32::outside::watch(false);
             self.thumbnails.cancel_outside(|_| false);
-            self.extensions.previews.clear(cx);
+            self.release_gallery(cx);
             self.hover_preview_ended(cx);
             self.settings_open = false;
             self.tools_open = false;

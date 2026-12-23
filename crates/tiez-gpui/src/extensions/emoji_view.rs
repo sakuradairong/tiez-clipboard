@@ -396,7 +396,7 @@ fn add_button(side: f32, c: Colors, cx: &mut Context<PanelModel>) -> AnyElement 
                 let result = rx.await;
                 let _ = this.update(cx, |m, cx| {
                     m.picking_images = false;
-                    if m.desktop.quitting
+                    if m.desktop.quitting || m.settings_open || m.desktop.open || !m.extensions.emoji_enabled
                         || epoch != m.panel_epoch
                         || !m.visible
                         || m.extensions.lane != Some(Lane::Emoji)
@@ -548,7 +548,7 @@ fn thumbnail(
     if let Some(image) = model.extensions.previews.get(id, path, SIZE, SIZE) {
         return Some(image);
     }
-    if !model.visible || model.desktop.quitting {
+    if !model.visible || model.desktop.quitting || model.settings_open || model.desktop.open {
         return None;
     }
     let key = thumbnails::Key {

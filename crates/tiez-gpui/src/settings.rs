@@ -270,7 +270,7 @@ impl SettingsModel {
     }
 
     fn val_bool(&self, key: &str) -> bool {
-        self.val(key) == "true"
+        if key == "app.emoji_panel_enabled" { self.val(key) != "false" } else { self.val(key) == "true" }
     }
 
     fn val_i32(&self, key: &str, fallback: i32) -> i32 {
@@ -750,7 +750,8 @@ impl Render for SettingsModel {
             root = root.child(section_title("高级设置"))
                 .child(self.render_toggle_row("app.privacy_protection", "采集时保护敏感内容，超出检查范围的文本仅保留在本次会话", self.val_bool("app.privacy_protection"), cx))
                 .child(div().text_size(px(12.)).child("沿用 Core 已有隐私采集规则；不会改写已保存的历史。应用独立策略、技术信息记录、自定义正则清洗编辑器尚未迁移，原设置保留。"))
-                .child(self.lane_card("advanced-emoji", "表情与收藏", crate::extensions::Lane::Emoji, cx))
+                .child(self.render_toggle_row("app.emoji_panel_enabled", "启用表情与收藏", self.val_bool("app.emoji_panel_enabled"), cx))
+                .when(self.val_bool("app.emoji_panel_enabled"), |root| root.child(self.lane_card("advanced-emoji", "表情与收藏", crate::extensions::Lane::Emoji, cx)))
                 .child(nav_card("advanced-desktop", "桌面与更新", "", cx.listener(|m, _, _, _| { let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenDesktopSettings)); }), cx))
                 .child(nav_card("advanced-about", "关于与快捷键", "", cx.listener(|m, _, _, cx| { m.section = Some(Section::About); cx.notify(); }), cx));
         }
