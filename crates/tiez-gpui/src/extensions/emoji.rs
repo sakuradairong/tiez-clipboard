@@ -35,16 +35,6 @@ pub fn groups() -> Vec<EmojiGroup> {
         .unwrap_or_default()
 }
 
-// The setting is the enrollment list. Never discover arbitrary files on disk,
-// including abandoned staging files and failed unpublished writes.
-pub fn parse_paths(raw: &str) -> Vec<String> {
-    serde_json::from_str::<Vec<String>>(raw)
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|p| !p.to_ascii_lowercase().ends_with(".pending"))
-        .collect()
-}
-
 fn supported(path: &Path) -> bool {
     path.extension()
         .and_then(|ext| ext.to_str())
@@ -56,6 +46,8 @@ fn supported(path: &Path) -> bool {
         })
 }
 
+// The setting is the enrollment list. Never discover arbitrary files on disk,
+// including abandoned staging files and failed unpublished writes.
 fn registered(core: &Core) -> Result<Vec<String>, String> {
     let settings = tiez_core::services::settings::get_settings(&core.db)
         .map_err(|_| "无法读取表情收藏设置。")?;

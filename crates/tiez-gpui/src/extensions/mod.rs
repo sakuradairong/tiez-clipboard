@@ -292,8 +292,6 @@ impl Hub {
         self.transfer_auto_copy = flag("file_transfer_auto_copy", false);
         self.emoji_enabled = map.get(emoji::ENABLED_KEY).map(|v| v != "false").unwrap_or(true);
         self.emoji_tab = map.get(emoji::TAB_KEY).cloned().unwrap_or_else(|| "emoji".into());
-        let saved = map.get("app.emoji_favorites").cloned().unwrap_or_else(|| "[]".into());
-        self.favorites = emoji::parse_paths(&saved);
         if self.cloud.state == "disabled" && self.cloud_enabled {
             self.cloud.state = "idle".into();
         }

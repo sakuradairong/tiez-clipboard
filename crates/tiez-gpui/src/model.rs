@@ -1486,6 +1486,11 @@ impl PanelModel {
                         self.release_gallery(cx);
                         self.extensions.close();
                     }
+                } else if self.extensions.lane == Some(crate::extensions::Lane::Emoji) {
+                    // Only the ops worker resolves managed aliases. A closed
+                    // gallery refreshes on entry, and EmojiRefresh never
+                    // requests another settings snapshot.
+                    self.post_ext(crate::extensions::Request::EmojiRefresh);
                 }
                 if transfer_was_enabled && !self.extensions.transfer_enabled && self.extensions.booted {
                     crate::extensions::queue_pulse(&self.ops_tx);
@@ -1497,7 +1502,9 @@ impl PanelModel {
                 cx.notify();
             }
             OpReply::Ext(reply) => {
-                if reply.favorites.is_some() { self.release_gallery(cx); }
+                if reply.favorites.as_ref().is_some_and(|paths| paths != &self.extensions.favorites) {
+                    self.release_gallery(cx);
+                }
                 let refresh = reply.refresh_settings;
                 let (hint, reload) = self.extensions.apply(reply);
                 if let Some(hint) = hint {
