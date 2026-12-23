@@ -98,7 +98,7 @@ pub(crate) fn session_snapshot(session: &SessionHistory, id: i64) -> AppResult<d
 pub(crate) fn session_snapshot_for_persistence(session: &SessionHistory, id: i64) -> AppResult<database::ClipboardEntry> {
     let items = session.0.lock().map_err(|err| AppError::Internal(err.to_string()))?;
     if items.is_privacy_pending(id) {
-        return Err(AppError::Validation("该条目未完成隐私检查，仅保留在本次会话，无法置顶或打标签转存。".into()));
+        return Err(AppError::Validation("该条目未完成隐私检查，仅保留在本次会话，无法导出、编辑或转存。".into()));
     }
     items.iter().find(|item| item.id == id).cloned()
         .ok_or_else(|| AppError::Validation("会话条目已移除。".into()))
