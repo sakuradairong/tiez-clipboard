@@ -1747,7 +1747,7 @@ impl PanelModel {
                 Some(target) if win32::panel_is_foreground(win32::HWND(panel as *mut _))
                     && target.restore_from_owned_window(panel) => Ok(target),
                 Some(_) => Err("无法把焦点交回原窗口。请点回目标窗口，再点击条目。"),
-                None => Err("开始编辑前没有可用的目标窗口。请点回目标窗口，再点击条目。"),
+                None => Err("无法确认编辑前的目标窗口。请点回目标窗口，再点击条目。"),
             }
         } else {
             PasteTarget::capture().ok_or("无法找到可粘贴的前台应用。请点回目标窗口，再点击条目。")
