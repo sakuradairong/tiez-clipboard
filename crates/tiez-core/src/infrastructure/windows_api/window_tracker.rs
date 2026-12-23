@@ -1,13 +1,11 @@
 use crate::global_state::LAST_ACTIVE_HWND;
-use std::path::Path;
 use std::sync::{atomic::Ordering, Mutex};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::DataExchange::GetClipboardOwner;
-use windows::Win32::System::ProcessStatus::GetModuleFileNameExW;
 use windows::Win32::System::Threading::{
     GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
-    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
+    PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -188,95 +186,58 @@ fn unknown_app_info() -> ActiveAppInfo {
     }
 }
 
+fn process_image_path(pid: u32) -> Option<String> {
+    unsafe {
+        let process = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        let mut path = [0u16; 1024];
+        let mut len = path.len() as u32;
+        let queried = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32,
+            windows::core::PWSTR(path.as_mut_ptr()), &mut len);
+        let _ = CloseHandle(process);
+        if queried.is_err() || len == 0 || len as usize >= path.len() { return None; }
+        let path = String::from_utf16(&path[..len as usize]).ok()?;
+        let (dir, name) = path.rsplit_once('\\')?;
+        if dir.is_empty() || name.is_empty() || path.contains('\0') { return None; }
+        Some(path)
+    }
+}
+
+// Clipboard owners can be hidden message windows. Source attribution needs
+// a stable process identity, not eligibility to receive simulated input.
 fn resolve_app_info_from_hwnd(hwnd: HWND) -> Option<ActiveAppInfo> {
-    if hwnd.0.is_null() {
+    if hwnd.0.is_null() { return None; }
+    let mut pid = 0;
+    let thread = unsafe { GetWindowThreadProcessId(hwnd, Some(&mut pid)) };
+    if pid == 0 || thread == 0 || pid == unsafe { GetCurrentProcessId() } { return None; }
+    let path = process_image_path(pid)?;
+    let mut current_pid = 0;
+    if unsafe { GetWindowThreadProcessId(hwnd, Some(&mut current_pid)) } != thread || current_pid != pid {
         return None;
     }
-
-    unsafe {
-        let mut process_id = 0u32;
-        GetWindowThreadProcessId(hwnd, Some(&mut process_id));
-        if process_id == 0 {
-            return None;
-        }
-
-        let process_handle = OpenProcess(
-            PROCESS_QUERY_INFORMATION | PROCESS_VM_READ,
-            false,
-            process_id,
-        );
-
-        if let Ok(handle) = process_handle {
-            let mut path_buf = [0u16; 1024];
-            let path_len = GetModuleFileNameExW(Some(handle), None, &mut path_buf);
-            let info = if path_len > 0 {
-                let path_str = String::from_utf16_lossy(&path_buf[..path_len as usize]);
-                ActiveAppInfo {
-                    app_name: Path::new(&path_str)
-                        .file_name()
-                        .and_then(|n| n.to_str())
-                        .unwrap_or("Unknown")
-                        .to_string(),
-                    process_path: Some(path_str),
-                }
-            } else {
-                ActiveAppInfo {
-                    app_name: "Unknown".to_string(),
-                    process_path: None,
-                }
-            };
-            let _ = CloseHandle(handle);
-            if info.process_path.is_some() {
-                Some(info)
-            } else {
-                None
-            }
-        } else {
-            None
-        }
-    }
+    Some(ActiveAppInfo {
+        app_name: path.rsplit_once('\\')?.1.to_owned(),
+        process_path: Some(path),
+    })
 }
 
 pub fn get_active_app_info() -> ActiveAppInfo {
-    unsafe {
-        let hwnd = GetForegroundWindow();
-        if is_own_process_window(hwnd) || is_system_focus_window(hwnd) {
-            return unknown_app_info();
-        }
-        resolve_app_info_from_hwnd(hwnd).unwrap_or_else(unknown_app_info)
-    }
+    let hwnd = unsafe { GetForegroundWindow() };
+    if is_system_focus_window(hwnd) { return unknown_app_info(); }
+    resolve_app_info_from_hwnd(hwnd)
+        .filter(|_| unsafe { GetForegroundWindow() == hwnd })
+        .unwrap_or_else(unknown_app_info)
 }
 
 pub fn get_clipboard_source_app_info() -> ActiveAppInfo {
-    unsafe {
-        if let Ok(owner_hwnd) = GetClipboardOwner() {
-            if !owner_hwnd.0.is_null() && !is_own_process_window(owner_hwnd) {
-                if let Some(info) = resolve_app_info_from_hwnd(owner_hwnd) {
-                    return info;
-                }
-            }
-        }
-
-        let foreground_hwnd = GetForegroundWindow();
-        if !foreground_hwnd.0.is_null()
-            && !is_own_process_window(foreground_hwnd)
-            && !is_system_focus_window(foreground_hwnd)
-        {
-            if let Some(info) = resolve_app_info_from_hwnd(foreground_hwnd) {
-                return info;
-            }
-        }
-
-        let last_active = LAST_ACTIVE_HWND.load(Ordering::SeqCst);
-        if last_active != 0 {
-            let hwnd = HWND(last_active as *mut core::ffi::c_void);
-            if let Some(info) = resolve_app_info_from_hwnd(hwnd) {
-                return info;
-            }
-        }
+    // An unresolvable owner must not be replaced by an unrelated application.
+    // Only an ownerless copy can fall back to the current foreground.
+    if let Ok(owner) = unsafe { GetClipboardOwner() } {
+        return resolve_app_info_from_hwnd(owner)
+            .filter(|_| unsafe { GetClipboardOwner().ok() == Some(owner) })
+            .unwrap_or_else(unknown_app_info);
     }
-
-    unknown_app_info()
+    let foreground = get_active_app_info();
+    if unsafe { GetClipboardOwner().is_ok() } { unknown_app_info() } else { foreground }
 }
 
 pub fn start_window_tracking() {
@@ -356,24 +317,12 @@ fn trusted_application(window: WindowIdentity, class: &str) -> bool {
     {
         return false;
     }
-    unsafe {
-        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, window.pid) else {
-            return false;
-        };
-        let mut path = [0u16; 1024];
-        let mut len = path.len() as u32;
-        let queried = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32,
-            windows::core::PWSTR(path.as_mut_ptr()), &mut len);
-        let _ = CloseHandle(process);
-        if queried.is_err() || len == 0 || len as usize >= path.len() { return false; }
-        let Ok(path) = String::from_utf16(&path[..len as usize]) else { return false; };
-        let Some((_, name)) = path.rsplit_once('\\') else { return false; };
-        !name.is_empty() && !path.contains('\0')
-            && !["StartMenuExperienceHost.exe", "ShellExperienceHost.exe", "ShellHost.exe",
-                "SearchHost.exe", "SearchApp.exe", "SearchUI.exe", "explorer.exe",
-                "TextInputHost.exe", "LockApp.exe"].iter().any(|shell| name.eq_ignore_ascii_case(shell))
-            && WindowIdentity::capture(window.handle()) == Some(window)
-    }
+    let Some(path) = process_image_path(window.pid) else { return false; };
+    let Some((_, name)) = path.rsplit_once('\\') else { return false; };
+    !["StartMenuExperienceHost.exe", "ShellExperienceHost.exe", "ShellHost.exe",
+        "SearchHost.exe", "SearchApp.exe", "SearchUI.exe", "explorer.exe",
+        "TextInputHost.exe", "LockApp.exe"].iter().any(|shell| name.eq_ignore_ascii_case(shell))
+        && WindowIdentity::capture(window.handle()) == Some(window)
 }
 
 unsafe extern "system" fn event_hook_callback(

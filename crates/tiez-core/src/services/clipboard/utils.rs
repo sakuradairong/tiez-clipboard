@@ -2105,6 +2105,11 @@ pub fn app_cleanup_policy_matches(
 
     let source_app = source_app.trim();
     let source_app_path = source_app_path.unwrap_or("").trim();
+    // An unresolved source cannot rule out any enabled ignore rule for
+    // this content type. Never guess which app's cleanup rules to apply.
+    if source_app_path.is_empty() && (source_app.is_empty() || source_app.eq_ignore_ascii_case("Unknown")) {
+        return policy.action.eq_ignore_ascii_case("ignore");
+    }
     let policy_path = policy.app_path.trim();
     if !policy_path.is_empty() && !source_app_path.is_empty() {
         if policy_path.len() >= 2 && policy_path.starts_with('/') && policy_path.ends_with('/') {
