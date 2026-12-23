@@ -143,6 +143,13 @@ async fn restore_clipboard_snapshot(snapshot: ClipboardSnapshot) -> AppResult<()
 
 #[cfg(target_os = "windows")]
 use crate::infrastructure::windows_api::window_tracker::PasteTarget;
+#[cfg(windows)]
+use crate::infrastructure::windows_api::win_clipboard::{ClipboardWrite, TransientSnapshot};
+
+#[cfg(not(windows))]
+trait ClipboardWrite {}
+#[cfg(not(windows))]
+impl ClipboardWrite for () {}
 
 #[cfg(target_os = "windows")]
 #[derive(Clone, Debug)]
@@ -182,7 +189,6 @@ impl PanelPaste {
 
     fn validate_input(&self) -> AppResult<()> {
         use windows::Win32::System::DataExchange::GetClipboardOwner;
-        use crate::infrastructure::windows_api::win_clipboard::ClipboardWrite;
 
         self.check().map_err(AppError::Validation)?;
         if unsafe { GetClipboardOwner() }.ok() != Some(self.owner()) {
@@ -193,7 +199,7 @@ impl PanelPaste {
 }
 
 #[cfg(target_os = "windows")]
-impl crate::infrastructure::windows_api::win_clipboard::ClipboardWrite for PanelPaste {
+impl ClipboardWrite for PanelPaste {
     fn owner(&self) -> windows::Win32::Foundation::HWND {
         windows::Win32::Foundation::HWND(self.panel as _)
     }
@@ -210,6 +216,22 @@ impl crate::infrastructure::windows_api::win_clipboard::ClipboardWrite for Panel
     fn written(&self, sequence: u32) {
         self.sequence.store(sequence, Ordering::Release);
     }
+}
+
+// Worker-local and single-use. Neither the snapshot nor its handles
+// travel with the cloneable UI request.
+#[cfg(windows)]
+struct TransientWrite<'a> {
+    destination: &'a PanelPaste,
+    original: std::cell::Cell<Option<TransientSnapshot>>,
+}
+
+#[cfg(windows)]
+impl ClipboardWrite for TransientWrite<'_> {
+    fn owner(&self) -> HWND { self.destination.owner() }
+    fn check(&self) -> Result<(), String> { self.destination.check() }
+    fn written(&self, sequence: u32) { self.destination.written(sequence); }
+    fn take_snapshot(&self) -> Option<TransientSnapshot> { self.original.take() }
 }
 
 pub async fn copy_to_clipboard(
@@ -459,7 +481,7 @@ pub async fn paste_content_transiently(
     destination.validate_target().map_err(AppError::Validation)?;
     #[cfg(windows)]
     let (previous_clipboard, sequence) =
-        crate::infrastructure::windows_api::win_clipboard::TransientSnapshot::capture()
+        TransientSnapshot::capture()
             .map_err(AppError::Validation)?;
     #[cfg(not(windows))]
     let previous_clipboard = capture_clipboard_snapshot();
@@ -495,14 +517,23 @@ pub async fn paste_content_transiently(
     #[cfg(not(windows))]
     remember_recent_paste(core, &content, &current_type, html_content.as_deref());
 
-    prepare_saved_clipboard_payload(
+    #[cfg(windows)]
+    let write = TransientWrite {
+        destination: &destination,
+        original: std::cell::Cell::new(Some(previous_clipboard)),
+    };
+    #[cfg(windows)]
+    let writer = Some(&write);
+    #[cfg(not(windows))]
+    let writer = guard;
+    prepare_saved_with_guard(
         core,
         &content,
         &current_type,
         html_content.as_deref(),
         paste_with_format
             .unwrap_or(current_type == "rich_text" && html_content.as_deref().is_some()),
-        guard,
+        writer,
     )
     .await.map_err(|error| {
         clear_recent_paste_marker(core);
@@ -533,9 +564,11 @@ pub async fn paste_content_transiently(
     // Do not overwrite a clipboard value created by the target application or
     // by the user while the transient paste was in flight.
     #[cfg(windows)]
-    let restore_result = previous_clipboard.restore(
-        HWND(destination.panel as _), destination.sequence.load(Ordering::Acquire),
-    ).map_err(AppError::Validation);
+    let restore_result = write.take_snapshot()
+        .ok_or_else(|| AppError::Validation("临时粘贴缺少原剪贴板快照。".into()))
+        .and_then(|snapshot| snapshot.restore(
+            destination.owner(), destination.sequence.load(Ordering::Acquire),
+        ).map_err(AppError::Validation));
     #[cfg(not(windows))]
     let restore_result = if capture_clipboard_snapshot() == temporary_clipboard {
         restore_clipboard_snapshot(previous_clipboard).await
@@ -543,10 +576,10 @@ pub async fn paste_content_transiently(
         Ok(())
     };
 
-    paste_result?;
-    restore_result?;
-
-    Ok(())
+    match (paste_result, restore_result) {
+        (Err(paste), Err(restore)) => Err(AppError::Validation(format!("{paste} 恢复剪贴板时出错。{restore}"))),
+        (paste, restore) => paste.and(restore),
+    }
 }
 
 pub async fn paste_history_item_by_index(
@@ -652,12 +685,19 @@ pub async fn prepare_clipboard_payload(
     html_content: Option<&str>,
     paste_with_format: bool,
 ) -> AppResult<()> {
-    prepare_clipboard_payload_for_panel(content, content_type, html_content, paste_with_format, None, None).await
+    prepare_clipboard_payload_for_panel(content, content_type, html_content, paste_with_format, None::<&PanelPaste>, None).await
 }
 
 pub(crate) async fn prepare_saved_clipboard_payload(
     core: &crate::Core, content: &str, content_type: &str, html: Option<&str>, rich: bool,
     panel_paste: Option<&PanelPaste>,
+) -> AppResult<()> {
+    prepare_saved_with_guard(core, content, content_type, html, rich, panel_paste).await
+}
+
+async fn prepare_saved_with_guard(
+    core: &crate::Core, content: &str, content_type: &str, html: Option<&str>, rich: bool,
+    panel_paste: Option<&impl ClipboardWrite>,
 ) -> AppResult<()> {
     let root = core.data_dir.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.join("attachments");
     prepare_clipboard_payload_for_panel(content, content_type, html, rich, panel_paste, Some(&root)).await
@@ -668,7 +708,7 @@ async fn prepare_clipboard_payload_for_panel(
     content_type: &str,
     html_content: Option<&str>,
     paste_with_format: bool,
-    panel_paste: Option<&PanelPaste>,
+    panel_paste: Option<&impl ClipboardWrite>,
     attachment_root: Option<&std::path::Path>,
 ) -> AppResult<()> {
     let (content_hash, current_time) = calculate_content_hash(content);
@@ -710,11 +750,9 @@ async fn copy_content_to_system_clipboard(
     paste_with_format: bool,
     content_hash: u64,
     current_time: u64,
-    panel_paste: Option<&PanelPaste>,
+    panel_paste: Option<&impl ClipboardWrite>,
     attachment_root: Option<&std::path::Path>,
 ) -> AppResult<()> {
-    #[cfg(target_os = "windows")]
-    let guard = panel_paste.map(|paste| paste as &dyn crate::infrastructure::windows_api::win_clipboard::ClipboardWrite);
     match content_type {
         "image" | "video" | "file" => {
             if panel_paste.is_none() && content_hash == 0 {
@@ -750,7 +788,7 @@ async fn copy_content_to_system_clipboard(
                     unsafe {
                         crate::infrastructure::windows_api::win_clipboard::set_clipboard_files(
                             content.lines().map(str::to_string).collect(),
-                            guard,
+                            panel_paste.map(|paste| paste as &dyn ClipboardWrite),
                         )
                         .map_err(AppError::Validation)?;
                     }
@@ -844,7 +882,8 @@ async fn copy_content_to_system_clipboard(
                         } else {
                             unsafe {
                                 crate::infrastructure::windows_api::win_clipboard::set_clipboard_text_and_html(
-                                    content, &cf_html, &preserved_named_formats, guard,
+                                    content, &cf_html, &preserved_named_formats,
+                                    panel_paste.map(|paste| paste as &dyn ClipboardWrite),
                                 ).map_err(AppError::Validation)?;
                             }
                         }
@@ -1005,7 +1044,7 @@ fn should_attach_png_clipboard_format(is_animated: bool) -> bool {
 }
 
 fn copy_image_bytes_to_clipboard(
-    bytes: Vec<u8>, current_time: u64, panel_paste: Option<&PanelPaste>,
+    bytes: Vec<u8>, current_time: u64, panel_paste: Option<&impl ClipboardWrite>,
     text: Option<(&str, &str, &[crate::infrastructure::windows_api::win_clipboard::NamedClipboardFormat])>,
 ) -> AppResult<(u64, u64, u64)> {
     #[cfg(not(windows))]
@@ -1075,7 +1114,7 @@ fn copy_image_bytes_to_clipboard(
             if is_animated { Some(&bytes) } else { None },
             png_payload,
             text,
-            panel_paste.map(|paste| paste as &dyn crate::infrastructure::windows_api::win_clipboard::ClipboardWrite),
+            panel_paste.map(|paste| paste as &dyn ClipboardWrite),
         )
         .map_err(AppError::Validation)?
     };
@@ -1105,7 +1144,7 @@ fn copy_image_bytes_to_clipboard(
     Ok((gif_hash.unwrap_or(png_hash), pixel_hash, visual_hash))
 }
 
-async fn copy_text_with_retry(content: &str, panel_paste: Option<&PanelPaste>) -> AppResult<()> {
+async fn copy_text_with_retry(content: &str, panel_paste: Option<&impl ClipboardWrite>) -> AppResult<()> {
     #[cfg(target_os = "windows")]
     if let Some(destination) = panel_paste {
         return unsafe {
