@@ -551,8 +551,8 @@ pub fn perform(
         }
     }
     if let Some(status) = &reply.cloud {
-        if status.error.contains("表情同步失败") {
-            reply.hint = Some(status.error.clone());
+        if status.state == "error" {
+            reply.hint = Some(format!("云同步有步骤失败：{}", status.error));
         }
         if status.apply_generation != 0 {
             reply.favorites = emoji::refresh(core).ok();

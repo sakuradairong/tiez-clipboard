@@ -193,7 +193,7 @@ fn sync(core: &Core, runtime: &'static tokio::runtime::Runtime, cfg: Config, man
             let now = outcome_time();
             LAST_SYNC_MS.store(now, Ordering::SeqCst);
             Status {
-                state: if outcome.note.is_empty() { "idle".into() } else { "error".into() },
+                state: if outcome.failed { "error".into() } else { "idle".into() },
                 error: outcome.note,
                 uploaded: outcome.uploaded,
                 received: outcome.received,

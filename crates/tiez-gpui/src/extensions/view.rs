@@ -502,7 +502,7 @@ fn cloud_status_line(model: &PanelModel) -> String {
     if status.error.is_empty() {
         format!("状态 {state} · 上传 {} · 拉取 {} · 上次 {when}", status.uploaded, status.received)
     } else {
-        format!("状态 {state} · {}", status.error)
+        format!("状态 {state} · 上传 {} · 拉取 {} · {}", status.uploaded, status.received, status.error)
     }
 }
 
