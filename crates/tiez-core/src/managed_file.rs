@@ -76,6 +76,10 @@ pub(crate) fn open(root: &Path, path: &Path, options: &mut OpenOptions) -> io::R
 }
 
 pub(crate) fn create_new(root: &Path, path: &Path) -> io::Result<File> {
+    create(root, path, false)
+}
+
+fn create(root: &Path, path: &Path, mutable_name: bool) -> io::Result<File> {
     let root = directory(root)?;
     if directory(path.parent().ok_or_else(invalid_path)?)? != root {
         return Err(invalid_path());
@@ -86,6 +90,10 @@ pub(crate) fn create_new(root: &Path, path: &Path) -> io::Result<File> {
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+        if mutable_name {
+            use windows::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE};
+            options.access_mode(DELETE.0 | FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0);
+        }
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).share_mode(FILE_SHARE_READ.0);
     }
     let file = options.open(root.join(path.file_name().ok_or_else(invalid_path)?))?;
@@ -144,4 +152,69 @@ pub(crate) fn remove(root: &Path, path: &Path) -> io::Result<()> {
         let _file = open(root, path, OpenOptions::new().read(true))?;
         fs::remove_file(path)
     }
+}
+
+/// One non-replaceable name and one checked handle for staged mutations.
+#[cfg(windows)]
+pub(crate) struct OwnedFile {
+    pub file: File,
+    root: PathBuf,
+}
+
+#[cfg(windows)]
+impl OwnedFile {
+    pub fn create(root: &Path, path: &Path) -> io::Result<Self> {
+        let root = directory(root)?;
+        Ok(Self { file: create(&root, path, true)?, root })
+    }
+
+    pub fn existing(root: &Path, path: &Path) -> io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ, FILE_SHARE_READ};
+        let root = directory(root)?;
+        let file = open(&root, path, OpenOptions::new()
+            .access_mode(DELETE.0 | FILE_GENERIC_READ.0).share_mode(FILE_SHARE_READ.0))?;
+        if opened_path(&file)?.file_name() != path.file_name() { return Err(invalid_path()); }
+        Ok(Self { file, root })
+    }
+
+    pub fn rename(&self, name: &std::ffi::OsStr) -> io::Result<()> {
+        use std::os::windows::{ffi::OsStrExt, io::AsRawHandle};
+        use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{
+            FileRenameInfo, FILE_RENAME_INFO, SetFileInformationByHandle,
+        }};
+        if Path::new(name).file_name() != Some(name) || name.to_string_lossy().contains(':')
+            || opened_path(&self.file)?.parent() != Some(self.root.as_path()) { return Err(invalid_path()); }
+        let target = self.root.join(name);
+        let wide: Vec<u16> = target.as_os_str().encode_wide().collect();
+        if wide.len() > 32767 || wide.contains(&0) { return Err(invalid_path()); }
+        let bytes = wide.len() * 2;
+        let size = std::mem::size_of::<FILE_RENAME_INFO>() + bytes;
+        // Aligned trailing array. Zero flags mean never replace another file.
+        let mut storage = vec![0u64; size.div_ceil(8)];
+        let info = storage.as_mut_ptr().cast::<FILE_RENAME_INFO>();
+        unsafe {
+            (*info).FileNameLength = bytes as u32;
+            std::ptr::copy_nonoverlapping(wide.as_ptr(), std::ptr::addr_of_mut!((*info).FileName).cast(), wide.len());
+            SetFileInformationByHandle(HANDLE(self.file.as_raw_handle()), FileRenameInfo,
+                info.cast(), size as u32).map_err(io::Error::other)
+        }
+    }
+
+    pub fn delete(self) -> io::Result<()> {
+        use std::os::windows::io::AsRawHandle;
+        use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{
+            FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+        }};
+        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+        unsafe { SetFileInformationByHandle(HANDLE(self.file.as_raw_handle()), FileDispositionInfo,
+            std::ptr::from_ref(&info).cast(), std::mem::size_of_val(&info) as u32) }.map_err(io::Error::other)
+    }
+}
+
+#[cfg(windows)]
+pub(crate) fn remove_identical(root: &Path, path: &Path, expected: u128) -> io::Result<()> {
+    let owned = OwnedFile::existing(root, path)?;
+    if identity(&owned.file)? != expected { return Err(invalid_path()); }
+    owned.delete()
 }
