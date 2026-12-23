@@ -162,6 +162,10 @@ fn local_path(content: &str, image: bool) -> AppResult<PathBuf> {
         return Err(invalid("请选择有效的本地绝对路径。"));
     }
     let missing = |_| invalid("文件或文件夹不存在，或没有读取权限。");
+    if let Some(parent) = path.parent() {
+        managed_file::directory(parent)
+            .map_err(|_| invalid("文件所在目录不可读或包含重解析点。"))?;
+    }
     let metadata = fs::symlink_metadata(path).map_err(missing)?;
     if managed_file::is_reparse(&metadata) {
         return Err(invalid("不允许打开重解析点。"));

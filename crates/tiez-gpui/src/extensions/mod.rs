@@ -507,9 +507,9 @@ pub fn perform(
             match change {
                 Ok((paths, skipped)) => {
                     reply.favorites = Some(paths);
+                    // Deliver the local grid before the optional network round trip.
                     cloud::request_soon();
-                    reply.cloud = Some(cloud::pulse(core, runtime));
-                    reply.reload_history = reply.cloud.as_ref().is_some_and(|s| s.received > 0);
+                    queue_pulse(requeue);
                     reply.hint = Some(if skipped == 0 { "已更新表情收藏".into() } else {
                         format!("{skipped} 项导入失败，请选择 8 MiB 以内的 PNG、JPG、GIF 或 WebP。")
                     });

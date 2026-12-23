@@ -87,7 +87,7 @@ pub fn render_panel(
                 .child(render_category_bar(model, cx))
                 .child(render_pinned_toggle(model, cx)))
             .child(render_main_column(model, window, cx))
-            .when(model.status_hint.as_ref().is_some_and(|s| ["已复制到剪贴板", "失败", "异常", "不可用", "未全部", "不能", "无法", "错误", "已保留", "已更改"].iter().any(|word| s.contains(word))), |root| root.child(render_footer(model, cx))))
+            .when(model.status_hint.as_ref().is_some_and(|s| ["已更新表情收藏", "已复制到剪贴板", "失败", "异常", "不可用", "未全部", "不能", "无法", "错误", "已保留", "已更改"].iter().any(|word| s.contains(word))), |root| root.child(render_footer(model, cx))))
         .when(model.search_incomplete, |root| {
             root.child(div().px_2().py_1().text_size(px(11.)).child("部分记录的标签或正文无法核对，搜索结果可能不完整。"))
         })
