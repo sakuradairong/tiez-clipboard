@@ -42,6 +42,7 @@ impl Preferences {
 
 pub enum UiEvent {
     Show,
+    TrayToggle(Option<tiez_core::infrastructure::windows_api::window_tracker::TrayFocus>),
     TrayAvailabilityChanged,
     OpenSettings,
     OpenDesktopSettings,
@@ -110,7 +111,7 @@ pub fn start(
         native::start(ui.clone(), instance.activation_event(), prefs.clone(), autostart)
     });
     let (runtime, status) = match native {
-        Ok(runtime) => (Some(runtime), "左键托盘显示，右键打开菜单".into()),
+        Ok(runtime) => (Some(runtime), "左键托盘切换显隐，右键打开菜单".into()),
         Err(e) => (None, format!("桌面集成启动失败: {e}")),
     };
     let state = State {
@@ -135,6 +136,10 @@ impl State {
 
     pub fn can_start_hidden(&self) -> bool {
         self.native.as_ref().is_some_and(native::Handle::tray_available)
+    }
+
+    pub fn hit_tray(&self, x: i32, y: i32) -> bool {
+        self.native.as_ref().is_some_and(|handle| handle.tray_available() && handle.hit_icon(x, y))
     }
 
     pub fn can_hide_panel(&self) -> bool {
@@ -204,6 +209,7 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
     ) { return; }
     match event {
         UiEvent::Show => model.show_panel(window, cx),
+        UiEvent::TrayToggle(target) => model.tray_toggle(target, window, cx),
         UiEvent::TrayAvailabilityChanged => {
             if !model.desktop.can_hide_panel() && !model.visible {
                 model.show_panel(window, cx);

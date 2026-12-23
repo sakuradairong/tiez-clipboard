@@ -13,6 +13,8 @@
 use std::sync::atomic::Ordering;
 use std::sync::OnceLock;
 
+pub mod outside;
+
 use windows::core::{w, PCWSTR};
 pub use windows::Win32::Foundation::HWND;
 use windows::Win32::Foundation::POINT;
@@ -231,8 +233,9 @@ pub fn spawn_integration(
             // Create the message queue before publishing the thread id.
             let mut msg = MSG::default();
             let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
+            let listener = outside::Listener::init();
             let _ = ready_tx.send(GetCurrentThreadId());
-            integration_thread(combo, fallback, tx);
+            integration_thread(combo, fallback, tx, listener);
         })
         .expect("spawn win32 integration thread");
     Some(IntegrationRuntime {
@@ -245,6 +248,7 @@ unsafe fn integration_thread(
     combo: HotkeyCombo,
     fallback: HotkeyCombo,
     tx: smol::channel::Sender<crate::UiMsg>,
+    mut listener: outside::Listener,
 ) {
     let register = |combo: HotkeyCombo| {
         RegisterHotKey(
@@ -284,6 +288,9 @@ unsafe fn integration_thread(
 
     let mut msg = MSG::default();
     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+        if let Some(event) = listener.dispatch(&msg) {
+            let _ = tx.try_send(crate::UiMsg::Win(event));
+        }
         if msg.message == WM_HOTKEY && msg.wParam.0 == HOTKEY_ID_TOGGLE as usize {
             // Never block the message loop; channel is unbounded.
             let _ = tx.send_blocking(crate::UiMsg::Win(crate::WinEvent::HotkeyToggle));
