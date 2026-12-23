@@ -34,14 +34,22 @@ fn content_name(prefix: &str, image: &LocalImageResource) -> String {
 }
 
 pub fn read_attachment(path: &Path, root: &Path, limit: usize) -> Option<LocalImageResource> {
-    if root.file_name()? != "attachments" || !crate::managed_file::managed_image_name(path) { return None; }
+    if root.file_name()? != "attachments" || !crate::managed_file::managed_image_name(path) {
+        return None;
+    }
     let image = read_managed_image(path, &[root.to_owned()], limit)?;
     (path.file_name()?.to_str()? == content_name("img", &image)).then_some(image)
 }
 
 /// Only an explicitly managed attachment can cross the sync boundary.
-pub fn read_managed_image(path: &Path, roots: &[PathBuf], max_bytes: usize) -> Option<LocalImageResource> {
-    let root = roots.iter().find(|root| path.parent() == Some(root.as_path()))?;
+pub fn read_managed_image(
+    path: &Path,
+    roots: &[PathBuf],
+    max_bytes: usize,
+) -> Option<LocalImageResource> {
+    let root = roots
+        .iter()
+        .find(|root| path.parent() == Some(root.as_path()))?;
     let file = crate::managed_file::open_image_source(root, path).ok()?;
     read_image_handle(file, max_bytes)
 }
@@ -66,35 +74,224 @@ pub fn read_local_image(
 /// An explicit picker/drop grants read access to one source only. Validate the
 /// bytes before storing them under an extension selected by the decoder.
 pub fn read_selected_image(path: &Path, max_bytes: usize) -> Option<LocalImageResource> {
-    if !path.is_absolute() { return None; }
+    if !path.is_absolute() {
+        return None;
+    }
     read_image_handle(File::open(path).ok()?, max_bytes)
 }
 
-pub fn open_favorite(root: &Path, path: &Path) -> std::io::Result<File> {
-    crate::managed_file::open_image_source(root, path)
+pub const FAVORITE_LIMIT: usize = 8 * 1024 * 1024;
+
+fn favorite_path(root: &Path, path: &Path) -> bool {
+    root.file_name().is_some_and(|n| n == "emoji_favorites")
+        && path.parent() == Some(root)
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| !n.contains(':'))
+        && path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+            matches!(
+                e.to_ascii_lowercase().as_str(),
+                "png" | "jpg" | "jpeg" | "gif" | "webp"
+            )
+        })
 }
 
-pub fn save_favorite(root: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
-    use std::io::{self, Write};
-    std::fs::create_dir_all(root)?;
-    match crate::managed_file::create_new(root, path) {
-        Ok(mut file) => {
-            let result = file.write_all(bytes);
-            drop(file);
-            if result.is_err() { let _ = crate::managed_file::remove(root, path); }
-            result
+pub fn favorite_name(path: &Path) -> bool {
+    path.file_stem()
+        .and_then(|s| s.to_str())
+        .and_then(|s| s.strip_prefix("fav_"))
+        .is_some_and(|s| (1..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+fn verified(path: &Path, image: &LocalImageResource) -> bool {
+    image.extension != "bmp"
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| name == content_name("fav", image))
+}
+
+/// The caller supplies only references read from the favorites setting.
+/// Legacy names may be displayed, never synced or deleted as owned files.
+pub struct FavoriteSource {
+    file: File,
+    path: PathBuf,
+    pub len: usize,
+}
+
+impl FavoriteSource {
+    pub fn open(root: &Path, path: &Path) -> Option<Self> {
+        if !favorite_path(root, path) {
+            return None;
         }
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
-            let mut saved = Vec::new();
-            open_favorite(root, path)?.take(bytes.len() as u64 + 1).read_to_end(&mut saved)?;
-            if saved == bytes { Ok(()) } else { Err(err) }
+        let file = crate::managed_file::open_image_source(root, path).ok()?;
+        let len = usize::try_from(file.metadata().ok()?.len()).ok()?;
+        if !(1..=FAVORITE_LIMIT).contains(&len) {
+            return None;
         }
-        Err(err) => Err(err),
+        Some(Self {
+            file,
+            path: path.to_owned(),
+            len,
+        })
+    }
+
+    pub fn read(self, allow_legacy: bool) -> Option<LocalImageResource> {
+        self.checked(allow_legacy)
+    }
+
+    fn checked(&self, allow_legacy: bool) -> Option<LocalImageResource> {
+        let image = read_image_handle(self.file.try_clone().ok()?, self.len)?;
+        if image.bytes.len() != self.len || image.extension == "bmp" {
+            return None;
+        }
+        if verified(&self.path, &image) {
+            return Some(image);
+        }
+        let ext = self.path.extension()?.to_str()?.to_ascii_lowercase();
+        let ext = if ext == "jpeg" { "jpg" } else { &ext };
+        (allow_legacy && !favorite_name(&self.path) && ext == image.extension).then_some(image)
+    }
+
+    pub fn preview(mut self) -> Option<File> {
+        use std::io::Seek;
+        self.checked(true)?;
+        self.file.rewind().ok()?;
+        Some(self.file)
     }
 }
 
-pub fn remove_favorite(root: &Path, path: &Path) -> std::io::Result<()> {
-    crate::managed_file::remove(root, path)
+#[cfg(windows)]
+#[derive(Default)]
+pub struct FavoriteBatch {
+    created: Vec<(PathBuf, crate::managed_file::OwnedFile)>,
+}
+
+#[cfg(windows)]
+impl FavoriteBatch {
+    pub fn add(&mut self, root: &Path, image: &LocalImageResource) -> Result<PathBuf, String> {
+        use std::io::Write;
+        if !root.is_absolute()
+            || root.file_name().is_none_or(|n| n != "emoji_favorites")
+            || image.bytes.len() > FAVORITE_LIMIT
+            || !matches!(image.extension, "png" | "jpg" | "gif" | "webp")
+        {
+            return Err("图片格式或收藏目录无效。".into());
+        }
+        crate::managed_file::directory(root.parent().ok_or("无法确认数据目录。")?)
+            .map_err(|_| "无法确认数据目录。")?;
+        match std::fs::create_dir(root) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            Err(_) => return Err("无法创建收藏目录。".into()),
+        }
+        let path = root.join(content_name("fav", image));
+        if let Some((_, owned)) = self.created.iter().find(|(p, _)| p == &path) {
+            use std::io::Seek;
+            let mut file = owned.file.try_clone().map_err(|_| "无法核对本批图片。")?;
+            file.rewind().map_err(|_| "无法重新读取本批图片。")?;
+            if read_image_handle(file, FAVORITE_LIMIT).is_none_or(|old| old.bytes != image.bytes) {
+                return Err("收藏名称冲突，已停止导入。".into());
+            }
+            return Ok(path);
+        }
+        match crate::managed_file::OwnedFile::create(root, &path) {
+            Ok(file) => {
+                self.created.push((path.clone(), file));
+                let file = &mut self.created.last_mut().unwrap().1.file;
+                file.write_all(&image.bytes)
+                    .and_then(|_| file.flush())
+                    .map_err(|_| "无法写入收藏图片。")?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                let existing = FavoriteSource::open(root, &path).and_then(|src| src.read(false));
+                if existing.is_none_or(|old| old.bytes != image.bytes) {
+                    return Err("同名图片无法核对，已保留原文件。".into());
+                }
+            }
+            Err(_) => return Err("无法在收藏目录中新建文件。".into()),
+        }
+        Ok(path)
+    }
+
+    pub fn rollback(mut self) -> bool {
+        let mut complete = true;
+        for (_, file) in self.created.drain(..) {
+            complete &= file.delete().is_ok();
+        }
+        complete
+    }
+
+    pub fn commit(mut self) {
+        self.created.clear();
+    }
+}
+
+#[cfg(windows)]
+impl Drop for FavoriteBatch {
+    fn drop(&mut self) {
+        for (_, file) in self.created.drain(..) {
+            if file.delete().is_err() {
+                eprintln!("收藏回滚失败，未登记文件不会进入同步。");
+            }
+        }
+    }
+}
+
+#[cfg(windows)]
+pub struct PendingRemoval {
+    file: crate::managed_file::OwnedFile,
+    original: std::ffi::OsString,
+}
+
+#[cfg(windows)]
+impl PendingRemoval {
+    pub fn stage(root: &Path, path: &Path) -> Result<Option<Self>, String> {
+        if !favorite_path(root, path) || !favorite_name(path) {
+            return Ok(None);
+        }
+        let file = match crate::managed_file::OwnedFile::existing(root, path) {
+            Ok(file) => file,
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::NotFound | std::io::ErrorKind::InvalidData
+                ) =>
+            {
+                return Ok(None)
+            }
+            Err(_) => return Err("无法暂存收藏文件，请稍后重试。".into()),
+        };
+        let original = path.file_name().ok_or("收藏名称无效。")?.to_owned();
+        let source = file.file.try_clone().map_err(|_| "无法核对收藏图片。")?;
+        if read_image_handle(source, FAVORITE_LIMIT).is_none_or(|image| !verified(path, &image)) {
+            return Ok(None);
+        }
+        let staging = format!(".remove-{}.pending", uuid::Uuid::new_v4().simple());
+        file.rename(std::ffi::OsStr::new(&staging))
+            .map_err(|_| "收藏图片暂存失败，未修改设置。")?;
+        Ok(Some(Self { file, original }))
+    }
+    pub fn restore(self) -> bool {
+        self.file.rename(&self.original).is_ok()
+    }
+    pub fn finish(self) -> bool {
+        self.file.delete().is_ok()
+    }
+}
+
+pub fn favorite_from_data_url(value: &str) -> Option<LocalImageResource> {
+    let (header, data) = value.split_once(',')?;
+    if data.len() > FAVORITE_LIMIT.div_ceil(3) * 4 {
+        return None;
+    }
+    let bytes = crate::database::decode_image_payload(value)?;
+    if bytes.len() > FAVORITE_LIMIT {
+        return None;
+    }
+    let image = validated_image(bytes)?;
+    (image.extension != "bmp" && header == format!("data:{};base64", image.mime)).then_some(image)
 }
 
 fn read_image_handle(file: File, max_bytes: usize) -> Option<LocalImageResource> {
@@ -110,6 +307,10 @@ fn read_image_handle(file: File, max_bytes: usize) -> Option<LocalImageResource>
         return None;
     }
 
+    validated_image(bytes)
+}
+
+fn validated_image(bytes: Vec<u8>) -> Option<LocalImageResource> {
     let format = crate::database::bounded_image_format(&bytes)?;
     let (extension, mime) = match format {
         ImageFormat::Png => ("png", "image/png"),
@@ -130,8 +331,8 @@ fn read_image_handle(file: File, max_bytes: usize) -> Option<LocalImageResource>
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::io::Cursor;
     use std::fs;
+    use std::io::Cursor;
 
     fn fixture() -> (PathBuf, PathBuf, Vec<u8>) {
         let dir = std::env::temp_dir().join(format!("tiez-image-scope-{}", uuid::Uuid::new_v4()));

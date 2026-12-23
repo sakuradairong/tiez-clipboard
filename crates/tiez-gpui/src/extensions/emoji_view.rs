@@ -1,5 +1,5 @@
 //! Fixed switcher above independently scrolling Unicode and image grids.
-use super::{emoji, shutdown, EmojiRequest, Lane, Request};
+use super::{shutdown, EmojiRequest, Lane, Request};
 use crate::{model::PanelModel, thumbnails, ui::keyboard_button};
 use gpui::{
     div, img, prelude::*, px, rgb, uniform_list, AnyElement, Context, Div, ExternalPaths,
@@ -568,14 +568,11 @@ fn thumbnail(
                 if Path::new(&key.path).parent() != Some(root.as_path()) {
                     return None;
                 }
-                let file = tiez_core::services::local_image_resource::open_favorite(
+                let file = tiez_core::services::local_image_resource::FavoriteSource::open(
                     &root,
                     Path::new(&key.path),
-                )
-                .ok()?;
-                if file.metadata().ok()?.len() > emoji::MAX_FAVORITE_BYTES as u64 {
-                    return None;
-                }
+                )?
+                .preview()?;
                 thumbnails::decode_file_with_cancel(file, Some((SIZE, SIZE)), &cancelled)
             })
             .await;

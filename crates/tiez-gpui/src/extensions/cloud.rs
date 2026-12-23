@@ -325,7 +325,9 @@ fn apply_history_items(
             continue;
         }
         if item.content_type == "emoji_sync" {
-            if prefs.emoji && !item.content.trim().is_empty() && crate::extensions::emoji::merge_remote(core, &item.content).is_ok() {
+            if prefs.emoji && item.deleted_at == 0 {
+                crate::extensions::emoji::merge_remote(core, &item.content)
+                    .map_err(|e| format!("表情同步失败，当前批次未确认，稍后重试。{e}"))?;
                 applied += 1;
             }
             continue;
