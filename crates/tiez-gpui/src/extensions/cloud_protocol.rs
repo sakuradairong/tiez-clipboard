@@ -844,6 +844,7 @@ async fn pull_snapshots(
         .collect();
     devices.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let mut remote = Vec::new();
+    let mut origins = Vec::new();
     let mut attempted = 0;
     for (device_id, _) in devices {
         if device_blocked(blocked, &device_id) { continue; }
@@ -859,7 +860,11 @@ async fn pull_snapshots(
             Ok(snapshot.entries)
         }.await;
         match result {
-            Ok(mut entries) => remote.append(&mut entries),
+            Ok(entries) => {
+                let index = origins.len();
+                origins.push(device_id);
+                remote.extend(entries.into_iter().map(|entry| (index, entry)));
+            }
             Err(err) => {
                 complete = false;
                 blocked.insert(device_id);
@@ -867,8 +872,29 @@ async fn pull_snapshots(
             }
         }
     }
-    remote.sort_by_key(revision);
-    let (count, _) = apply_complete(core, &mut remote, &cfg.prefs)?;
+    if remote.is_empty() { return Ok(PullProgress { count: 0, complete }); }
+    // Preserve cross-device ordering and a single retention/echo boundary,
+    // but isolate an apply failure to the snapshot that supplied the row.
+    remote.sort_by_key(|(_, item)| revision(item));
+    let mut stopped: Vec<_> = origins.iter().map(|id| device_blocked(blocked, id)).collect();
+    let (count, _) = cloud::apply_session(core, |checked| {
+        let mut count = 0;
+        for (index, item) in &mut remote {
+            if stopped[*index] { continue; }
+            match cloud::apply_history_items(core, std::slice::from_mut(item), &cfg.prefs, checked) {
+                Ok(n) => count += n,
+                Err(err) => {
+                    complete = false;
+                    blocked.insert(origins[*index].clone());
+                    for (flag, id) in stopped.iter_mut().zip(&origins) {
+                        *flag = device_blocked(blocked, id);
+                    }
+                    notes.push(format!("设备 {} 历史快照应用中断，稍后重试。{err}", origins[*index]));
+                }
+            }
+        }
+        Ok(count)
+    })?;
     Ok(PullProgress { count, complete })
 }
 
@@ -1145,55 +1171,50 @@ async fn upload_blob(
 
 async fn enrich(client: &reqwest::Client, cfg: &Config, blobs: &str, items: &mut [Item]) -> Result<(), String> {
     let mut downloaded = 0usize;
-    for item in items.iter_mut() {
-        if item.deleted_at > 0 || !item_payload_is_public(item) { continue; }
-        if let Some(hash) = item.content_blob_hash.clone() {
-            if !valid_hash(&hash) {
-                item.content.clear();
-                item.content_blob_hash = None;
-                continue;
-            }
-            let kind = if item.content_type == "image" { "image" } else { "content" };
-            let bytes = download_blob(client, cfg, blobs, kind, &hash, MAX_DOCUMENT - downloaded).await?;
-            downloaded += bytes.len();
-            if sha256_hex(&bytes) != hash {
-                item.content.clear();
-                item.content_blob_hash = None;
-                continue;
-            }
-            if item.content_type == "image" {
-                item.content = image_data_url(&bytes).ok_or_else(|| {
-                    format!("图片附件 {hash} 无法识别。已停止合并这一批，没有删除本地记录，也没有覆盖云端。")
-                })?;
-            } else {
-                item.content = String::from_utf8(bytes).unwrap_or_default();
-            }
+    for item in items {
+        if !cfg.prefs.allows(&item.content_type) || !item_payload_is_public(item) { continue; }
+        if item.deleted_at < 0 || (item.deleted_at > 0 && item.content_hash == 0) {
+            return Err("删除记录的时间或内容键无效，请核对后重试。".into());
         }
-        if let Some(hash) = item.html_blob_hash.clone() {
-            if !valid_hash(&hash) {
-                item.html_content = None;
-                item.content.clear();
-                continue;
-            }
-            let bytes = download_blob(client, cfg, blobs, "html", &hash, MAX_DOCUMENT - downloaded).await?;
+        if item.deleted_at > 0 { continue; }
+        if let Some(hash) = item.content_blob_hash.as_deref() {
+            let kind = if item.content_type == "image" { "image" } else { "content" };
+            let bytes = download_blob(client, cfg, blobs, kind, hash, MAX_DOCUMENT - downloaded).await?;
             downloaded += bytes.len();
-            if sha256_hex(&bytes) != hash {
-                item.html_content = None;
-                item.content.clear();
-                continue;
+            item.content = if kind == "image" {
+                let data = image_data_url(&bytes).ok_or("图片附件格式无效，请重试。")?;
+                drop(bytes);
+                database::sync_inline_image_hash(&data).ok_or("图片附件解码失败或超出限制，请重试。")?;
+                data
+            } else {
+                String::from_utf8(bytes).map_err(|_| "正文附件编码无效，请重试。")?
+            };
+        }
+        if let Some(hash) = item.html_blob_hash.as_deref() {
+            if item.content_type != "rich_text" {
+                return Err("非富文本条目引用了 HTML 附件，请核对后重试。".into());
             }
-            item.html_content = Some(String::from_utf8(bytes).unwrap_or_default());
+            let bytes = download_blob(client, cfg, blobs, "html", hash, MAX_DOCUMENT - downloaded).await?;
+            downloaded += bytes.len();
+            item.html_content = Some(String::from_utf8(bytes).map_err(|_| "HTML 附件编码无效，请重试。")?);
+        }
+        if item.content.trim().is_empty()
+            || (item.html_blob_hash.is_some() && item.html_content.as_deref().is_none_or(|s| s.trim().is_empty()))
+        {
+            return Err("同步正文或所需附件为空，当前批次未确认，请重试。".into());
         }
     }
     Ok(())
 }
 
 fn apply_complete(core: &Core, items: &mut [Item], prefs: &Prefs) -> Result<(usize, u64), String> {
-    for item in items.iter_mut().filter(|item| item.deleted_at == 0) {
+    for item in items.iter().filter(|item| item.deleted_at == 0 && prefs.allows(&item.content_type)
+        && item_payload_is_public(item))
+    {
         if (item.content_blob_hash.is_some() && item.content.trim().is_empty())
-            || (item.html_blob_hash.is_some() && item.html_content.is_none())
+            || (item.html_blob_hash.is_some() && item.html_content.as_deref().is_none_or(|s| s.trim().is_empty()))
         {
-            item.content.clear();
+            return Err("同步附件不完整，当前批次未确认，请重试。".into());
         }
     }
     cloud::apply_items(core, items, prefs)
@@ -1207,15 +1228,22 @@ pub(super) fn item_payload_is_public(item: &Item) -> bool {
 }
 
 async fn download_blob(client: &reqwest::Client, cfg: &Config, blobs: &str, kind: &str, hash: &str, remaining: usize) -> Result<Vec<u8>, String> {
+    if !valid_hash(hash) { return Err("同步附件引用无效，请核对后重试。".into()); }
     let rel = blob_rel(blobs, kind, hash);
-    let response = send_retry(|| authed(client.get(resource_url(cfg, &rel)), cfg)).await?;
+    let response = send_retry(|| authed(client.get(resource_url(cfg, &rel)), cfg)).await
+        .map_err(|_| "下载同步附件失败，请稍后重试。")?;
     if !response.status().is_success() {
         return Err(format!(
             "附件 {rel} 没有下齐（{}）。已停止合并这一批，没有删除本地记录，也没有覆盖云端。{HOST_LIMIT}",
             response.status()
         ));
     }
-    read_response_limited(response, blob_limit(kind).min(remaining)).await
+    let bytes = read_response_limited(response, blob_limit(kind).min(remaining)).await
+        .map_err(|_| "同步附件读取失败或超过大小限制，请重试。")?;
+    if bytes.is_empty() || sha256_hex(&bytes) != hash {
+        return Err("同步附件为空或与声明的摘要不符，请重试。".into());
+    }
+    Ok(bytes)
 }
 
 fn blob_limit(kind: &str) -> usize {
