@@ -40,9 +40,13 @@ impl Preferences {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum TrayHit { Hit, Miss, Unavailable }
+
 pub enum UiEvent {
     Show,
-    TrayToggle(Option<tiez_core::infrastructure::windows_api::window_tracker::TrayFocus>),
+    TrayToggle(Option<tiez_core::infrastructure::windows_api::window_tracker::TrayFocus>,
+        Option<crate::win32::outside::Press>, crate::win32::outside::Press),
     TrayAvailabilityChanged,
     OpenSettings,
     OpenDesktopSettings,
@@ -138,8 +142,9 @@ impl State {
         self.native.as_ref().is_some_and(native::Handle::tray_available)
     }
 
-    pub fn hit_tray(&self, x: i32, y: i32) -> bool {
-        self.native.as_ref().is_some_and(|handle| handle.tray_available() && handle.hit_icon(x, y))
+    pub fn hit_tray(&self, x: i32, y: i32) -> TrayHit {
+        self.native.as_ref().filter(|handle| handle.tray_available())
+            .map_or(TrayHit::Unavailable, |handle| handle.hit_icon(x, y))
     }
 
     pub fn can_hide_panel(&self) -> bool {
@@ -209,7 +214,7 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
     ) { return; }
     match event {
         UiEvent::Show => model.show_panel(window, cx),
-        UiEvent::TrayToggle(target) => model.tray_toggle(target, window, cx),
+        UiEvent::TrayToggle(target, down, up) => model.tray_toggle(target, down, up, window, cx),
         UiEvent::TrayAvailabilityChanged => {
             if !model.desktop.can_hide_panel() && !model.visible {
                 model.show_panel(window, cx);

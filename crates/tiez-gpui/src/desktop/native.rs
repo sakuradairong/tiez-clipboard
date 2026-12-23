@@ -14,6 +14,8 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use super::{autostart::Autostart, Preferences, UiEvent};
 use crate::UiMsg;
+use crate::win32::outside::{Button, Press};
+use super::TrayHit;
 use tiez_core::infrastructure::windows_api::window_tracker::TrayFocus;
 
 const CALLBACK: u32 = WM_APP + 40;
@@ -43,13 +45,19 @@ pub struct Handle {
 }
 
 impl Handle {
-    pub fn hit_icon(&self, x: i32, y: i32) -> bool {
+    pub fn hit_icon(&self, x: i32, y: i32) -> TrayHit {
         let id = NOTIFYICONIDENTIFIER {
             cbSize: std::mem::size_of::<NOTIFYICONIDENTIFIER>() as u32,
             hWnd: HWND(self.hwnd as *mut _), uID: 1, ..Default::default()
         };
-        unsafe { Shell_NotifyIconGetRect(&id) }.is_ok_and(|rect|
-            (rect.left..rect.right).contains(&x) && (rect.top..rect.bottom).contains(&y))
+        match unsafe { Shell_NotifyIconGetRect(&id) } {
+            Ok(rect) if rect.left < rect.right && rect.top < rect.bottom => {
+                if (rect.left..rect.right).contains(&x) && (rect.top..rect.bottom).contains(&y) {
+                    TrayHit::Hit
+                } else { TrayHit::Miss }
+            }
+            _ => TrayHit::Unavailable,
+        }
     }
 
     pub fn tray_available(&self) -> bool {
@@ -102,7 +110,7 @@ pub fn start(
             let mut state = Box::new(State {
                 ui, rx, prefs, autostart, autostart_enabled: None,
                 icon: HICON::default(), added: false, tray_available: native_availability,
-                taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
+                tray_down: None, taskbar_created: RegisterWindowMessageW(w!("TaskbarCreated")),
             });
             let result = state.create_window(&window_tx);
             match result {
@@ -155,6 +163,7 @@ struct State {
     icon: HICON,
     added: bool,
     tray_available: Arc<AtomicBool>,
+    tray_down: Option<Press>,
     taskbar_created: u32,
 }
 
@@ -348,8 +357,9 @@ impl State {
     }
 
     unsafe fn window_message(&mut self, hwnd: HWND, message: WindowMessage) -> bool {
-        let WindowMessage(msg, wp, lp) = message;
+        let WindowMessage(msg, wp, lp, point) = message;
         if self.taskbar_created != 0 && msg == self.taskbar_created {
+            self.tray_down = None;
             self.added = false;
             self.tray_changed();
             if let Err(e) = self.set_visible(hwnd, !self.prefs.hide_tray) {
@@ -360,8 +370,11 @@ impl State {
         }
         match msg {
             CALLBACK => match lp as u32 {
+                WM_LBUTTONDOWN | WM_LBUTTONDBLCLK => self.tray_down = point.claim_tray_down(),
+                WM_RBUTTONDOWN | WM_MBUTTONDOWN => self.tray_down = None,
                 WM_LBUTTONUP => {
-                    self.emit(UiEvent::TrayToggle(TrayFocus::capture()));
+                    let down = self.tray_down.take();
+                    self.emit(UiEvent::TrayToggle(TrayFocus::capture(), down, point));
                 }
                 NIN_BALLOONUSERCLICK => self.emit(UiEvent::Show),
                 WM_RBUTTONUP | WM_CONTEXTMENU => self.menu(hwnd),
@@ -395,12 +408,15 @@ impl Drop for State {
     }
 }
 
-struct WindowMessage(u32, usize, isize);
+struct WindowMessage(u32, usize, isize, Press);
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, wp: WPARAM, lp: LPARAM) -> LRESULT {
     let tx = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const Sender<WindowMessage>;
     if !tx.is_null() {
-        let _ = (*tx).send(WindowMessage(msg, wp.0, lp.0));
+        let pos = GetMessagePos();
+        let point = Press { time: GetMessageTime() as u32, button: Button::Left,
+            x: pos as i16 as i32, y: (pos >> 16) as i16 as i32 };
+        let _ = (*tx).send(WindowMessage(msg, wp.0, lp.0, point));
     }
     match msg {
         WM_QUERYENDSESSION => LRESULT(1),

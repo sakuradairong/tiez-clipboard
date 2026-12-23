@@ -267,7 +267,7 @@ pub struct PanelModel {
     pub shared: Arc<HostShared>,
     pub visible: bool,
     pub(crate) panel_epoch: u32,
-    last_outside: Option<std::time::Instant>,
+    last_outside: Option<win32::outside::Press>,
     pub(crate) picking_images: bool,
     pub pinned_mode: bool,
     /// Entry and emoji pastes share one in-flight destination.
@@ -615,18 +615,24 @@ impl PanelModel {
 
     fn handle_win_event(&mut self, event: WinEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            WinEvent::MouseUnavailable => {
+            WinEvent::MouseUnavailable { epoch } => {
+                if epoch != self.panel_epoch { return; }
                 self.status_hint = Some("无法监听窗口外点击，请用热键或关闭按钮收起。".into());
                 cx.notify();
             }
-            WinEvent::MousePress { epoch, x, y } => {
+            WinEvent::MousePress { epoch, press } => {
+                let (x, y) = (press.x, press.y);
                 if epoch != self.panel_epoch || !self.visible || self.pinned_mode
                     || self.settings_open || self.desktop.open || self.picking_images
                     || self.input_is_composing(window, cx) || self.input.read(cx).is_composing()
                     || self.pin_drag_source.is_some() || cx.has_active_drag()
                     || !win32::outside::external(win32::HWND(self.shared.hwnd() as *mut _), x, y)
-                    || self.desktop.hit_tray(x, y) { return; }
-                self.last_outside = win32::outside::taskbar_at(x, y).then(std::time::Instant::now);
+                    { return; }
+                let tray = self.desktop.hit_tray(x, y);
+                if tray == crate::desktop::TrayHit::Hit { return; }
+                self.last_outside = (tray == crate::desktop::TrayHit::Unavailable
+                    && press.button == win32::outside::Button::Left
+                    && win32::outside::taskbar_at(x, y)).then_some(press);
                 self.hide_without_restore(cx);
             }
             WinEvent::HotkeyToggle => {
@@ -673,7 +679,7 @@ impl PanelModel {
                 self.invalidate_list_actions();
                 // Core-initiated hide (paste flow): mirror the state so the
                 // next hotkey toggle shows instead of hides.
-                self.panel_epoch = win32::outside::watch(false);
+                self.panel_epoch = win32::outside::watch(false, self.desktop.event_sender());
                 self.release_gallery(cx);
                 self.visible = false;
                 self.editing_target = None;
@@ -1965,7 +1971,7 @@ impl PanelModel {
 
     pub fn on_toggle_pin_mode(&mut self, _: &TogglePinModeAct, _w: &mut Window, cx: &mut Context<Self>) {
         self.pinned_mode = !self.pinned_mode;
-        self.panel_epoch = win32::outside::watch(self.visible && !self.pinned_mode);
+        self.panel_epoch = win32::outside::watch(self.visible && !self.pinned_mode, self.desktop.event_sender());
         self.shared
             .pinned
             .store(self.pinned_mode, std::sync::atomic::Ordering::SeqCst);
@@ -2571,7 +2577,7 @@ impl PanelModel {
         window.bounds_changed(cx);
         self.visible = true;
         self.last_outside = None;
-        self.panel_epoch = win32::outside::watch(!self.pinned_mode && !self.desktop.quitting);
+        self.panel_epoch = win32::outside::watch(!self.pinned_mode && !self.desktop.quitting, self.desktop.event_sender());
         // Fresh summon: reset the previous search (TieZ keeps the query only
         // while the panel stays open).
         if !self.query.is_empty() {
@@ -2586,11 +2592,12 @@ impl PanelModel {
 
     pub(crate) fn tray_toggle(&mut self,
         target: Option<tiez_core::infrastructure::windows_api::window_tracker::TrayFocus>,
+        down: Option<win32::outside::Press>, up: win32::outside::Press,
         window: &mut Window, cx: &mut Context<Self>,
     ) {
         if self.visible {
             self.hide_without_restore(cx);
-        } else if !self.last_outside.take().is_some_and(|at| at.elapsed().as_millis() < 350) {
+        } else if !self.last_outside.take().zip(down).is_some_and(|(raw, start)| raw.matches_tray(start, up)) {
             // Fallback for Explorer restarts where the icon rectangle was unavailable.
             if let Some(target) = target { target.restore(None); }
             self.show_panel(window, cx);
@@ -2616,7 +2623,7 @@ impl PanelModel {
         if let Some(cancelled) = &self.paste_cancelled {
             cancelled.store(true, std::sync::atomic::Ordering::Release);
         }
-        self.panel_epoch = win32::outside::watch(false);
+        self.panel_epoch = win32::outside::watch(false, self.desktop.event_sender());
         self.tools_open = false;
         self.overlay = Overlay::None;
         self.extensions.editing = None;
@@ -2800,7 +2807,7 @@ impl PanelModel {
     pub fn set_aux_quitting(&mut self, quitting: bool, cx: &mut Context<Self>) {
         self.settings_writes_enabled.store(!quitting, std::sync::atomic::Ordering::SeqCst);
         if quitting {
-            self.panel_epoch = win32::outside::watch(false);
+            self.panel_epoch = win32::outside::watch(false, self.desktop.event_sender());
             self.thumbnails.cancel_outside(|_| false);
             self.release_gallery(cx);
             self.hover_preview_ended(cx);
