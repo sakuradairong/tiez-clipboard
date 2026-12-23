@@ -56,7 +56,7 @@ fn supported(path: &Path) -> bool {
         })
 }
 
-pub fn refresh(core: &Core) -> Result<Vec<String>, String> {
+fn registered(core: &Core) -> Result<Vec<String>, String> {
     let settings = tiez_core::services::settings::get_settings(&core.db)
         .map_err(|_| "无法读取表情收藏设置。")?;
     let mut paths = settings
@@ -68,6 +68,25 @@ pub fn refresh(core: &Core) -> Result<Vec<String>, String> {
     let mut seen = std::collections::HashSet::new();
     paths.retain(|p| !p.to_ascii_lowercase().ends_with(".pending") && seen.insert(p.clone()));
     Ok(paths)
+}
+
+fn normalize(root: &Path, paths: Vec<String>) -> Vec<String> {
+    let mut names = std::collections::HashSet::new();
+    paths.into_iter().filter_map(|raw| {
+        let path = Path::new(&raw);
+        let name = images::favorite_reference(root, path)
+            // Keep unowned legacy names unowned even when the OS resolves
+            // a short alias to a managed-looking name.
+            .filter(|(actual, _)| path.file_name() == actual.file_name())
+            .and_then(|(actual, _)| actual.to_str().map(str::to_owned))
+            .unwrap_or(raw);
+        names.insert(name.clone()).then_some(name)
+    }).collect()
+}
+
+pub fn refresh(core: &Core) -> Result<Vec<String>, String> {
+    let root = data_dir(core).join("emoji_favorites");
+    Ok(normalize(&root, registered(core)?))
 }
 
 fn add_batch(
@@ -137,20 +156,18 @@ pub fn collect_entry(core: &Core, id: i64) -> Result<(Vec<String>, usize), Strin
 }
 
 pub fn remove_favorite(core: &Core, path: &str) -> Result<Vec<String>, String> {
-    let mut paths = refresh(core)?;
-    if !paths.iter().any(|p| p == path) {
-        return Err("此收藏已变化，请刷新。".into());
-    }
+    let mut paths = registered(core)?;
     let root = data_dir(core).join("emoji_favorites");
     if !root.is_absolute() {
         return Err("无法确认收藏目录。".into());
     }
-    paths.retain(|p| p != path);
-    let staged = if paths.iter().any(|p| p.eq_ignore_ascii_case(path)) {
-        None
-    } else {
-        images::PendingRemoval::stage(&root, Path::new(path))?
-    };
+    let index = paths.iter().position(|p| p == path).or_else(|| {
+        let target = images::favorite_reference(&root, Path::new(path))?;
+        paths.iter().position(|p| images::favorite_reference(&root, Path::new(p)).as_ref() == Some(&target))
+    }).ok_or("此收藏已变化，请刷新。")?;
+    let removed = paths.remove(index);
+    let paths = normalize(&root, paths);
+    let staged = images::PendingRemoval::stage(&root, Path::new(&removed), &paths)?;
     if let Err(error) = persist(core, &paths) {
         return Err(match staged {
             Some(file) => {
@@ -195,10 +212,12 @@ pub fn perform_emoji(
         }
         EmojiRequest::EmojiPasteImage { path, destination } => {
             destination.validate_target()?;
-            if !refresh(core)?.contains(&path) {
+            let dir = data_dir(core);
+            let saved = registered(core)?;
+            if !saved.contains(&path) && !normalize(&dir.join("emoji_favorites"), saved).contains(&path) {
                 return Err("收藏已变化，已取消粘贴。".into());
             }
-            let data_url = file_to_data_url(&data_dir(core), Path::new(&path))?;
+            let data_url = file_to_data_url(&dir, Path::new(&path))?;
             runtime.block_on(clipboard_ops::paste_content_transiently(
                 core,
                 &core.db,
@@ -232,11 +251,16 @@ pub fn copy_text(runtime: &'static tokio::runtime::Runtime, text: String) -> Res
 pub fn encode_for_sync(core: &Core) -> Result<Option<String>, String> {
     let root = data_dir(core).join("emoji_favorites");
     let mut payload = String::from("[");
-    for path in refresh(core)? {
-        let path = Path::new(&path);
+    let mut seen = std::collections::HashSet::new();
+    for raw in registered(core)? {
+        let path = Path::new(&raw);
         if !images::favorite_name(path) {
             continue;
         } // registered legacy display-only reference
+        let (actual, id) = images::favorite_reference(&root, path)
+            .filter(|(actual, _)| actual.file_name() == path.file_name())
+            .ok_or("表情同步失败，受管收藏身份无法核对。")?;
+        if !seen.insert((actual, id)) { continue; }
         let source = images::FavoriteSource::open(&root, path)
             .ok_or("表情同步失败，有受管收藏无法读取或超过 8 MiB，未发送部分集合。")?;
         let mime = match path.extension().and_then(|s| s.to_str()) {

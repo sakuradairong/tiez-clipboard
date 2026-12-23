@@ -97,6 +97,20 @@ fn favorite_path(root: &Path, path: &Path) -> bool {
         })
 }
 
+/// Only normalize a registered direct child. Never follow an outside path to
+/// turn it into a managed registration. Use the handle spelling for aliases.
+#[cfg(windows)]
+pub fn favorite_reference(root: &Path, path: &Path) -> Option<(PathBuf, u128)> {
+    if !favorite_path(root, path) || crate::managed_file::ambiguous_component(path) {
+        return None;
+    }
+    let file = crate::managed_file::open_image_source(root, path).ok()?;
+    let actual = crate::managed_file::opened_path(&file).ok()?;
+    let name = actual.file_name()?;
+    let normalized = root.components().collect::<PathBuf>().join(name);
+    Some((normalized, crate::managed_file::identity(&file).ok()?))
+}
+
 fn hashed_stem(path: &Path) -> bool {
     path.file_stem()
         .and_then(|s| s.to_str())
@@ -197,7 +211,7 @@ impl FavoriteBatch {
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
             Err(_) => return Err("无法创建收藏目录。".into()),
         }
-        let path = root.join(content_name("fav", image));
+        let path = root.components().collect::<PathBuf>().join(content_name("fav", image));
         if let Some((_, owned)) = self.created.iter().find(|(p, _)| p == &path) {
             use std::io::Seek;
             let mut file = owned.file.try_clone().map_err(|_| "无法核对本批图片。")?;
@@ -261,8 +275,17 @@ pub struct PendingRemoval {
 
 #[cfg(windows)]
 impl PendingRemoval {
-    pub fn stage(root: &Path, path: &Path) -> Result<Option<Self>, String> {
+    pub fn stage(root: &Path, path: &Path, remaining: &[String]) -> Result<Option<Self>, String> {
         if !favorite_path(root, path) || !favorite_name(path) {
+            return Ok(None);
+        }
+        // Compare the registered names before taking DELETE access. Read-only
+        // validation handles intentionally deny sharing for delete/rename.
+        let Some((actual, id)) = favorite_reference(root, path) else { return Ok(None); };
+        if actual.file_name() != path.file_name() || remaining.iter().any(|other| {
+            favorite_reference(root, Path::new(other))
+                .is_none_or(|(name, other_id)| name == actual || other_id == id)
+        }) {
             return Ok(None);
         }
         let file = match crate::managed_file::OwnedFile::existing(root, path) {
@@ -277,6 +300,7 @@ impl PendingRemoval {
             }
             Err(_) => return Err("无法暂存收藏文件，请稍后重试。".into()),
         };
+        if crate::managed_file::identity(&file.file).ok() != Some(id) { return Ok(None); }
         let original = path.file_name().ok_or("收藏名称无效。")?.to_owned();
         let source = file.file.try_clone().map_err(|_| "无法核对收藏图片。")?;
         if read_image_handle(source, FAVORITE_LIMIT).is_none_or(|image| !verified(path, &image)) {
