@@ -41,6 +41,9 @@ const OP_CURSOR: &str = "cloud_sync_webdav_op_cursor_map";
 const BLOB_CACHE: &str = "cloud_sync_webdav_blob_cache";
 const LAST_PUSH: &str = "cloud_sync_webdav_last_snapshot_push_at";
 const LAST_PULL: &str = "cloud_sync_webdav_last_snapshot_pull_at";
+const SETTINGS_PUSH: &str = "cloud_sync_webdav_last_settings_push_at";
+const SETTINGS_PULL: &str = "cloud_sync_webdav_last_settings_pull_at";
+const EMOJI_PULL: &str = "cloud_sync_webdav_last_emoji_pull_at";
 const LAST_REBUILD: &str = "cloud_sync_webdav_last_head_rebuild_at";
 const SETTINGS_APPLIED: &str = "cloud_sync_settings_applied_at";
 const HTTP_CURSOR: &str = "cloud_sync_cursor";
@@ -53,6 +56,7 @@ pub struct Outcome {
     pub received: usize,
     pub apply_generation: u64,
     pub note: String,
+    pub failed: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -140,18 +144,22 @@ enum Gate {
 
 pub async fn sync_once(core: &Core, cfg: &Config, force_snapshot: bool) -> Result<Outcome, String> {
     ensure_tables(core, cfg.provider == Provider::WebDav)?;
-    let data_dir = crate::extensions::emoji::data_dir(core);
-    let mut notes = Vec::new();
-    let (mut local, revision) = collect_local(core, &cfg.prefs, &data_dir, &mut notes)?;
-    assign_device(&mut local, cfg);
     match cfg.provider {
         Provider::Http => {
-            let mut result = sync_http(core, cfg, &local, revision).await?;
-            result.note = notes.join(" ");
+            let rows = collect_local(core, cfg)?;
+            if rows.unreadable != 0 {
+                return Err("部分历史无法完整读取，HTTP 同步已暂停，未推进游标。".into());
+            }
+            let mut result = sync_http(core, cfg, &rows.items, rows.revision).await?;
+            if rows.excluded > 0 { result.note = policy_notice(rows.excluded); }
             Ok(result)
         }
-        Provider::WebDav => sync_webdav(core, cfg, force_snapshot, local, notes, revision).await,
+        Provider::WebDav => sync_webdav(core, cfg, force_snapshot).await,
     }
+}
+
+fn policy_notice(count: usize) -> String {
+    format!("按来源和隐私策略排除 {count} 条记录。")
 }
 
 fn ensure_tables(core: &Core, need_index: bool) -> Result<(), String> {
@@ -209,7 +217,17 @@ fn assign_device(items: &mut [Item], cfg: &Config) {
     }
 }
 
-fn collect_local<'a>(core: &'a Core, prefs: &Prefs, data_dir: &Path, notes: &mut Vec<String>) -> Result<(Vec<Item>, UploadRevision<'a>), String> {
+struct HistoryRows<'a> {
+    items: Vec<Item>,
+    revision: UploadRevision<'a>,
+    excluded: usize,
+    unreadable: usize,
+}
+
+fn collect_local<'a>(core: &'a Core, cfg: &Config) -> Result<HistoryRows<'a>, String> {
+    let data_dir = core.data_dir.0.lock().map_err(|_| "无法核对历史附件目录。")?.clone();
+    let prefs = &cfg.prefs;
+    let (mut excluded, mut unreadable) = (0, 0);
     let conn = core.db.conn.lock().map_err(|e| e.to_string())?;
     // Connection-local triggers observe every mutation path, including async
     // encryption/alignment and changes to either tag representation.
@@ -239,9 +257,13 @@ fn collect_local<'a>(core: &'a Core, prefs: &Prefs, data_dir: &Path, notes: &mut
                 continue;
             }
             if export_origin(&source, process.as_deref(), &content_type, external,
-                &content, &preview, html_content.as_deref()) == ExportOrigin::Unknown
+                &content, &preview, html_content.as_deref()) == ExportOrigin::Unknown {
+                excluded += 1;
+                continue;
+            }
+            if content.trim().is_empty()
                 || (content_type == "image" && !external && database::sync_inline_image_hash(&content).is_none()) {
-                if notes.is_empty() { notes.push("部分记录来源或内容无法核对，已排除上传。".into()); }
+                unreadable += 1;
                 continue;
             }
             let tags: Vec<String> = serde_json::from_str(&tags_raw).map_err(|err| err.to_string())?;
@@ -249,19 +271,14 @@ fn collect_local<'a>(core: &'a Core, prefs: &Prefs, data_dir: &Path, notes: &mut
                 // Older clients could hydrate a received path from the local
                 // machine. Its provenance cannot now be reconstructed.
                 let inline = (!is_legacy_sync_image_path(&content_type, &content, &source))
-                    .then(|| inline_image(&content, &source, data_dir)).flatten();
+                    .then(|| inline_image(&content, &source, &data_dir)).flatten();
                 match inline {
                     Some(data_url) => content = data_url,
                     None => {
-                        if notes.is_empty() {
-                            notes.push("有图片来源不明、无法验证或超过同步限额。这些图片没有进入本次快照和操作日志。".into());
-                        }
+                        unreadable += 1;
                         continue;
                     }
                 }
-            }
-            if content_type != "image" && content.trim().is_empty() {
-                continue;
             }
             let computed = resolved_hash(&content_type, &content, stored_hash);
             let html_content = html_content.filter(|_| content_type == "rich_text");
@@ -295,7 +312,8 @@ fn collect_local<'a>(core: &'a Core, prefs: &Prefs, data_dir: &Path, notes: &mut
         offset += PAGE;
     }
     items_tombstones(&conn, prefs, &mut items)?;
-    Ok((items, UploadRevision { core, generation }))
+    assign_device(&mut items, cfg);
+    Ok(HistoryRows { items, revision: UploadRevision { core, generation }, excluded, unreadable })
 }
 
 fn items_tombstones(conn: &rusqlite::Connection, prefs: &Prefs, items: &mut Vec<Item>) -> Result<(), String> {
@@ -311,7 +329,7 @@ fn items_tombstones(conn: &rusqlite::Connection, prefs: &Prefs, items: &mut Vec<
     }).map_err(|e| e.to_string())?;
     for row in rows {
         let (content_type, content_hash, hash_version, deleted_at) = row.map_err(|e| e.to_string())?;
-        if content_hash == 0 || !prefs.allows(&content_type) {
+        if content_hash == 0 || content_type == "emoji_sync" || !prefs.allows(&content_type) {
             continue;
         }
         items.push(Item {
@@ -368,7 +386,7 @@ async fn sync_http(core: &Core, cfg: &Config, local: &[Item], upload: UploadRevi
     let remote_max = remote.iter().map(revision).max().unwrap_or(cfg.cursor);
     let next = cfg.cursor.max(parsed.cursor.unwrap_or_default()).max(local_max).max(remote_max);
     core.save_setting(HTTP_CURSOR.into(), next.to_string()).map_err(|e| e.to_string())?;
-    Ok(Outcome { uploaded: entries.len(), received, apply_generation: generation, note: String::new() })
+    Ok(Outcome { uploaded: entries.len(), received, apply_generation: generation, note: String::new(), failed: false })
 }
 
 #[derive(Deserialize)]
@@ -379,21 +397,14 @@ struct HttpBody {
     entries: Vec<Item>,
 }
 
-async fn sync_webdav(
-    core: &Core,
-    cfg: &Config,
-    force_snapshot: bool,
-    local: Vec<Item>,
-    mut notes: Vec<String>,
-    revision: UploadRevision<'_>,
-) -> Result<Outcome, String> {
-    let (deltas, collapsed) = incremental(core, &local)?;
-    let client = http_client()?;
-    let paths = ensure_dirs(&client, cfg).await?;
-    let now = cloud::now_ms();
-    let mut head = resolve_head(core, &client, cfg, &paths, now, &mut notes).await?;
+async fn push_history_ops(
+    core: &Core, client: &reqwest::Client, cfg: &Config, paths: &Paths, head: &mut SyncHead,
+    rows: &HistoryRows<'_>,
+) -> Result<usize, String> {
+    let (deltas, collapsed) = incremental(core, &rows.items)?;
+    let revision = rows.revision;
     let mut cache = load_map(core, BLOB_CACHE);
-    let mut uploaded = 0usize;
+    let mut uploaded = 0;
     if !deltas.is_empty() {
         let published = head.devices.get(&cfg.device_id).map(|d| d.latest_op_seq).unwrap_or(0);
         let mut next_seq = setting_i64(core, LOCAL_SEQ, 0).max(published);
@@ -403,101 +414,147 @@ async fn sync_webdav(
         for item in deltas {
             let (op, bytes) = PendingOp::prepare(item)?;
             if batch.len() == OP_BATCH || bytes > OP_PAYLOAD_BUDGET - batch_bytes {
-                next_seq = publish_ops_batch(&client, cfg, &paths, &mut cache, &batch, next_seq, revision).await?;
+                next_seq = publish_ops_batch(client, cfg, paths, &mut cache, &batch, next_seq, revision).await?;
                 batch.clear();
                 batch_bytes = 0;
             }
             batch_bytes += bytes;
             batch.push(op);
         }
-        next_seq = publish_ops_batch(&client, cfg, &paths, &mut cache, &batch, next_seq, revision).await?;
-        bump(&mut head, &cfg.device_id, |device| device.latest_op_seq = device.latest_op_seq.max(next_seq));
+        next_seq = publish_ops_batch(client, cfg, paths, &mut cache, &batch, next_seq, revision).await?;
+        bump(head, &cfg.device_id, |device| device.latest_op_seq = device.latest_op_seq.max(next_seq));
         head.updated_at = cloud::now_ms();
-        put_head(&client, cfg, &paths.head, &head).await?;
+        put_head(client, cfg, &paths.head, head).await?;
         replace_index(core, &collapsed)?;
         uploaded += count;
     }
 
+    save_map(core, BLOB_CACHE, &cache);
+    Ok(uploaded)
+}
+
+async fn sync_webdav(core: &Core, cfg: &Config, force: bool) -> Result<Outcome, String> {
+    // A valid shared head is a prerequisite. After that point each collection
+    // owns its own completion marker and never interprets another one's text.
+    let client = http_client()?;
+    let paths = ensure_dirs(&client, cfg).await?;
+    let now = cloud::now_ms();
+    let mut errors = Vec::new();
+    let mut head = resolve_head(core, &client, cfg, &paths, now, &mut errors).await?;
+    let (mut uploaded, mut received, mut excluded) = (0, 0, 0);
+    let mut history_complete = false;
+    match collect_local(core, cfg) {
+        Ok(rows) => {
+            excluded = rows.excluded;
+            history_complete = rows.unreadable == 0;
+            if !history_complete {
+                errors.push(format!("{} 条历史读取失败，保留原设备快照和日志。", rows.unreadable));
+            }
+            match push_history_ops(core, &client, cfg, &paths, &mut head, &rows).await {
+                Ok(n) => uploaded += n,
+                Err(e) => {
+                    history_complete = false;
+                    errors.push(format!("历史日志发布失败：{e}"));
+                }
+            }
+        }
+        Err(e) => errors.push(format!("历史读取失败，保留原快照和日志：{e}")),
+    }
+
     let mut blocked = HashSet::new();
-    let (mut received, mut generation, stale) = pull_ops(core, &client, cfg, &paths, &head, &mut notes, &mut blocked).await?;
+    let stale = match pull_ops(core, &client, cfg, &paths, &head, &mut errors, &mut blocked).await {
+        Ok((count, _, stale)) => { received += count; stale }
+        Err(e) => { errors.push(format!("拉取日志失败：{e}")); false }
+    };
     if stale {
-        if let Ok(rebuilt) = rebuild_head(&client, cfg, &paths, &head, &mut notes).await {
-            if rebuilt != head {
+        match rebuild_head(&client, cfg, &paths, &head, &mut errors).await {
+            Ok(rebuilt) if rebuilt != head => {
                 head = rebuilt;
                 head.updated_at = cloud::now_ms();
                 if let Err(err) = put_head(&client, cfg, &paths.head, &head).await {
-                    notes.push(err);
-                } else {
-                    save_i64(core, LAST_REBUILD, now).ok();
-                }
+                    errors.push(err);
+                } else if let Err(err) = save_i64(core, LAST_REBUILD, now) { errors.push(err); }
             }
+            Ok(_) => {}
+            Err(e) => errors.push(format!("设备头重建失败：{e}")),
         }
-        let (extra, extra_gen) = pull_ops_listed(core, &client, cfg, &paths, &mut notes, &mut blocked).await?;
-        received += extra;
-        if extra_gen != 0 {
-            generation = extra_gen;
-        }
-        let (snap, snap_gen) = pull_snapshots(core, &client, cfg, &paths, &head, &mut notes).await?;
-        received += snap;
-        if snap_gen != 0 {
-            generation = snap_gen;
+        match pull_ops_listed(core, &client, cfg, &paths, &mut errors, &mut blocked).await {
+            Ok((n, _)) => received += n,
+            Err(e) => errors.push(format!("补拉日志失败：{e}")),
         }
     }
 
+    let interval = cfg.snapshot_interval_secs;
+    let scheduled = |key: &str| force || due(setting_i64(core, key, 0), now, interval);
+    let mark = |key: &str, errors: &mut Vec<String>| {
+        if let Err(e) = save_i64(core, key, now) { errors.push(format!("同步进度保存失败：{e}")); }
+    };
+    let cold = progress_map(core, OP_CURSOR).is_ok_and(|map| map.is_empty());
+    if stale || force || due(setting_i64(core, LAST_PULL, 0), now, pull_interval(cold, interval)) {
+        match pull_snapshots(core, &client, cfg, &paths, &head, &mut errors).await {
+            Ok(progress) => {
+                received += progress.count;
+                if progress.complete { mark(LAST_PULL, &mut errors); }
+            }
+            Err(e) => errors.push(format!("历史快照拉取失败：{e}")),
+        }
+    }
+    if scheduled(SETTINGS_PULL) {
+        match pull_settings(core, &client, cfg, &paths, &head).await {
+            Ok(n) => { received += n; mark(SETTINGS_PULL, &mut errors); }
+            Err(e) => errors.push(format!("设置拉取失败：{e}")),
+        }
+    }
     if cfg.prefs.emoji {
-        let pull = force_snapshot || stale || due(setting_i64(core, LAST_PULL, 0), now, cfg.snapshot_interval_secs);
-        if pull {
-            received += pull_emoji(core, &client, cfg, &paths, &blocked, &mut notes).await?;
+        let pull_key = format!("{EMOJI_PULL}_{:x}", emoji_target(cfg, &paths));
+        if stale || scheduled(&pull_key) {
+            match pull_emoji(core, &client, cfg, &paths, &blocked, &mut errors).await {
+                Ok(progress) => {
+                    received += progress.count;
+                    if progress.complete { mark(&pull_key, &mut errors); }
+                }
+                Err(e) => errors.push(format!("表情快照拉取失败：{e}")),
+            }
         }
-        uploaded += push_emoji(core, &client, cfg, &paths, &mut head).await?;
-    }
-    save_map(core, BLOB_CACHE, &cache);
-
-    let cursors = load_map(core, OP_CURSOR);
-    let pull_snapshot = force_snapshot || due(setting_i64(core, LAST_PULL, 0), now, pull_interval(cursors.is_empty(), cfg.snapshot_interval_secs));
-    let images_withheld = notes.iter().any(|note| note.contains("没有进入本次快照"));
-    let push_snapshot = !images_withheld && (force_snapshot || due(setting_i64(core, LAST_PUSH, 0), now, cfg.snapshot_interval_secs));
-    if images_withheld {
-        notes.push("因为有图片没读出来，本次没有覆盖设备快照，避免用不完整内容替换已有快照。".into());
-    }
-    if pull_snapshot {
-        let (snap, snap_gen) = pull_snapshots(core, &client, cfg, &paths, &head, &mut notes).await?;
-        received += snap;
-        if snap_gen != 0 {
-            generation = snap_gen;
+        match push_emoji(core, &client, cfg, &paths, &mut head).await {
+            Ok(n) => uploaded += n,
+            Err(e) => errors.push(format!("表情同步失败，保留已有集合：{e}")),
         }
-        received += pull_settings(core, &client, cfg, &paths, &head, &mut notes).await?;
-        save_i64(core, LAST_PULL, now).ok();
     }
-    if push_snapshot {
-        // Inbound merges above legitimately change the generation. Collect
-        // again so the snapshot carries only the current public view.
-        let data_dir = crate::extensions::emoji::data_dir(core);
-        let mut snapshot_notes = Vec::new();
-        let (mut fresh, snapshot_revision) = collect_local(core, &cfg.prefs, &data_dir, &mut snapshot_notes)?;
-        assign_device(&mut fresh, cfg);
-        let result = if snapshot_notes.is_empty() {
-            push_full_snapshot(core, &client, cfg, &paths, &fresh, &mut head, snapshot_revision).await
-        } else {
-            Err(snapshot_notes.join(" "))
-        };
-        match result {
-            Ok((count, seq)) => {
-                uploaded += count;
-                save_i64(core, LAST_PUSH, now).ok();
-                if let Err(err) = cleanup_own_ops(&client, cfg, &paths.ops, seq, &fresh).await {
-                    notes.push(format!("快照已发布，清理自己的旧操作日志失败：{err}"));
+    if history_complete && scheduled(LAST_PUSH) {
+        // Inbound merges can change the local generation. Recollect and check
+        // the exact rows used for the snapshot before considering cleanup.
+        match collect_local(core, cfg) {
+            Ok(rows) if rows.unreadable == 0 => {
+                excluded = rows.excluded;
+                match push_full_snapshot(core, &client, cfg, &paths, &rows.items, &mut head, rows.revision).await {
+                    Ok((count, seq)) => {
+                        uploaded += count;
+                        mark(LAST_PUSH, &mut errors);
+                        if let Err(e) = cleanup_own_ops(&client, cfg, &paths.ops, seq, &rows.items).await {
+                            errors.push(format!("已发布历史快照，日志清理失败：{e}"));
+                        }
+                    }
+                    Err(e) => errors.push(format!("历史快照发布失败：{e}")),
                 }
             }
-            Err(err) => notes.push(err),
+            Ok(_) => errors.push("历史复核失败，保留已有快照和日志。".into()),
+            Err(e) => errors.push(format!("历史复核失败，保留已有快照和日志：{e}")),
         }
     }
-    // Only the HTTP endpoint can acknowledge its own outbound revisions.
+    if scheduled(SETTINGS_PUSH) {
+        match push_settings(core, &client, cfg, &paths, &mut head).await {
+            Ok(n) => { uploaded += n; mark(SETTINGS_PUSH, &mut errors); }
+            Err(e) => errors.push(format!("设置发布失败：{e}")),
+        }
+    }
+    let failed = !errors.is_empty();
+    let mut notices = errors;
+    if excluded > 0 { notices.push(policy_notice(excluded)); }
     Ok(Outcome {
-        uploaded,
-        received,
-        apply_generation: if cloud::apply_active() { cloud::generation() } else { generation },
-        note: notes.join(" "),
+        uploaded, received, failed,
+        apply_generation: if cloud::apply_active() { cloud::generation() } else { 0 },
+        note: notices.join(" "),
     })
 }
 
@@ -543,23 +600,29 @@ async fn push_full_snapshot(
         device.snapshot_updated_at = device.snapshot_updated_at.max(stamp);
         device.snapshot_op_seq = device.snapshot_op_seq.max(seq);
     });
-    let settings = syncable_settings(core);
+    head.updated_at = cloud::now_ms();
+    put_head(client, cfg, &paths.head, head).await.map_err(|err| {
+        format!("设备快照已上传，但设备头未更新，保留操作日志。{err}")
+    })?;
+    Ok((local.len(), seq))
+}
+
+async fn push_settings(
+    core: &Core, client: &reqwest::Client, cfg: &Config, paths: &Paths, head: &mut SyncHead,
+) -> Result<usize, String> {
+    let settings = syncable_settings(core)?;
     let settings_body = serde_json::to_vec(&serde_json::json!({
         "device_id": cfg.device_id,
         "updated_at": cloud::now_ms(),
         "settings": settings,
     })).map_err(|e| e.to_string())?;
     let settings_rel = format!("{}/{}.json", paths.settings.trim_end_matches('/'), cfg.device_id);
-    put_guarded(client, cfg, &settings_rel, settings_body, Gate::Settings, None).await.map_err(|err| {
-        format!("{err} 设备快照已上传，但设置快照和 head.json 没有更新，也没有删除操作日志。")
-    })?;
-    let settings_at = cloud::now_ms();
-    bump(head, &cfg.device_id, |device| device.settings_updated_at = device.settings_updated_at.max(settings_at));
-    head.updated_at = cloud::now_ms();
-    put_head(client, cfg, &paths.head, head).await.map_err(|err| {
-        format!("{err} 快照文件已上传，但 head.json 没有更新，其他设备不会把它当作新快照，操作日志也没有删除。")
-    })?;
-    Ok((local.len() + settings.len(), seq))
+    put_guarded(client, cfg, &settings_rel, settings_body, Gate::Settings, None).await?;
+    let stamp = cloud::now_ms();
+    bump(head, &cfg.device_id, |device| device.settings_updated_at = device.settings_updated_at.max(stamp));
+    head.updated_at = stamp;
+    put_head(client, cfg, &paths.head, head).await?;
+    Ok(settings.len())
 }
 
 async fn resolve_head(
@@ -694,7 +757,7 @@ async fn pull_ops(
     core: &Core, client: &reqwest::Client, cfg: &Config, paths: &Paths,
     head: &SyncHead, notes: &mut Vec<String>, blocked: &mut HashSet<String>,
 ) -> Result<(usize, u64, bool), String> {
-    let mut cursors = load_cursor_map(core);
+    let mut cursors = progress_map(core, OP_CURSOR)?;
     let (mut received, mut generation, mut stale, mut pulled) = (0, 0, false, 0);
     'devices: for (id, device) in &head.devices {
         let mut last = cursors.get(id).copied().unwrap_or(0);
@@ -733,7 +796,7 @@ async fn pull_ops_listed(
     notes: &mut Vec<String>, blocked: &mut HashSet<String>,
 ) -> Result<(usize, u64), String> {
     let refs = list_ops(client, cfg, &paths.ops).await?;
-    let mut cursors = load_cursor_map(core);
+    let mut cursors = progress_map(core, OP_CURSOR)?;
     let (mut received, mut generation) = (0, 0);
     for (id, seq) in refs {
         let last = cursors.get(&id).copied().unwrap_or(0);
@@ -755,6 +818,11 @@ async fn pull_ops_listed(
     Ok((received, generation))
 }
 
+struct PullProgress {
+    count: usize,
+    complete: bool,
+}
+
 async fn pull_snapshots(
     core: &Core,
     client: &reqwest::Client,
@@ -762,7 +830,8 @@ async fn pull_snapshots(
     paths: &Paths,
     head: &SyncHead,
     notes: &mut Vec<String>,
-) -> Result<(usize, u64), String> {
+) -> Result<PullProgress, String> {
+    let mut complete = true;
     let mut devices: Vec<(String, i64)> = head
         .devices
         .iter()
@@ -774,15 +843,20 @@ async fn pull_snapshots(
     for (device_id, _) in devices.into_iter().take(MAX_DEVICES) {
         let rel = format!("{}/{device_id}.json", paths.devices.trim_end_matches('/'));
         match fetch_doc(client, cfg, &rel).await? {
-            Doc::Missing => notes.push(format!("{rel} 在 head 中有记录，但文件不存在。没有用空快照覆盖本地。")),
+            Doc::Missing => {
+                complete = false;
+                notes.push(format!("{rel} 在 head 中有记录，但文件不存在。没有用空快照覆盖本地。"));
+            }
             Doc::Value(value) => {
                 if let Err(err) = gate(&value, Gate::Snapshot, &rel) {
+                    complete = false;
                     notes.push(format!("{err} 没有合并这份快照，也没有把它写回去。"));
                     continue;
                 }
                 let mut snapshot: DeviceSnapshot = match serde_json::from_value(value) {
                     Ok(snapshot) => snapshot,
                     Err(err) => {
+                        complete = false;
                         notes.push(format!("{rel} 字段类型不符：{err}。没有合并，也没有覆盖。"));
                         continue;
                     }
@@ -793,8 +867,8 @@ async fn pull_snapshots(
         }
     }
     remote.sort_by_key(revision);
-    let (count, generation) = apply_complete(core, &mut remote, &cfg.prefs)?;
-    Ok((count, generation))
+    let (count, _) = apply_complete(core, &mut remote, &cfg.prefs)?;
+    Ok(PullProgress { count, complete })
 }
 
 #[derive(Deserialize)]
@@ -808,7 +882,6 @@ async fn pull_settings(
     cfg: &Config,
     paths: &Paths,
     head: &SyncHead,
-    notes: &mut Vec<String>,
 ) -> Result<usize, String> {
     let last = setting_i64(core, SETTINGS_APPLIED, 0);
     let Some((device_id, latest)) = head
@@ -824,17 +897,14 @@ async fn pull_settings(
         return Ok(0);
     }
     let rel = format!("{}/{device_id}.json", paths.settings.trim_end_matches('/'));
-    let Doc::Value(value) = fetch_doc(client, cfg, &rel).await? else { return Ok(0) };
-    if let Err(err) = gate(&value, Gate::Settings, &rel) {
-        notes.push(format!("{err} 没有把这份设置写入本地。"));
-        return Ok(0);
-    }
+    let Doc::Value(value) = fetch_doc(client, cfg, &rel).await? else { return Err("设备设置快照缺失。".into()) };
+    gate(&value, Gate::Settings, &rel)?;
     let updated = value.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
     if updated <= last {
         return Ok(0);
     }
     let Some(map) = value.get("settings").and_then(Value::as_object) else { return Ok(0) };
-    let current = syncable_settings(core);
+    let current = syncable_settings(core)?;
     let mut changed = 0usize;
     for (key, raw) in map {
         let Some(text) = raw.as_str().filter(|value| settings_value_allowed(key, value)) else { continue };
@@ -1630,25 +1700,30 @@ async fn push_emoji(
     Ok(1)
 }
 
+fn emoji_target(cfg: &Config, paths: &Paths) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (&cfg.url, &cfg.username, &paths.emoji, &cfg.device_id).hash(&mut hasher);
+    hasher.finish()
+}
+
 async fn pull_emoji(
     core: &Core, client: &reqwest::Client, cfg: &Config, paths: &Paths,
     blocked: &HashSet<String>, notes: &mut Vec<String>,
-) -> Result<usize, String> {
-    use std::hash::{Hash, Hasher};
+) -> Result<PullProgress, String> {
     let mut count = 0;
+    let mut complete = blocked.is_empty();
     // This is an independent receipt, never an acknowledgement of history.
     // A new destination must not inherit a previous account's success.
-    let mut hasher = std::collections::hash_map::DefaultHasher::new();
-    (&cfg.url, &cfg.username, &paths.emoji, &cfg.device_id).hash(&mut hasher);
-    let key = format!("cloud_sync_emoji_receipts_{:x}", hasher.finish());
-    let mut receipts = load_map(core, &key);
+    let key = format!("cloud_sync_emoji_receipts_{:x}", emoji_target(cfg, paths));
+    let mut receipts = progress_map(core, &key)?;
     for id in list_json_ids(client, cfg, &paths.emoji).await? {
         if same_device(&id, &cfg.device_id) || blocked.contains(&id)
             || normalize_id(&id).as_ref() != Some(&id) { continue; }
         let (seq, mut item) = match read_emoji(client, cfg, paths, &id).await {
             Ok(Some(snapshot)) => snapshot,
-            Ok(None) => continue,
-            Err(e) => { notes.push(format!("表情快照读取失败：{e}")); continue; }
+            Ok(None) => { complete = false; notes.push("已列出的表情快照缺失。".into()); continue; }
+            Err(e) => { complete = false; notes.push(format!("表情快照读取失败：{e}")); continue; }
         };
         let receipt = format!("{id}:{}", item.content_hash);
         if receipts.get(&receipt) == Some(&seq) { continue; }
@@ -1658,13 +1733,15 @@ async fn pull_emoji(
                 receipts.retain(|k, _| !k.starts_with(&format!("{id}:")));
                 receipts.insert(receipt, seq);
             }
-            Ok(_) => notes.push("表情快照未完整应用，下次重试。".into()),
-            Err(err) => notes.push(format!("表情同步失败，未确认此快照。{err}")),
+            Ok(_) => { complete = false; notes.push("表情快照未完整应用，下次重试。".into()); }
+            Err(err) => { complete = false; notes.push(format!("表情同步失败，未确认此快照。{err}")); }
         }
     }
-    core.save_setting(key, serde_json::to_string(&receipts).map_err(|e| e.to_string())?)
-        .map_err(|_| "表情快照接收记录保存失败，下次重试。")?;
-    Ok(count)
+    if count != 0 {
+        core.save_setting(key, serde_json::to_string(&receipts).map_err(|e| e.to_string())?)
+            .map_err(|_| "表情快照接收记录保存失败，下次重试。")?;
+    }
+    Ok(PullProgress { count, complete })
 }
 
 fn emoji_op(core: &Core, device_id: &str) -> Result<Option<Item>, String> {
@@ -1701,12 +1778,16 @@ const SYNCABLE_SETTINGS: &[&str] = &[
     "app.item_font_size", "app.tag_font_size", "app.custom_background_opacity",
 ];
 
-fn syncable_settings(core: &Core) -> BTreeMap<String, String> {
+fn syncable_settings(core: &Core) -> Result<BTreeMap<String, String>, String> {
     use tiez_core::infrastructure::repository::settings_repo::SettingsRepository;
-    SYNCABLE_SETTINGS.iter().filter_map(|&key| {
-        let value = core.db.settings_repo.get(key).ok().flatten()?;
-        settings_value_allowed(key, &value).then(|| (key.to_owned(), value))
-    }).collect()
+    let mut settings = BTreeMap::new();
+    for &key in SYNCABLE_SETTINGS {
+        let value = core.db.settings_repo.get(key).map_err(|_| "无法完整读取同步设置，已保留旧快照。")?;
+        if let Some(value) = value.filter(|v| settings_value_allowed(key, v)) {
+            settings.insert(key.to_owned(), value);
+        }
+    }
+    Ok(settings)
 }
 
 fn settings_value_allowed(key: &str, value: &str) -> bool {
@@ -1745,8 +1826,14 @@ fn save_map(core: &Core, key: &str, map: &HashMap<String, i64>) {
     let _ = core.save_setting(key.into(), payload);
 }
 
-fn load_cursor_map(core: &Core) -> HashMap<String, i64> {
-    load_map(core, OP_CURSOR)
+fn progress_map(core: &Core, key: &str) -> Result<HashMap<String, i64>, String> {
+    use tiez_core::infrastructure::repository::settings_repo::SettingsRepository;
+    let Some(raw) = core.db.settings_repo.get(key).map_err(|_| "无法读取同步进度，已保留原记录。")?
+        else { return Ok(HashMap::new()); };
+    let map: HashMap<String, i64> = serde_json::from_str(&raw)
+        .map_err(|_| "同步进度格式异常，已保留原记录。")?;
+    if map.values().any(|v| *v < 0) { return Err("同步进度无效，已保留原记录。".into()); }
+    Ok(map)
 }
 
 fn save_cursor_map(core: &Core, map: &HashMap<String, i64>) -> Result<(), String> {
