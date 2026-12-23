@@ -263,7 +263,9 @@ fn authorize_entry_paste(
     if matches!(kind.as_str(), "file" | "video") && (from_sync || !external) {
         kind = "text".into();
     }
-    if from_sync {
+    if kind != "rich_text" {
+        html = None;
+    } else if from_sync {
         html = html.as_deref().and_then(crate::services::clipboard::strip_sync_rich_markers);
     }
     Ok((content, kind, html))
@@ -757,6 +759,7 @@ async fn prepare_clipboard_payload_for_panel(
     attachment_root: Option<&std::path::Path>,
 ) -> AppResult<()> {
     let (content_hash, current_time) = calculate_content_hash(content);
+    let html_content = html_content.filter(|_| content_type == "rich_text");
     let rich_alt_hash = if paste_with_format {
         html_content
             .map(crate::services::clipboard::repair_html_fragment)
@@ -868,7 +871,7 @@ async fn copy_content_to_system_clipboard(
                 return Err(AppError::Validation("文件列表包含无效路径，无法以文件格式粘贴。".into()));
             }
         }
-        ct if ct == "rich_text" || (paste_with_format && html_content.is_some()) => {
+        "rich_text" => {
             if let Some(html) = html_content {
                 if paste_with_format {
                     #[cfg(not(target_os = "windows"))]

@@ -235,12 +235,12 @@ fn collect_local<'a>(core: &'a Core, prefs: &Prefs, data_dir: &Path, notes: &mut
         let count = rows.len() as i64;
         for (content_type, mut content, stored_hash, html_content, source, timestamp,
              sync_at, sync_by, preview, pinned, tags_raw, use_count, pinned_order, hash_version, process, external) in rows {
-            use tiez_core::domain::models::{export_origin, reserved_payload, ExportOrigin};
+            use tiez_core::domain::models::{export_origin, ExportOrigin};
             if !prefs.allows(&content_type) {
                 continue;
             }
-            if export_origin(&source, process.as_deref(), &content_type, external, &content) == ExportOrigin::Unknown
-                || reserved_payload(&content, &preview, html_content.as_deref())
+            if export_origin(&source, process.as_deref(), &content_type, external,
+                &content, &preview, html_content.as_deref()) == ExportOrigin::Unknown
                 || (content_type == "image" && !external && database::sync_inline_image_hash(&content).is_none()) {
                 if notes.is_empty() { notes.push("部分记录来源或内容无法核对，已排除上传。".into()); }
                 continue;
@@ -265,6 +265,7 @@ fn collect_local<'a>(core: &'a Core, prefs: &Prefs, data_dir: &Path, notes: &mut
                 continue;
             }
             let computed = resolved_hash(&content_type, &content, stored_hash);
+            let html_content = html_content.filter(|_| content_type == "rich_text");
             items.push(Item {
                 content_type,
                 content,

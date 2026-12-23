@@ -110,7 +110,7 @@ impl Core {
         use crate::error::AppError;
         let entry = self.public_snapshot(id)?.entry;
         if export_origin(&entry.source_app, entry.source_app_path.as_deref(), &entry.content_type,
-            entry.is_external, &entry.content) == ExportOrigin::Unknown {
+            entry.is_external, &entry.content, &entry.preview, entry.html_content.as_deref()) == ExportOrigin::Unknown {
             return Err(AppError::Validation("无法确认条目来源或内容归属，已阻止导出。".into()));
         }
         if entry.content_type == "image" {

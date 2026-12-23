@@ -1549,6 +1549,7 @@ pub(crate) fn import_sync_entry(
 
     const MAX_SYNC_TEXT: usize = 24 * 1024 * 1024;
     if content.trim().is_empty() || database::has_sensitive_tag(tags)
+        || !crate::domain::models::sync_html_matches(kind, html)
         || !matches!(kind, "text" | "code" | "url" | "rich_text" | "file" | "video" | "image")
         || (kind != "image" && content.len() > MAX_SYNC_TEXT)
         || html.is_some_and(|html| html.len() > MAX_SYNC_TEXT)
