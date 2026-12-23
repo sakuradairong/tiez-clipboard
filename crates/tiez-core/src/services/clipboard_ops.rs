@@ -5,10 +5,8 @@ use crate::error::{AppError, AppResult};
 use crate::infrastructure::repository::clipboard_repo::ClipboardRepository;
 use crate::infrastructure::repository::settings_repo::SettingsRepository;
 use crate::services::clipboard::{
-    attach_rich_image_fallback, attach_rich_named_formats,
-    capture_preserved_named_formats_from_clipboard, clipboard_image_fallback_data_url,
-    extract_animated_image_data_url_from_html, extract_first_image_data_url_from_html,
-    parse_cf_html, split_rich_html_and_image_fallback, split_rich_html_and_named_formats,
+    extract_first_image_data_url_from_html, split_rich_html_and_image_fallback,
+    split_rich_html_and_named_formats,
 };
 #[cfg(not(target_os = "windows"))]
 use base64::{engine::general_purpose, Engine as _};
@@ -31,6 +29,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
 };
 
+#[cfg(any(not(windows), test))]
 #[derive(Clone, PartialEq, Eq)]
 enum ClipboardSnapshot {
     Empty,
@@ -55,75 +54,6 @@ fn resolve_rich_image_fallback_bytes(payload: &str) -> Option<Vec<u8>> {
     let bytes = crate::database::decode_image_payload(value)?;
     crate::database::bounded_image_format(&bytes)?;
     Some(bytes)
-}
-
-#[cfg(target_os = "windows")]
-fn capture_clipboard_snapshot() -> ClipboardSnapshot {
-    #[cfg(target_os = "windows")]
-    unsafe {
-        if let Some(files) =
-            crate::infrastructure::windows_api::win_clipboard::get_clipboard_files()
-        {
-            if !files.is_empty() {
-                return ClipboardSnapshot::Files { paths: files };
-            }
-        }
-    }
-
-    let text = crate::infrastructure::windows_api::win_clipboard::read_bounded_text()
-        .ok()
-        .flatten()
-        .filter(|value| !value.is_empty());
-
-    #[cfg(target_os = "windows")]
-    {
-        if let Some(text_value) = text.clone() {
-            if let Some(html_raw) = unsafe {
-                crate::infrastructure::windows_api::win_clipboard::get_clipboard_raw_format(
-                    "HTML Format",
-                )
-            } {
-                if let Some(html) =
-                    parse_cf_html(&html_raw).filter(|value| !value.trim().is_empty())
-                {
-                    let html_animated_gif_fallback =
-                        extract_animated_image_data_url_from_html(&html);
-                    let mut html_to_store = html;
-
-                    if let Some(data_url) =
-                        html_animated_gif_fallback.or_else(clipboard_image_fallback_data_url)
-                    {
-                        html_to_store = attach_rich_image_fallback(&html_to_store, &data_url);
-                    }
-
-                    let preserved_named_formats =
-                        capture_preserved_named_formats_from_clipboard(None);
-                    if !preserved_named_formats.is_empty() {
-                        html_to_store =
-                            attach_rich_named_formats(&html_to_store, &preserved_named_formats);
-                    }
-
-                    return ClipboardSnapshot::Text {
-                        text: text_value,
-                        html: Some(html_to_store),
-                    };
-                }
-            }
-        }
-
-        if let Some(data_url) = clipboard_image_fallback_data_url() {
-            return ClipboardSnapshot::Image { data_url };
-        }
-    }
-
-    if let Some(text_value) = text {
-        return ClipboardSnapshot::Text {
-            text: text_value,
-            html: None,
-        };
-    }
-
-    ClipboardSnapshot::Empty
 }
 
 #[cfg(not(target_os = "windows"))]
@@ -186,22 +116,12 @@ fn capture_clipboard_snapshot() -> ClipboardSnapshot {
     })
 }
 
+#[cfg(not(windows))]
 async fn restore_clipboard_snapshot(snapshot: ClipboardSnapshot) -> AppResult<()> {
     match snapshot {
         ClipboardSnapshot::Empty => {
-            #[cfg(target_os = "windows")]
-            unsafe {
-                crate::infrastructure::windows_api::win_clipboard::clear_clipboard()
-                    .map_err(AppError::Internal)?;
-            }
-
-            #[cfg(not(target_os = "windows"))]
-            {
-                let mut clipboard = arboard::Clipboard::new().map_err(AppError::from)?;
-                clipboard
-                    .clear()
-                    .map_err(|e| AppError::Internal(format!("Clipboard error: {}", e)))?;
-            }
+            let mut clipboard = arboard::Clipboard::new().map_err(AppError::from)?;
+            clipboard.clear().map_err(|e| AppError::Internal(format!("Clipboard error: {}", e)))?;
 
             Ok(())
         }
@@ -518,6 +438,11 @@ pub async fn paste_content_transiently(
     id: i64,
     paste_with_format: Option<bool>,
 ) -> AppResult<()> {
+    #[cfg(windows)]
+    let (previous_clipboard, sequence) =
+        crate::infrastructure::windows_api::win_clipboard::TransientSnapshot::capture()
+            .map_err(AppError::Validation)?;
+    #[cfg(not(windows))]
     let previous_clipboard = capture_clipboard_snapshot();
     let mut html_content: Option<String> = None;
 
@@ -536,16 +461,21 @@ pub async fn paste_content_transiently(
         }
     }
 
-    remember_recent_paste(
-        core,
-        &content,
-        &current_type,
-        html_content.as_deref(),
-    );
-    handle_window_focus_for_paste(core).await.map_err(|error| {
-        clear_recent_paste_marker(core);
-        error
-    })?;
+    handle_window_focus_for_paste(core).await?;
+    #[cfg(windows)]
+    let destination = {
+        let target = PasteTarget::capture().ok_or_else(|| AppError::Validation(
+            "无法确认临时粘贴的目标窗口，已取消。".into()))?;
+        let panel = core.host.panel_hwnd().ok_or_else(|| AppError::Validation(
+            "无法确认临时剪贴板所有者，已取消。".into()))?;
+        PanelPaste::new(target, panel, sequence, Default::default())
+    };
+    #[cfg(windows)]
+    let guard = Some(&destination);
+    #[cfg(not(windows))]
+    let guard = None;
+    #[cfg(not(windows))]
+    remember_recent_paste(core, &content, &current_type, html_content.as_deref());
 
     prepare_saved_clipboard_payload(
         core,
@@ -554,12 +484,13 @@ pub async fn paste_content_transiently(
         html_content.as_deref(),
         paste_with_format
             .unwrap_or(current_type == "rich_text" && html_content.as_deref().is_some()),
-        None,
+        guard,
     )
     .await.map_err(|error| {
         clear_recent_paste_marker(core);
         error
     })?;
+    #[cfg(not(windows))]
     let temporary_clipboard = capture_clipboard_snapshot();
 
     let paste_result = perform_paste_action(
@@ -571,7 +502,7 @@ pub async fn paste_content_transiently(
         &current_type,
         html_content.as_deref(),
         None,
-        None,
+        guard,
     )
     .await;
 
@@ -583,6 +514,11 @@ pub async fn paste_content_transiently(
 
     // Do not overwrite a clipboard value created by the target application or
     // by the user while the transient paste was in flight.
+    #[cfg(windows)]
+    let restore_result = previous_clipboard.restore(
+        HWND(destination.panel as _), destination.sequence.load(Ordering::Acquire),
+    ).map_err(AppError::Validation);
+    #[cfg(not(windows))]
     let restore_result = if capture_clipboard_snapshot() == temporary_clipboard {
         restore_clipboard_snapshot(previous_clipboard).await
     } else {

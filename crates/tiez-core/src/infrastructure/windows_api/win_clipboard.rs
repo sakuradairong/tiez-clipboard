@@ -556,14 +556,103 @@ pub fn get_clipboard_sequence_number() -> u32 {
     unsafe { windows::Win32::System::DataExchange::GetClipboardSequenceNumber() }
 }
 
-pub unsafe fn clear_clipboard() -> Result<(), String> {
-    if OpenClipboard(None).is_err() {
-        return Err("Cannot open clipboard".into());
+// Keep the original HGLOBAL formats together, including empty text and any
+// formatting. No decoded approximation is used to decide whether to clear.
+enum SnapshotContents {
+    ConfirmedEmpty,
+    Saved(ClipboardFormats),
+}
+
+pub(crate) struct TransientSnapshot(SnapshotContents);
+
+impl TransientSnapshot {
+    pub(crate) fn capture() -> Result<(Self, u32), String> {
+        use windows::Win32::Foundation::{GetLastError, SetLastError, ERROR_SUCCESS};
+        const UNREADABLE: &str = "无法完整保存原剪贴板（读取失败、格式不支持或超限，文本上限 4 MiB），已取消临时粘贴。";
+        const CF_BITMAP: u32 = 2;
+        const CF_OEMTEXT: u32 = 7;
+        unsafe {
+            let clipboard = OpenClipboardGuard::read().ok_or(UNREADABLE)?;
+            let sequence = get_clipboard_sequence_number();
+            if sequence == 0 { return Err(UNREADABLE.into()); }
+            let mut formats = Vec::new();
+            let mut remaining = 128 * 1024 * 1024;
+            let mut bitmap = false;
+            let mut format = 0;
+            loop {
+                SetLastError(ERROR_SUCCESS);
+                format = EnumClipboardFormats(format);
+                if format == 0 {
+                    if GetLastError() != ERROR_SUCCESS { return Err(UNREADABLE.into()); }
+                    break;
+                }
+                if formats.len() >= 64 { return Err(UNREADABLE.into()); }
+                let limit = match format {
+                    CF_TEXT | CF_OEMTEXT | CF_UNICODETEXT => 4 * 1024 * 1024,
+                    CF_LOCALE => 64,
+                    CF_HDROP => 1024 * 1024,
+                    CF_DIB | CF_DIBV5 => MAX_IMAGE_BYTES,
+                    // Windows synthesizes CF_BITMAP from a saved DIB. Never
+                    // treat a GDI handle as an HGLOBAL.
+                    CF_BITMAP => { bitmap = true; continue; }
+                    0xc000..=0xffff => {
+                        let name = clipboard_format_name(format).ok_or(UNREADABLE)?;
+                        if named_image(&name) { 16 * 1024 * 1024 } else { MAX_NAMED_BYTES }
+                    }
+                    _ => return Err(UNREADABLE.into()),
+                };
+                let source = LockedClipboardBuffer::read(format, limit.min(remaining), &clipboard)
+                    .ok_or(UNREADABLE)?;
+                remaining -= source.size;
+                // Preallocate the restoration before touching the clipboard.
+                // Copy opaque allocation bytes without decoding padding.
+                let copy = ClipboardBuffer(GlobalAlloc(GHND, source.size).map_err(|_| UNREADABLE)?);
+                let dest = GlobalLock(copy.0).cast::<u8>();
+                if dest.is_null() { return Err(UNREADABLE.into()); }
+                std::ptr::copy_nonoverlapping(source.bytes, dest, source.size);
+                let _ = GlobalUnlock(copy.0);
+                formats.push((format, copy));
+            }
+            if bitmap && !formats.iter().any(|(id, _)| matches!(*id, CF_DIB | CF_DIBV5)) {
+                return Err(UNREADABLE.into());
+            }
+            if formats.iter().any(|(id, _)| matches!(*id, CF_TEXT | CF_OEMTEXT | CF_UNICODETEXT))
+                && !matches!(read_text_locked(&clipboard, 4 * 1024 * 1024), Ok(Some(_)))
+            {
+                return Err(UNREADABLE.into());
+            }
+            if get_clipboard_sequence_number() != sequence { return Err(UNREADABLE.into()); }
+            let contents = if formats.is_empty() {
+                SnapshotContents::ConfirmedEmpty
+            } else {
+                SnapshotContents::Saved(formats)
+            };
+            Ok((Self(contents), sequence))
+        }
     }
 
-    let result = EmptyClipboard().map_err(|e| e.to_string());
-    let _ = CloseClipboard();
-    result.map(|_| ())
+    // The guarded write established a nonzero sequence and owner after
+    // CloseClipboard. Recheck under the lock even if the target lost focus.
+    pub(crate) fn restore(self, owner: HWND, written: u32) -> Result<(), String> {
+        use windows::Win32::System::DataExchange::GetClipboardOwner;
+        unsafe {
+            if written == 0 || get_clipboard_sequence_number() != written { return Ok(()); }
+            OpenClipboard(Some(owner)).map_err(|_| "剪贴板被占用，无法恢复临时粘贴前的内容。")?;
+            let _clipboard = OpenClipboardGuard;
+            if GetClipboardOwner().ok() != Some(owner) || EnumClipboardFormats(0) == 0
+                || get_clipboard_sequence_number() != written
+            {
+                return Ok(());
+            }
+            EmptyClipboard().map_err(|_| "无法恢复临时粘贴前的剪贴板。")?;
+            if let SnapshotContents::Saved(formats) = self.0 {
+                for (format, payload) in formats {
+                    payload.publish(format).map_err(|_| "原剪贴板格式未能完整恢复。")?;
+                }
+            }
+            Ok(())
+        }
+    }
 }
 
 /// Get raw bytes from a specific clipboard format by name
