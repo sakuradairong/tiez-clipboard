@@ -38,6 +38,13 @@ impl Core {
         let from_sync = is_sync_source(&entry.source_app);
         match kind {
             "url" | "link" => launch(OsStr::new(&network_url(content)?))?,
+            // Pre-r11 captures classified mail links as plain text. Do not
+            // reinterpret source code, HTML, or other schemes as links.
+            "text" if content.trim_start().get(..7)
+                .is_some_and(|s| s.eq_ignore_ascii_case("mailto:")) =>
+            {
+                launch(OsStr::new(&network_url(content)?))?
+            }
             "file" | "folder" | "directory" | "video" | "image" if entry.is_external => {
                 let image = kind == "image";
                 if from_sync && !image {
@@ -327,7 +334,11 @@ fn open_temp(
     let nonce = uuid::Uuid::new_v4().simple();
     let staging = dir.join(format!(".{nonce}.pending"));
     let mut owned = managed_file::OwnedFile::create(&dir, &staging)
-        .map_err(|_| invalid("无法新建临时文件。"))?;
+        .map_err(|e| invalid(if e.kind() == std::io::ErrorKind::Other {
+            "无法创建或核对临时文件，暂存副本可能未清理。"
+        } else {
+            "无法新建临时文件。"
+        }))?;
     let prepared = (|| -> std::io::Result<_> {
         let identity = managed_file::identity(&owned.file)?;
         owned.file.write_all(bytes)?;

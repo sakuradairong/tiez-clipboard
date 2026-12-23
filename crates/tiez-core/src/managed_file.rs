@@ -97,10 +97,23 @@ fn create(root: &Path, path: &Path, mutable_name: bool) -> io::Result<File> {
         options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).share_mode(FILE_SHARE_READ.0);
     }
     let file = options.open(root.join(path.file_name().ok_or_else(invalid_path)?))?;
-    let metadata = file.metadata()?;
-    if !metadata.is_file() || is_reparse(&metadata) { return Err(invalid_path()); }
-    #[cfg(windows)]
-    if opened_path(&file)?.parent() != Some(root.as_path()) { return Err(invalid_path()); }
+    let checked = (|| {
+        let metadata = file.metadata()?;
+        if !metadata.is_file() || is_reparse(&metadata) { return Err(invalid_path()); }
+        #[cfg(windows)]
+        if opened_path(&file)?.parent() != Some(root.as_path()) { return Err(invalid_path()); }
+        Ok(())
+    })();
+    if let Err(error) = checked {
+        // CREATE_NEW succeeded. This handle is the only safe rollback target,
+        // including when the containing directory changed during validation.
+        #[cfg(windows)]
+        if mutable_name && (OwnedFile { file, root }).delete().is_err() {
+            eprintln!("新文件创建后校验失败，按原句柄清理也失败。");
+            return Err(io::Error::other("无法清理未通过校验的新文件。"));
+        }
+        return Err(error);
+    }
     Ok(file)
 }
 
