@@ -42,7 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SetForegroundWindow, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     GWL_EXSTYLE, HWND_TOPMOST, MSG,
     SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE,
-    PeekMessageW, PostThreadMessageW, PM_NOREMOVE, WM_QUIT,
+    PeekMessageW, PM_NOREMOVE,
     SW_RESTORE, SWP_NOACTIVATE, SWP_SHOWWINDOW, WM_HOTKEY, WS_EX_LAYERED,
     WS_EX_NOACTIVATE, WS_EX_TRANSPARENT,
 };
@@ -208,9 +208,7 @@ pub struct IntegrationRuntime {
 
 impl Drop for IntegrationRuntime {
     fn drop(&mut self) {
-        unsafe {
-            let _ = PostThreadMessageW(self.thread_id, WM_QUIT, Default::default(), Default::default());
-        }
+        outside::stop_pump(self.thread_id);
         if let Some(thread) = self.thread.take() { crate::desktop::join_bounded(thread, "hotkey thread"); }
     }
 }
@@ -287,7 +285,19 @@ unsafe fn integration_thread(
     }));
 
     let mut msg = MSG::default();
-    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+    let mut failures = 0;
+    while !outside::stopping() {
+        let status = GetMessageW(&mut msg, None, 0, 0).0;
+        if status == 0 { break; }
+        if status < 0 {
+            failures += 1;
+            if failures >= 3 { break; }
+            continue;
+        }
+        failures = 0;
+        if let Some(event) = listener.lost_event() {
+            let _ = tx.try_send(crate::UiMsg::Win(event));
+        }
         if let Some(event) = listener.dispatch(&msg) {
             let _ = tx.try_send(crate::UiMsg::Win(event));
         }
@@ -295,6 +305,10 @@ unsafe fn integration_thread(
             // Never block the message loop; channel is unbounded.
             let _ = tx.send_blocking(crate::UiMsg::Win(crate::WinEvent::HotkeyToggle));
         }
+    }
+    drop(listener);
+    if !outside::stopping() {
+        let _ = tx.try_send(crate::UiMsg::Win(crate::WinEvent::MouseUnavailable { epoch: outside::epoch() }));
     }
     if ok { let _ = UnregisterHotKey(None, HOTKEY_ID_TOGGLE); }
     let _ = tx.try_send(crate::UiMsg::Win(crate::WinEvent::HotkeyReady {
