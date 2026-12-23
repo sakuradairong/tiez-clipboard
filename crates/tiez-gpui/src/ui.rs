@@ -116,7 +116,7 @@ fn render_header(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
         else { match model.extensions.lane {
             Some(crate::extensions::Lane::Cloud) => "云端同步",
             Some(crate::extensions::Lane::Transfer) => "局域网文件传输",
-            Some(crate::extensions::Lane::Emoji) => "表情与收藏",
+            Some(crate::extensions::Lane::Emoji) => "表情包",
             Some(crate::extensions::Lane::Ocr) => "图片识别",
             None => "TieZ",
         }};
@@ -131,8 +131,12 @@ fn render_header(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
         .when(!settings_open && !subpage, |row| row
             .child(icon_button("clear-history", "trash", "清空历史（保留置顶与标签） · Ctrl+Shift+Del", muted, cx.listener(|m, _, w, cx| m.on_request_clear_history(&crate::model::RequestClearHistoryAct, w, cx))))
             .child(icon_button("tags", "tag", "标签管理", muted, cx.listener(|m, _, w, cx| m.open_tag_manager(w, cx))))
-            .child(icon_button("emoji", "smile", "表情与收藏", muted, cx.listener(|m, _, _, cx| { m.extensions_from_settings = false; m.toggle_lane(crate::extensions::Lane::Emoji, cx); })))
+            .child(icon_button("emoji", "smile", "表情包", muted, cx.listener(|m, _, _, cx| { m.extensions_from_settings = false; m.toggle_lane(crate::extensions::Lane::Emoji, cx); })))
             .child(icon_button("settings", "settings", "设置 · Alt+S", muted, cx.listener(|m, _, w, cx| m.on_open_settings(&crate::model::OpenSettingsAct, w, cx)))))
+        .when(!settings_open && model.extensions.transfer_enabled
+            && model.extensions.lane == Some(crate::extensions::Lane::Emoji), |row| row
+            .child(icon_button("emoji-chat", "chat", "局域网文件传输", muted,
+                cx.listener(|m, _, _, cx| m.toggle_lane(crate::extensions::Lane::Transfer, cx)))))
         .child(icon_button("panel-close", "close", "隐藏面板 · Esc", muted, cx.listener(|m, _, _, cx| m.hide_panel(cx))))
 }
 
@@ -495,7 +499,7 @@ fn render_menu(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEleme
             .child(menu_item("tool-theme", "切换明暗主题", theme.accent, cx.listener(|m, _, w, cx| { m.tools_open = false; m.on_toggle_theme(&crate::model::ToggleThemeAct, w, cx); })))
             .child(menu_item("tool-desktop", "桌面、托盘与更新", theme.accent, cx.listener(|m, _, w, cx| { m.tools_open = false; crate::desktop::dispatch(m, crate::desktop::UiEvent::OpenDesktopSettings, w, cx); })))
             .child(menu_item("tool-clear", "清空历史…", theme.accent, cx.listener(|m, _, w, cx| { m.tools_open = false; m.on_request_clear_history(&crate::model::RequestClearHistoryAct, w, cx); })));
-        for (id, title, lane) in [("tool-cloud", "云端同步", crate::extensions::Lane::Cloud), ("tool-transfer", "局域网传输", crate::extensions::Lane::Transfer), ("tool-emoji", "表情与收藏", crate::extensions::Lane::Emoji)] {
+        for (id, title, lane) in [("tool-cloud", "云端同步", crate::extensions::Lane::Cloud), ("tool-transfer", "局域网传输", crate::extensions::Lane::Transfer), ("tool-emoji", "表情包", crate::extensions::Lane::Emoji)] {
             menu = menu.child(menu_item(id, title, theme.accent, cx.listener(move |m, _, _, cx| { m.tools_open = false; m.extensions_from_settings = false; m.toggle_lane(lane, cx); })));
         }
         menu = menu.child(menu_item("tool-ocr", "识别所选图片", theme.accent, cx.listener(|m, _, _, cx| { m.tools_open = false; m.recognize_selected(cx); })));
@@ -515,6 +519,14 @@ fn render_menu(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEleme
             .child(menu_item("menu-down", "置顶条目下移      Alt+↓", theme.accent, cx.listener(move |m, _, _, cx| {
                 if m.take_menu_target(target) { m.move_pinned_entry(target.id, false, cx); } cx.notify();
             })))
+            .when(model.entries.iter().any(|e| e.id == target.id && e.content_type == "image"), |menu| {
+                menu.child(menu_item("menu-collect", "收藏为表情", theme.accent, cx.listener(move |m, _, _, cx| {
+                    if m.take_menu_target(target) {
+                        m.post_ext(crate::extensions::Request::EmojiCollect { id: target.id });
+                    }
+                    cx.notify();
+                })))
+            })
             .child(menu_item("menu-ocr", "图片文字识别", theme.accent, cx.listener(move |m, _, _, cx| {
                 if m.take_menu_target(target) { m.recognize_entry(target.id, cx); } cx.notify();
             })))
@@ -939,6 +951,8 @@ pub struct UiAssets;
 impl gpui::AssetSource for UiAssets {
     fn load(&self, path: &str) -> gpui::Result<Option<std::borrow::Cow<'static, [u8]>>> {
         let bytes: &[u8] = match path {
+            "ui/chat.svg" => include_bytes!("../../../assets/ui/chat.svg"),
+            "ui/plus.svg" => include_bytes!("../../../assets/ui/plus.svg"),
             "ui/external-link.svg" => include_bytes!("../../../assets/ui/external-link.svg"),
             "ui/trash.svg" => include_bytes!("../../../assets/ui/trash.svg"),
             "ui/tag.svg" => include_bytes!("../../../assets/ui/tag.svg"),

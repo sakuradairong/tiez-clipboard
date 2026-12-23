@@ -320,6 +320,7 @@ pub struct PanelModel {
     overlay_token: u64,
     pub pinned_collapsed: bool,
     pub extensions_from_settings: bool,
+    pub(crate) transfer_from_emoji: bool,
     pub pin_drag_source: Option<i64>,
     pub pin_drop_target: Option<(i64, bool)>,
     pub pin_reorder_pending: bool,
@@ -467,7 +468,7 @@ impl PanelModel {
             action_menu: None,
             overlay_token: 0,
             pinned_collapsed: false,
-            extensions_from_settings: false,
+            extensions_from_settings: false, transfer_from_emoji: false,
             pin_drag_source: None, pin_drop_target: None,
             pin_reorder_pending: false, pin_drag_scroll: 0.0, pin_drag_epoch: 0, pin_drag_pointer: None,
             settings_writes_enabled: Arc::new(std::sync::atomic::AtomicBool::new(true)),
@@ -658,6 +659,7 @@ impl PanelModel {
                 // Core-initiated hide (paste flow): mirror the state so the
                 // next hotkey toggle shows instead of hides.
                 self.panel_epoch = win32::outside::watch(false);
+                self.extensions.previews.clear(cx);
                 self.visible = false;
                 self.editing_target = None;
                 self.editing_panel = false;
@@ -1414,10 +1416,15 @@ impl PanelModel {
                 cx.notify();
             }
             OpReply::Ext(reply) => {
+                if reply.favorites.is_some() { self.extensions.previews.clear(cx); }
                 let refresh = reply.refresh_settings;
                 let (hint, reload) = self.extensions.apply(reply);
                 if let Some(hint) = hint {
-                    self.status_hint = Some(hint);
+                    // A delayed tab-save/boot reply must not erase a paste error.
+                    if self.status_hint != self.paste_status || self.paste_status.is_none()
+                        || hint.contains("失败") {
+                        self.status_hint = Some(hint);
+                    }
                 }
                 if reload {
                     self.request_list();
@@ -1797,7 +1804,13 @@ impl PanelModel {
             self.tools_open = false; self.action_menu = None; cx.notify(); return;
         }
         if self.settings_open { self.settings_back(window, cx); return; }
+        if self.transfer_from_emoji && self.extensions.lane == Some(crate::extensions::Lane::Transfer) {
+            self.extensions.close();
+            self.toggle_lane(crate::extensions::Lane::Emoji, cx);
+            return;
+        }
         if self.extensions.lane.is_some() {
+            self.extensions.previews.clear(cx);
             self.extensions.close();
             self.settings_open = self.extensions_from_settings;
             self.extensions_from_settings = false;
@@ -2180,10 +2193,18 @@ impl PanelModel {
     pub fn toggle_lane(&mut self, lane: crate::extensions::Lane, cx: &mut Context<Self>) {
         if self.desktop.quitting || self.desktop.open { return; }
         self.hover_preview_ended(cx);
+        self.transfer_from_emoji = self.extensions.lane == Some(crate::extensions::Lane::Emoji)
+            && lane == crate::extensions::Lane::Transfer;
+        if self.transfer_from_emoji { self.extensions.previews.clear(cx); }
         if self.extensions.lane == Some(lane) {
+            self.extensions.previews.clear(cx);
             self.extensions.close();
         } else {
             self.extensions.open(lane);
+            if lane == crate::extensions::Lane::Emoji {
+                self.extensions.remove_target = None;
+                self.post_ext(crate::extensions::Request::EmojiRefresh);
+            }
             self.overlay = Overlay::None;
         }
         self.status_hint = None;
@@ -2227,7 +2248,13 @@ impl PanelModel {
     }
 
     pub fn set_emoji_tab(&mut self, tab: &str, cx: &mut Context<Self>) {
+        self.extensions.remove_target = None;
         self.extensions.emoji_tab = tab.to_string();
+        if tab == "favorites" {
+            self.post_ext(crate::extensions::Request::EmojiRefresh);
+        } else {
+            self.extensions.previews.clear(cx);
+        }
         self.post_ext(crate::extensions::Request::Save {
             key: crate::extensions::emoji_tab_key().into(),
             value: tab.to_string(),
@@ -2265,7 +2292,6 @@ impl PanelModel {
             field,
             crate::extensions::Field::TransferChat
                 | crate::extensions::Field::TransferFile
-                | crate::extensions::Field::EmojiPath
                 | crate::extensions::Field::RelayKey
         ) && value.trim().is_empty()
         {
@@ -2279,9 +2305,6 @@ impl PanelModel {
             }
             crate::extensions::Field::TransferFile => {
                 self.post_ext(crate::extensions::Request::TransferShare { path: value });
-            }
-            crate::extensions::Field::EmojiPath => {
-                self.post_ext(crate::extensions::Request::EmojiAdd { path: value });
             }
             crate::extensions::Field::RelayKey => {
                 self.post_ext(crate::extensions::Request::RelayStore { value: value.into() });
@@ -2412,7 +2435,7 @@ impl PanelModel {
         window.bounds_changed(cx);
         self.visible = true;
         self.last_outside = None;
-        self.panel_epoch = win32::outside::watch(!self.pinned_mode);
+        self.panel_epoch = win32::outside::watch(!self.pinned_mode && !self.desktop.quitting);
         // Fresh summon: reset the previous search (TieZ keeps the query only
         // while the panel stays open).
         if !self.query.is_empty() {
@@ -2461,6 +2484,7 @@ impl PanelModel {
         self.tools_open = false;
         self.overlay = Overlay::None;
         self.extensions.editing = None;
+        self.extensions.remove_target = None;
         let editing_target = self.editing_target.take();
         self.editing_panel = false;
         self.shared.focused.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -2471,6 +2495,7 @@ impl PanelModel {
             win32::hide_panel_window(win32::HWND(hwnd as *mut _));
         }
         self.thumbnails.cancel_outside(|_| false);
+        self.extensions.previews.clear(cx);
         self.hover_preview_ended(cx);
         cx.notify();
     }
@@ -2639,7 +2664,9 @@ impl PanelModel {
     pub fn set_aux_quitting(&mut self, quitting: bool, cx: &mut Context<Self>) {
         self.settings_writes_enabled.store(!quitting, std::sync::atomic::Ordering::SeqCst);
         if quitting {
+            self.panel_epoch = win32::outside::watch(false);
             self.thumbnails.cancel_outside(|_| false);
+            self.extensions.previews.clear(cx);
             self.hover_preview_ended(cx);
             self.settings_open = false;
             self.tools_open = false;
