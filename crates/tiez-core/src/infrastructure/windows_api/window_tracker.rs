@@ -64,7 +64,7 @@ impl TrayFocus {
         let TrackedForeground::Tray(tray, Some(target)) = *TRACKED_FOREGROUND.lock().ok()? else {
             return None;
         };
-        (tray == origin && is_tray_class(&window_class(origin.handle())))
+        (tray == origin && is_tray_class(&window_class(origin.handle())) && target.is_live())
             .then_some(Self { target, tray: Some(tray) })
     }
 
@@ -102,9 +102,6 @@ static TRACKED_FOREGROUND: Mutex<TrackedForeground> = Mutex::new(TrackedForegrou
 impl PasteTarget {
     pub fn capture() -> Option<Self> {
         let window = WindowIdentity::capture(unsafe { GetForegroundWindow() })?;
-        if window.pid == unsafe { GetCurrentProcessId() } || is_paste_shell(window.handle(), &window_class(window.handle())) {
-            return None;
-        }
         let target = Self { window };
         target.is_foreground().then_some(target)
     }
@@ -112,6 +109,7 @@ impl PasteTarget {
     fn is_live(self) -> bool {
         WindowIdentity::capture(self.window.handle()) == Some(self.window)
             && !unsafe { IsIconic(self.window.handle()).as_bool() }
+            && trusted_application(self.window, &window_class(self.window.handle()))
     }
 
     /// Restore a captured target while the explicit TieZ interaction still owns focus.
@@ -306,38 +304,43 @@ fn is_system_focus_window(hwnd: HWND) -> bool {
 }
 
 fn is_system_focus_class(class: &str) -> bool {
-    matches!(class, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "TrayNotifyWnd"
-        | "NotifyIconOverflowWindow" | "ReBarWindow32" | "MSTaskSwWClass" | "Button"
+    is_tray_class(class) || matches!(class, "ReBarWindow32" | "MSTaskSwWClass" | "Button"
         | "ImmersiveLauncher" | "ShellExperienceHost" | "TaskSwitcherWnd" | "MultitaskingViewFrame")
 }
 
-fn is_paste_shell(hwnd: HWND, class: &str) -> bool {
-    if class.is_empty() || is_tray_class(class) || is_system_focus_class(class)
-        || matches!(class, "Progman" | "WorkerW" | "#32768")
-    {
-        return true;
-    }
-    // Modern shell surfaces can share the same class as ordinary UWP/WinUI
-    // windows. Check the executable only for these generic classes.
-    if !matches!(class, "Windows.UI.Core.CoreWindow" | "ApplicationFrameWindow"
-        | "XamlExplorerHostIslandWindow" | "Microsoft.UI.Content.DesktopChildSiteBridge")
+// A class alone cannot establish application identity. Generic shell hosts
+// are ambiguous, and familiar shell processes may change their window class.
+fn trusted_application(window: WindowIdentity, class: &str) -> bool {
+    if window.pid == unsafe { GetCurrentProcessId() } || class.is_empty()
+        || is_system_focus_class(class)
+        || matches!(class, "Progman" | "WorkerW" | "#32768"
+            | "Windows.UI.Core.CoreWindow" | "ApplicationFrameWindow"
+            | "XamlExplorerHostIslandWindow" | "Microsoft.UI.Content.DesktopChildSiteBridge")
     {
         return false;
     }
     unsafe {
-        let mut pid = 0;
-        GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false; };
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, window.pid) else {
+            return false;
+        };
         let mut path = [0u16; 1024];
         let mut len = path.len() as u32;
         let queried = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32,
-            windows::core::PWSTR(path.as_mut_ptr()), &mut len).is_ok();
+            windows::core::PWSTR(path.as_mut_ptr()), &mut len);
         let _ = CloseHandle(process);
-        queried && String::from_utf16_lossy(&path[..len as usize]).rsplit('\\').next().is_some_and(|name| {
-            ["StartMenuExperienceHost.exe", "ShellExperienceHost.exe", "ShellHost.exe",
-                "SearchHost.exe", "SearchApp.exe"].iter().any(|shell| name.eq_ignore_ascii_case(shell))
-        })
+        if queried.is_err() || len == 0 || len as usize >= path.len() { return false; }
+        let Ok(path) = String::from_utf16(&path[..len as usize]) else { return false; };
+        let Some((_, name)) = path.rsplit_once('\\') else { return false; };
+        !name.is_empty() && !path.contains('\0')
+            && !["StartMenuExperienceHost.exe", "ShellExperienceHost.exe", "ShellHost.exe",
+                "SearchHost.exe", "SearchApp.exe", "SearchUI.exe", "explorer.exe",
+                "TextInputHost.exe", "LockApp.exe"].iter().any(|shell| name.eq_ignore_ascii_case(shell))
+            && WindowIdentity::capture(window.handle()) == Some(window)
     }
+}
+
+pub(crate) fn can_restore_application(hwnd: HWND) -> bool {
+    WindowIdentity::capture(hwnd).is_some_and(|window| trusted_application(window, &window_class(hwnd)))
 }
 
 unsafe extern "system" fn event_hook_callback(
@@ -360,10 +363,6 @@ unsafe extern "system" fn event_hook_callback(
     };
     let class = window_class(hwnd);
     let own = window.pid == unsafe { GetCurrentProcessId() };
-    // Keep the existing source-attribution history independent of tray return.
-    if !own && !is_system_focus_class(&class) {
-        LAST_ACTIVE_HWND.store(window.hwnd, Ordering::SeqCst);
-    }
     *foreground = match *foreground {
         previous if !own && is_tray_class(&class) => {
             let previous = match previous {
@@ -373,7 +372,8 @@ unsafe extern "system" fn event_hook_callback(
             };
             TrackedForeground::Tray(window, previous)
         }
-        _ if !own && !is_paste_shell(hwnd, &class) => {
+        _ if trusted_application(window, &class) => {
+            LAST_ACTIVE_HWND.store(window.hwnd, Ordering::SeqCst);
             TrackedForeground::App(PasteTarget { window })
         }
         _ => TrackedForeground::Other,
