@@ -301,12 +301,18 @@ pub fn apply_items(core: &Core, items: &mut [Item], prefs: &Prefs) -> Result<(us
     if items.is_empty() {
         return Ok((0, 0));
     }
+    apply_session(core, |checked| apply_history_items(core, items, prefs, checked))
+}
+
+pub(super) fn apply_session(
+    core: &Core, apply: impl FnOnce(&mut bool) -> Result<usize, String>,
+) -> Result<(usize, u64), String> {
     let generation = APPLY_GEN.fetch_add(1, Ordering::SeqCst) + 1;
     APPLYING.store(true, Ordering::SeqCst);
     // Earlier entries may have committed before a later import fails. Check
     // retention before returning the batch result in either case.
     let mut checked_history = false;
-    let result = apply_history_items(core, items, prefs, &mut checked_history);
+    let result = apply(&mut checked_history);
     let retention = if checked_history {
         core.enforce_sync_retention().map_err(|err| err.to_string())
     } else {
@@ -315,7 +321,7 @@ pub fn apply_items(core: &Core, items: &mut [Item], prefs: &Prefs) -> Result<(us
     Ok((result.and_then(|applied| retention.map(|()| applied))?, generation))
 }
 
-fn apply_history_items(
+pub(super) fn apply_history_items(
     core: &Core, items: &mut [Item], prefs: &Prefs, checked_history: &mut bool,
 ) -> Result<usize, String> {
     let mut applied = 0usize;
@@ -336,7 +342,9 @@ fn apply_history_items(
             continue;
         }
         if item.deleted_at > 0 {
-            if matches!(core.delete_from_sync(&item.content_type, item.content_hash, item.deleted_at), Ok(true)) {
+            if core.delete_from_sync(&item.content_type, item.content_hash, item.deleted_at)
+                .map_err(|err| format!("同步删除失败，当前批次未确认。{err}"))?
+            {
                 cloud_protocol::record_digest(core, item);
                 applied += 1;
             }

@@ -258,11 +258,11 @@ impl Core {
     pub fn delete_from_sync(&self, kind: &str, hash: i64, deleted_at: i64) -> AppResult<bool> {
         let directory = self.data_dir.0.lock().map_err(|err| crate::error::AppError::Internal(err.to_string()))?.clone();
         let removed = self.db.repo.delete_for_sync(kind, hash, deleted_at, &directory)?;
-        if let Some(id) = removed {
-            crate::services::clipboard::invalidate_capture_dedup();
-            self.host.publish(crate::Event::ClipboardRemoved(id));
-        }
-        Ok(removed.is_some())
+        let Some((id, cleanup)) = removed else { return Ok(false); };
+        crate::services::clipboard::invalidate_capture_dedup();
+        self.host.publish(crate::Event::ClipboardRemoved(id));
+        cleanup.map_err(crate::error::AppError::IO)?;
+        Ok(true)
     }
 
     pub fn clear_history(&self) -> AppResult<()> {
