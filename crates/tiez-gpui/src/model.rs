@@ -1439,24 +1439,20 @@ impl PanelModel {
                 });
                 cx.notify();
             }
-            OpReply::PasteDone { entry_id, rich, error } => {
+            OpReply::PasteDone { result } => {
                 self.pasting = false;
                 let dismissed = self.paste_cancelled.take()
                     .is_some_and(|cancelled| cancelled.load(std::sync::atomic::Ordering::Acquire));
-                match error {
-                    None => {
+                match result {
+                    Ok(message) => {
                         if !dismissed && !self.pinned_mode {
                             self.hide_panel(cx);
                             self.selected = 0;
                             self.scroll.scroll_to(ListOffset::default());
                         }
-                        self.paste_status = Some(if rich {
-                            format!("已发送富文本粘贴按键，条目 #{entry_id}")
-                        } else {
-                            format!("已发送纯文本粘贴按键，条目 #{entry_id}")
-                        });
+                        self.paste_status = Some(message);
                     }
-                    Some(e) => { self.status_hint = Some(format!("粘贴失败: {e}")); self.paste_status = self.status_hint.clone(); }
+                    Err(e) => { self.status_hint = Some(format!("粘贴失败: {e}")); self.paste_status = self.status_hint.clone(); }
                 }
                 cx.notify();
             }
@@ -1720,27 +1716,41 @@ impl PanelModel {
             || self.pin_drag_source.is_some() || self.input.read(cx).value().as_ref() != self.query.as_str()
             || !self.target_is_current(action) { return; }
         let entry_id = action.id;
-        // Single-flight: ignore re-trigger while a paste is in flight.
-        if self.pasting {
-            return;
-        }
+        self.submit_paste(cx, |destination| OpRequest::PasteEntry { entry_id, rich, expected, destination });
+    }
+
+    pub(crate) fn paste_emoji(
+        &mut self, cx: &mut Context<Self>,
+        request: impl FnOnce(tiez_core::services::clipboard_ops::PanelPaste) -> crate::extensions::EmojiRequest,
+    ) {
+        if self.extensions.lane != Some(crate::extensions::Lane::Emoji)
+            || crate::extensions::shutdown::requested() { return; }
+        self.submit_paste(cx, |destination| OpRequest::PasteEmoji(request(destination)));
+    }
+
+    fn submit_paste(
+        &mut self, cx: &mut Context<Self>,
+        request: impl FnOnce(tiez_core::services::clipboard_ops::PanelPaste) -> OpRequest,
+    ) {
+        if !self.visible || self.desktop.quitting || self.desktop.open || self.pasting { return; }
         if self.status_hint == self.paste_status {
             self.status_hint = None;
         }
         let panel = self.shared.hwnd();
         let sequence = tiez_core::infrastructure::windows_api::win_clipboard::get_clipboard_sequence_number();
         self.pasting = true;
-        let target = if let Some(target) = PasteTarget::capture() {
-            // A passive panel targets the app foreground at the user's action.
-            Ok(target)
-        } else if self.editing_panel && win32::panel_is_foreground(win32::HWND(panel as *mut _)) {
+        let target = if panel == 0 {
+            Err("无法确认面板窗口，已取消粘贴。")
+        } else if self.editing_panel {
+            // Never turn a failed editing handoff into a new passive selection.
             match self.editing_target {
-                Some(target) if target.restore_from_owned_window(panel) => Ok(target),
+                Some(target) if win32::panel_is_foreground(win32::HWND(panel as *mut _))
+                    && target.restore_from_owned_window(panel) => Ok(target),
                 Some(_) => Err("无法把焦点交回原窗口。请点回目标窗口，再点击条目。"),
                 None => Err("开始编辑前没有可用的目标窗口。请点回目标窗口，再点击条目。"),
             }
         } else {
-            Err("无法找到可粘贴的前台应用。请点回目标窗口，再点击条目。")
+            PasteTarget::capture().ok_or("无法找到可粘贴的前台应用。请点回目标窗口，再点击条目。")
         };
         let target = match target {
             Ok(target) => target,
@@ -1758,9 +1768,12 @@ impl PanelModel {
         let destination = tiez_core::services::clipboard_ops::PanelPaste::new(
             target, panel, sequence, cancelled.clone(),
         );
-        if self.ops_tx.send(OpRequest::PasteEntry { entry_id, rich, expected, destination }).is_err() {
+        let submitted = destination.validate_target().and_then(|()| {
+            self.ops_tx.send(request(destination)).map_err(|_| "无法粘贴，操作线程已停止。".to_string())
+        });
+        if let Err(message) = submitted {
             self.pasting = false;
-            self.status_hint = Some("无法粘贴，操作线程已停止。".into());
+            self.status_hint = Some(message);
             self.paste_status = self.status_hint.clone();
             cx.notify();
             return;

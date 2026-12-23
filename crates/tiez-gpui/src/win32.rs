@@ -6,7 +6,7 @@
 //! Clipboard writes for the real paste loop live in `tiez-core`
 //! (`core.copy_entry`); this module only injects/inspects the system
 //! clipboard for testing. Foreground tracking also lives in `tiez-core`
-//! (`start_window_tracking` → `LAST_ACTIVE_HWND`).
+//! for the tray handoff. The UI binds paste targets before queueing.
 
 #![cfg(windows)]
 
@@ -903,16 +903,6 @@ pub fn activate_panel(hwnd: HWND) -> bool {
     panel_is_foreground(hwnd)
 }
 
-/// Used by `Host::disable_panel_focus`: give focus back to the last external
-/// window when the panel currently holds it, leaving the panel visible.
-pub fn deactivate_panel(hwnd: HWND) {
-    unsafe {
-        if GetForegroundWindow().0 == hwnd.0 {
-            restore_last_focus();
-        }
-    }
-}
-
 /// Restore OS focus to `target` (AttachThreadInput dance, TieZ-style).
 /// When `validate` is set, returns whether the foreground ended up on `target`.
 pub fn restore_hwnd_focus(target: HWND, validate: bool) -> bool {
@@ -951,16 +941,6 @@ pub fn restore_hwnd_focus(target: HWND, validate: bool) -> bool {
             true
         }
     }
-}
-
-/// Restore focus to the last external foreground window tracked by
-/// `tiez-core` (updated by `start_window_tracking`).
-pub fn restore_last_focus() -> bool {
-    let hwnd = tiez_core::global_state::LAST_ACTIVE_HWND.load(Ordering::SeqCst);
-    if hwnd == 0 {
-        return false;
-    }
-    restore_hwnd_focus(HWND(hwnd as _), true)
 }
 
 /// Physical bounds of the monitor the panel window is on (for smoke checks).

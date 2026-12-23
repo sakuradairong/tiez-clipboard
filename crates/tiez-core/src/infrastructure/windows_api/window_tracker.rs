@@ -376,10 +376,6 @@ fn trusted_application(window: WindowIdentity, class: &str) -> bool {
     }
 }
 
-pub(crate) fn can_restore_application(hwnd: HWND) -> bool {
-    WindowIdentity::capture(hwnd).is_some_and(|window| trusted_application(window, &window_class(hwnd)))
-}
-
 unsafe extern "system" fn event_hook_callback(
     _h_win_event_hook: HWINEVENTHOOK,
     event: u32,
