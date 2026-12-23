@@ -16,7 +16,7 @@ use serde_json::{Map, Value};
 use sha2::{Digest, Sha256};
 use tiez_core::database;
 use tiez_core::domain::models::{is_legacy_sync_image_path, is_sync_source, CLOUD_MANAGED_IMAGE_SOURCE};
-use tiez_core::services::local_image_resource::{managed_image_roots, read_managed_image};
+use tiez_core::services::local_image_resource::read_attachment;
 use tiez_core::Core;
 
 use super::cloud::{self, Config, Prefs, Provider};
@@ -230,7 +230,14 @@ fn collect_local<'a>(core: &'a Core, prefs: &Prefs, data_dir: &Path, notes: &mut
         let rows = core.db.repo.public_sync_rows(&conn, PAGE, offset)?;
         let count = rows.len() as i64;
         for (content_type, mut content, stored_hash, html_content, source, timestamp,
-             sync_at, sync_by, preview, pinned, tags_raw, use_count, pinned_order, hash_version) in rows {
+             sync_at, sync_by, preview, pinned, tags_raw, use_count, pinned_order, hash_version, process, external) in rows {
+            use tiez_core::domain::models::{export_origin, reserved_payload, ExportOrigin};
+            if export_origin(&source, process.as_deref(), &content_type, external, &content) == ExportOrigin::Unknown
+                || reserved_payload(&content, &preview, html_content.as_deref())
+                || (content_type == "image" && !external && database::sync_inline_image_hash(&content).is_none()) {
+                if notes.is_empty() { notes.push("部分记录来源或内容无法核对，已排除上传。".into()); }
+                continue;
+            }
             if !prefs.allows(&content_type) {
                 continue;
             }
@@ -1697,13 +1704,8 @@ pub fn normalize_id(id: &str) -> Option<String> {
 }
 
 fn inline_image(content: &str, source: &str, data_dir: &Path) -> Option<String> {
-    let roots = managed_image_roots(data_dir);
-    let (roots, limit) = if source == CLOUD_MANAGED_IMAGE_SOURCE {
-        (&roots[..1], database::MAX_ENCODED_IMAGE_BYTES)
-    } else {
-        (roots.as_slice(), MAX_INLINE)
-    };
-    let resource = read_managed_image(Path::new(content), roots, limit)?;
+    let limit = if source == CLOUD_MANAGED_IMAGE_SOURCE { database::MAX_ENCODED_IMAGE_BYTES } else { MAX_INLINE };
+    let resource = read_attachment(Path::new(content), &data_dir.join("attachments"), limit)?;
     let payload = base64::Engine::encode(&base64::engine::general_purpose::STANDARD, resource.bytes);
     Some(format!("data:{};base64,{payload}", resource.mime))
 }

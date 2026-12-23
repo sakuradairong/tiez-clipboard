@@ -1797,7 +1797,8 @@ mod tests {
 
 pub fn detect_content_type(text: &str) -> String {
     let trimmed = text.trim();
-    if trimmed.starts_with("www.")
+    if trimmed.get(..7).is_some_and(|s| s.eq_ignore_ascii_case("mailto:"))
+        || trimmed.get(..4).is_some_and(|s| s.eq_ignore_ascii_case("www."))
         || trimmed.contains("://")
             && trimmed.split("://").next().map_or(false, |s| {
                 !s.is_empty()
