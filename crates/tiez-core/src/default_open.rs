@@ -160,7 +160,7 @@ fn local_path(content: &str, image: bool) -> AppResult<PathBuf> {
         Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
         || raw[2..].contains(':')
         || raw.chars().any(char::is_control)
-        || raw.ends_with([' ', '.'])
+        || managed_file::ambiguous_component(path)
         || path.components().any(|part| part == Component::ParentDir)
     {
         return Err(invalid("请选择有效的本地绝对路径。"));
@@ -330,7 +330,11 @@ fn open_temp(
     let dir = std::env::temp_dir().join("TieZ-GPUI-Open");
     fs::create_dir_all(&dir).map_err(|_| invalid("无法创建临时打开目录。"))?;
     managed_file::directory(&dir).map_err(|_| invalid("无法确认临时打开目录的安全性。"))?;
-    trim_temp(&dir).map_err(|_| invalid("临时目录已满或无法清理，请关闭旧文件后重试。"))?;
+    trim_temp(&dir).map_err(|err| invalid(if err.kind() == std::io::ErrorKind::StorageFull {
+        "临时副本已达上限，有身份不符、无法核对或被占用的旧副本，请检查后重试。"
+    } else {
+        "无法枚举临时目录，请检查访问权限后重试。"
+    }))?;
     let nonce = uuid::Uuid::new_v4().simple();
     let staging = dir.join(format!(".{nonce}.pending"));
     let mut owned = managed_file::OwnedFile::create(&dir, &staging)
@@ -383,25 +387,34 @@ fn trim_temp(dir: &Path) -> std::io::Result<()> {
                 .extension()
                 .and_then(OsStr::to_str)
                 .is_some_and(|ext| EXTENSIONS.contains(&ext))
-            || !item.file_type()?.is_file()
         {
             continue;
         }
         let Ok(id) = u128::from_str_radix(identity, 16) else {
             continue;
         };
-        files.push((item.metadata()?.modified()?, path, id));
+        files.push((item.metadata().and_then(|m| m.modified()).ok(), path, id));
     }
     files.sort_unstable();
-    let excess = files.len().saturating_sub(MAX_FILES - 1);
-    for (index, (time, path, id)) in files.into_iter().enumerate() {
-        if index < excess
-            || time
-                .elapsed()
-                .is_ok_and(|age| age >= Duration::from_secs(86400))
+    let mut remaining = files.len();
+    let (mut changed, mut unavailable) = (0, 0);
+    for (time, path, id) in files {
+        if remaining < MAX_FILES
+            && !time.and_then(|t| t.elapsed().ok()).is_some_and(|age| age >= Duration::from_secs(86400))
         {
-            managed_file::remove_identical(dir, &path, id)?;
+            continue;
+        }
+        // A replaced or busy file consumes a slot, but must not prevent
+        // reclamation of the next oldest verified export.
+        match managed_file::remove_identical(dir, &path, id) {
+            Ok(()) => remaining -= 1,
+            Err(e) if e.kind() == std::io::ErrorKind::InvalidData => changed += 1,
+            Err(_) => unavailable += 1,
         }
     }
+    if changed + unavailable > 0 {
+        eprintln!("临时副本清理保留了 {changed} 份身份不符及 {unavailable} 份无法处理的文件。");
+    }
+    if remaining >= MAX_FILES { return Err(std::io::ErrorKind::StorageFull.into()); }
     Ok(())
 }

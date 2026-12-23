@@ -23,8 +23,13 @@ pub(crate) fn is_reparse(metadata: &Metadata) -> bool {
     metadata.file_type().is_symlink()
 }
 
+// Inspect the spelling before Path::components normalizes embedded dots.
+pub(crate) fn ambiguous_component(path: &Path) -> bool {
+    path.to_string_lossy().split(['/', '\\']).any(|part| part.ends_with([' ', '.']))
+}
+
 pub(crate) fn directory(path: &Path) -> io::Result<PathBuf> {
-    if !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
+    if ambiguous_component(path) || !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
         return Err(invalid_path());
     }
     // Check each directory itself. A canonical target alone would also
