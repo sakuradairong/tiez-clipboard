@@ -9,6 +9,8 @@ use windows::Win32::System::Memory::{GlobalAlloc, GlobalLock, GlobalSize, Global
 const CF_DIB: u32 = 8; // DIB
 const CF_DIBV5: u32 = 17; // DIBV5
 const CF_UNICODETEXT: u32 = 13; // Unicode text
+const CF_TEXT: u32 = 1;
+const CF_LOCALE: u32 = 16;
 
 #[repr(C)]
 #[derive(Clone, Copy, Debug)]
@@ -125,14 +127,15 @@ pub(crate) fn readable_now() -> bool {
     unsafe { OpenClipboardGuard::read().is_some() }
 }
 
-struct LockedClipboardBuffer {
+struct LockedClipboardBuffer<'clipboard> {
+    _clipboard: &'clipboard OpenClipboardGuard,
     handle: HGLOBAL,
     bytes: *const u8,
     size: usize,
 }
 
-impl LockedClipboardBuffer {
-    unsafe fn read(format: u32, budget: usize, _clipboard: &OpenClipboardGuard) -> Option<Self> {
+impl<'clipboard> LockedClipboardBuffer<'clipboard> {
+    unsafe fn read(format: u32, budget: usize, clipboard: &'clipboard OpenClipboardGuard) -> Option<Self> {
         let handle = GetClipboardData(format).ok()?;
         if handle.is_invalid() { return None; }
         let handle = HGLOBAL(handle.0);
@@ -140,7 +143,7 @@ impl LockedClipboardBuffer {
         if size == 0 || size > budget { return None; }
         let bytes = GlobalLock(handle).cast::<u8>();
         if bytes.is_null() { return None; }
-        Some(Self { handle, bytes, size })
+        Some(Self { _clipboard: clipboard, handle, bytes, size })
     }
 
     fn bytes(&self) -> &[u8] {
@@ -149,7 +152,7 @@ impl LockedClipboardBuffer {
     }
 }
 
-impl Drop for LockedClipboardBuffer {
+impl Drop for LockedClipboardBuffer<'_> {
     fn drop(&mut self) {
         let _ = unsafe { GlobalUnlock(self.handle) };
     }
@@ -161,13 +164,65 @@ pub(crate) fn read_bounded_text() -> Result<Option<String>, ()> {
 
 unsafe fn read_text_locked(clipboard: &OpenClipboardGuard, max_bytes: usize) -> Result<Option<String>, ()> {
     use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    // Windows synthesizes Unicode from correctly published ANSI/OEM text, using
+    // the clipboard locale where applicable. Use that path for standard text.
     if IsClipboardFormatAvailable(CF_UNICODETEXT).is_err() { return Ok(None); }
     let memory = LockedClipboardBuffer::read(CF_UNICODETEXT, max_bytes, clipboard).ok_or(())?;
     let bytes = memory.bytes();
-    let end = bytes.chunks_exact(2).position(|unit| unit == [0, 0]).ok_or(())?;
-    let units: Vec<_> = bytes[..end * 2].chunks_exact(2)
+    let unicode_end = bytes.chunks_exact(2).position(|unit| unit == [0, 0]).map(|units| units * 2);
+
+    // GlobalSize is allocation capacity, so zero padding can make a wrongly
+    // published byte string look like terminated, valid UTF-16LE.
+    if let Some(byte_end) = bytes.iter().position(|&byte| byte == 0) {
+        let byte_text = &bytes[..byte_end];
+        if let Some(utf8) = byte_text.strip_prefix(b"\xEF\xBB\xBF") {
+            if let Ok(text) = std::str::from_utf8(utf8) {
+                return Ok(Some(text.to_owned()));
+            }
+        }
+        if !byte_text.is_empty() && unicode_end.is_none_or(|end| byte_end >= end.saturating_sub(1)) {
+            // For ambiguous zero-padded data, require byte-for-byte agreement
+            // with a byte format. Do not guess from the decoded characters.
+            if let Some(ansi) = LockedClipboardBuffer::read(CF_TEXT, max_bytes, clipboard) {
+                if ansi.bytes().get(byte_end) == Some(&0) && ansi.bytes().get(..byte_end) == Some(byte_text) {
+                    if let Some(text) = decode_clipboard_ansi(byte_text, clipboard) {
+                        return Ok(Some(text));
+                    }
+                }
+            }
+            // A single-byte terminator without an aligned wide terminator is
+            // invalid CF_UNICODETEXT. Accept well-formed UTF-8 from that buffer.
+            if unicode_end.is_none() && bytes[byte_end..].iter().all(|&byte| byte == 0) {
+                if let Ok(text) = std::str::from_utf8(byte_text) {
+                    return Ok(Some(text.to_owned()));
+                }
+            }
+        }
+    }
+
+    let units: Vec<_> = bytes[..unicode_end.ok_or(())?].chunks_exact(2)
         .map(|unit| u16::from_le_bytes([unit[0], unit[1]])).collect();
     String::from_utf16(&units).map(Some).map_err(|_| ())
+}
+
+unsafe fn decode_clipboard_ansi(bytes: &[u8], clipboard: &OpenClipboardGuard) -> Option<String> {
+    use windows::Win32::System::DataExchange::IsClipboardFormatAvailable;
+    use windows::Win32::Globalization::{GetLocaleInfoW, MultiByteToWideChar, CP_ACP,
+        LOCALE_IDEFAULTANSICODEPAGE, MB_ERR_INVALID_CHARS};
+    let code_page = if IsClipboardFormatAvailable(CF_LOCALE).is_ok() {
+        let locale = LockedClipboardBuffer::read(CF_LOCALE, 64, clipboard)?;
+        let lcid = read_u32_le(locale.bytes(), 0)?;
+        let mut decimal = [0u16; 12];
+        let len = usize::try_from(GetLocaleInfoW(lcid, LOCALE_IDEFAULTANSICODEPAGE, Some(&mut decimal))).ok()?;
+        String::from_utf16(decimal.get(..len.checked_sub(1)?)?).ok()?.parse().ok()?
+    } else {
+        CP_ACP
+    };
+    let count = MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, bytes, None);
+    if count <= 0 { return None; }
+    let mut units = vec![0; count as usize];
+    if MultiByteToWideChar(code_page, MB_ERR_INVALID_CHARS, bytes, Some(&mut units)) != count { return None; }
+    String::from_utf16(&units).ok()
 }
 
 pub(crate) fn image_dimensions_allowed(width: usize, height: usize) -> bool {

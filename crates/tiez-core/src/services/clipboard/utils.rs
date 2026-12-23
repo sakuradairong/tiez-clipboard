@@ -876,6 +876,19 @@ pub fn derive_rich_text_content(content: &str, html_content: Option<&str>) -> St
     }
 }
 
+/// Only use an alternate byte interpretation when independently supplied
+/// CF_HTML yields the same text. Apply this while capturing the clipboard.
+pub(super) fn recover_capture_text_with_html(text: &str, html: &str) -> Option<String> {
+    if text.is_empty() || text.is_ascii() { return None; }
+    let bytes: Vec<_> = text.encode_utf16().flat_map(u16::to_le_bytes).collect();
+    let bytes = bytes.strip_suffix(&[0]).unwrap_or(&bytes);
+    if bytes.contains(&0) { return None; }
+    let candidate = std::str::from_utf8(bytes).ok()?;
+    let normalized = normalize_plain_text_layout(candidate);
+    (!normalized.is_empty() && normalized == extract_plain_text_from_htmlish(html))
+        .then(|| candidate.to_owned())
+}
+
 pub fn build_entry_preview(
     content_type: &str,
     content: &str,
@@ -2392,38 +2405,35 @@ mod local_resource_tests {
     }
 }
 
+fn decode_cf_html_bytes(bytes: &[u8], wide: bool) -> Option<std::borrow::Cow<'_, str>> {
+    if wide {
+        if bytes.len() % 2 != 0 { return None; }
+        let units: Vec<_> = bytes.chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]])).collect();
+        String::from_utf16(&units).ok().map(std::borrow::Cow::Owned)
+    } else {
+        std::str::from_utf8(bytes).ok().map(std::borrow::Cow::Borrowed)
+    }
+}
+
 pub fn parse_cf_html(raw: &[u8]) -> Option<String> {
     if raw.is_empty() {
         return None;
     }
 
-    enum HtmlEncoding {
-        Utf8,
-        Utf16Le,
-    }
-
-    let detect_encoding = |data: &[u8]| -> HtmlEncoding {
-        if data.len() >= 2 && data[0] == 0xFF && data[1] == 0xFE {
-            return HtmlEncoding::Utf16Le;
-        }
-        // Heuristic for UTF-16LE
-        if data.len() >= 4 && data[1] == 0 && data[3] == 0 {
-            return HtmlEncoding::Utf16Le;
-        }
-        HtmlEncoding::Utf8
+    // CF_HTML is UTF-8 and its offsets count bytes in the original buffer.
+    // Accept legacy wide HTML only with a BOM or a recognizable wide prefix.
+    let wide = raw.starts_with(b"\xFF\xFE") || raw.starts_with(b"V\0e\0r\0s\0i\0o\0n\0:\0")
+        || (raw.starts_with(b"<\0") && raw.get(2).is_some_and(u8::is_ascii_graphic)
+            && raw.get(3) == Some(&0));
+    let end = if wide {
+        raw.chunks_exact(2).position(|pair| pair == [0, 0]).map(|units| units * 2)
+    } else {
+        raw.iter().position(|&byte| byte == 0)
     };
-
-    let encoding = detect_encoding(raw);
-    let raw_str = match encoding {
-        HtmlEncoding::Utf8 => String::from_utf8_lossy(raw).to_string(),
-        HtmlEncoding::Utf16Le => {
-            let u16_buf: Vec<u16> = raw
-                .chunks_exact(2)
-                .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                .collect();
-            String::from_utf16_lossy(&u16_buf)
-        }
-    };
+    let raw = &raw[..end.unwrap_or(raw.len())];
+    let raw_str = decode_cf_html_bytes(raw, wide)?;
+    let raw_str = raw_str.trim_start_matches('\u{feff}');
 
     let parse_offset = |key: &str| -> Option<usize> {
         let idx = raw_str.find(key)?;
@@ -2435,45 +2445,13 @@ pub fn parse_cf_html(raw: &[u8]) -> Option<String> {
         val_str.trim().parse::<usize>().ok()
     };
 
-    let start_html = parse_offset("StartHTML:");
-    let end_html = parse_offset("EndHTML:");
-    let start_frag = parse_offset("StartFragment:");
-    let end_frag = parse_offset("EndFragment:");
-
-    // Prefer the full HTML range to preserve document-wide styles (CSS)
-    let (s, e, is_full_doc) = if let (Some(s_h), Some(e_h)) = (start_html, end_html) {
-        (s_h, e_h, true)
-    } else if let (Some(s_f), Some(e_f)) = (start_frag, end_frag) {
-        (s_f, e_f, false)
-    } else {
-        (0, 0, false)
-    };
-
-    if s < e {
-        let content = match encoding {
-            HtmlEncoding::Utf8 => {
-                if e <= raw_str.len() {
-                    Some(raw_str[s..e].to_string())
-                } else {
-                    None
-                }
-            }
-            HtmlEncoding::Utf16Le => {
-                if e <= raw.len() {
-                    let u16_buf: Vec<u16> = raw[s..e]
-                        .chunks_exact(2)
-                        .map(|c| u16::from_le_bytes([c[0], c[1]]))
-                        .collect();
-                    Some(String::from_utf16_lossy(&u16_buf))
-                } else {
-                    None
-                }
-            }
-        };
-
-        if let Some(c) = content {
+    // Prefer the full document for styles, with a validated fragment as fallback.
+    for (start, end, is_full_doc) in [("StartHTML:", "EndHTML:", true), ("StartFragment:", "EndFragment:", false)] {
+        let (Some(s), Some(e)) = (parse_offset(start), parse_offset(end)) else { continue; };
+        if s >= e || (wide && (s % 2 != 0 || e % 2 != 0)) { continue; }
+        if let Some(c) = raw.get(s..e).and_then(|bytes| decode_cf_html_bytes(bytes, wide)).filter(|c| !c.is_empty()) {
             if is_full_doc {
-                return Some(c);
+                return Some(c.into_owned());
             } else {
                 return Some(repair_html_fragment(&c));
             }

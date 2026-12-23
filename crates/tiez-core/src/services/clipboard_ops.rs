@@ -70,9 +70,9 @@ fn capture_clipboard_snapshot() -> ClipboardSnapshot {
         }
     }
 
-    let text = arboard::Clipboard::new()
+    let text = crate::infrastructure::windows_api::win_clipboard::read_bounded_text()
         .ok()
-        .and_then(|mut clipboard| clipboard.get_text().ok())
+        .flatten()
         .filter(|value| !value.is_empty());
 
     #[cfg(target_os = "windows")]
