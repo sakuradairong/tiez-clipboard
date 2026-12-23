@@ -113,6 +113,8 @@ struct DeviceHead {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 struct SyncHead {
+    #[serde(skip)]
+    invalid_history: bool,
     #[serde(default)]
     updated_at: i64,
     #[serde(default)]
@@ -491,7 +493,7 @@ async fn sync_webdav(core: &Core, cfg: &Config, force: bool) -> Result<Outcome, 
     };
     let cold = progress_map(core, OP_CURSOR).is_ok_and(|map| map.is_empty());
     if stale || force || due(setting_i64(core, LAST_PULL, 0), now, pull_interval(cold, interval)) {
-        match pull_snapshots(core, &client, cfg, &paths, &head, &mut errors).await {
+        match pull_snapshots(core, &client, cfg, &paths, &head, &mut errors, &mut blocked).await {
             Ok(progress) => {
                 received += progress.count;
                 if progress.complete { mark(LAST_PULL, &mut errors); }
@@ -673,17 +675,17 @@ async fn rebuild_head(
     previous: &SyncHead,
     notes: &mut Vec<String>,
 ) -> Result<SyncHead, String> {
-    let mut head = SyncHead { updated_at: cloud::now_ms(), devices: BTreeMap::new() };
+    let mut head = SyncHead { updated_at: cloud::now_ms(), ..SyncHead::default() };
     for (device_id, seq) in list_ops(client, cfg, &paths.ops).await? {
         bump(&mut head, &device_id, |device| device.latest_op_seq = device.latest_op_seq.max(seq));
     }
     for device_id in list_json_ids(client, cfg, &paths.devices).await? {
         match fetch_doc(client, cfg, &format!("{}/{device_id}.json", paths.devices.trim_end_matches('/'))).await? {
             Doc::Missing => {}
-            Doc::Value(value) => match gate(&value, Gate::Snapshot, &device_id) {
-                Ok(()) => {
-                    let updated = value.get("updated_at").and_then(Value::as_i64).unwrap_or(0);
-                    let seq = value.get("latest_op_seq").and_then(Value::as_i64).unwrap_or(0);
+            Doc::Value(value) => match checked_snapshot(value, &device_id, &device_id) {
+                Ok(snapshot) => {
+                    let updated = snapshot.updated_at;
+                    let seq = snapshot.latest_op_seq;
                     bump(&mut head, &device_id, |device| {
                         device.latest_op_seq = device.latest_op_seq.max(seq);
                         device.snapshot_updated_at = device.snapshot_updated_at.max(updated);
@@ -691,6 +693,7 @@ async fn rebuild_head(
                     });
                 }
                 Err(err) => {
+                    head.invalid_history = true;
                     if let Some(old) = previous.devices.get(&device_id) {
                         bump(&mut head, &device_id, |device| {
                             device.latest_op_seq = device.latest_op_seq.max(old.latest_op_seq).max(old.snapshot_op_seq);
@@ -761,7 +764,7 @@ async fn pull_ops(
     let (mut received, mut generation, mut stale, mut pulled) = (0, 0, false, 0);
     'devices: for (id, device) in &head.devices {
         let mut last = cursors.get(id).copied().unwrap_or(0);
-        if same_device(id, &cfg.device_id) || device.latest_op_seq <= last { continue; }
+        if same_device(id, &cfg.device_id) || device_blocked(blocked, id) || device.latest_op_seq <= last { continue; }
         for seq in (last + 1)..=device.latest_op_seq {
             if pulled >= MAX_OP_PULL {
                 notes.push("本轮操作日志达到 2000 批，其余留到下一次。".into());
@@ -800,7 +803,7 @@ async fn pull_ops_listed(
     let (mut received, mut generation) = (0, 0);
     for (id, seq) in refs {
         let last = cursors.get(&id).copied().unwrap_or(0);
-        if same_device(&id, &cfg.device_id) || blocked.contains(&id) || seq <= last { continue; }
+        if same_device(&id, &cfg.device_id) || device_blocked(blocked, &id) || seq <= last { continue; }
         match receive_op(core, client, cfg, paths, &id, seq).await {
             Ok(Some((count, gen))) => {
                 received += count;
@@ -830,8 +833,9 @@ async fn pull_snapshots(
     paths: &Paths,
     head: &SyncHead,
     notes: &mut Vec<String>,
+    blocked: &mut HashSet<String>,
 ) -> Result<PullProgress, String> {
-    let mut complete = true;
+    let mut complete = blocked.is_empty() && !head.invalid_history;
     let mut devices: Vec<(String, i64)> = head
         .devices
         .iter()
@@ -840,29 +844,26 @@ async fn pull_snapshots(
         .collect();
     devices.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     let mut remote = Vec::new();
-    for (device_id, _) in devices.into_iter().take(MAX_DEVICES) {
+    let mut attempted = 0;
+    for (device_id, _) in devices {
+        if device_blocked(blocked, &device_id) { continue; }
+        if attempted >= MAX_DEVICES { break; }
+        attempted += 1;
         let rel = format!("{}/{device_id}.json", paths.devices.trim_end_matches('/'));
-        match fetch_doc(client, cfg, &rel).await? {
-            Doc::Missing => {
+        let result = async {
+            let Doc::Value(value) = fetch_doc(client, cfg, &rel).await? else {
+                return Err(format!("{rel} 在设备头中有记录，但历史快照不存在。"));
+            };
+            let mut snapshot = checked_snapshot(value, &device_id, &rel)?;
+            enrich(client, cfg, &paths.blobs, &mut snapshot.entries).await?;
+            Ok(snapshot.entries)
+        }.await;
+        match result {
+            Ok(mut entries) => remote.append(&mut entries),
+            Err(err) => {
                 complete = false;
-                notes.push(format!("{rel} 在 head 中有记录，但文件不存在。没有用空快照覆盖本地。"));
-            }
-            Doc::Value(value) => {
-                if let Err(err) = gate(&value, Gate::Snapshot, &rel) {
-                    complete = false;
-                    notes.push(format!("{err} 没有合并这份快照，也没有把它写回去。"));
-                    continue;
-                }
-                let mut snapshot: DeviceSnapshot = match serde_json::from_value(value) {
-                    Ok(snapshot) => snapshot,
-                    Err(err) => {
-                        complete = false;
-                        notes.push(format!("{rel} 字段类型不符：{err}。没有合并，也没有覆盖。"));
-                        continue;
-                    }
-                };
-                enrich(client, cfg, &paths.blobs, &mut snapshot.entries).await?;
-                remote.append(&mut snapshot.entries);
+                blocked.insert(device_id);
+                notes.push(format!("{err} 本轮未合并该设备的历史快照，稍后重试。"));
             }
         }
     }
@@ -873,7 +874,27 @@ async fn pull_snapshots(
 
 #[derive(Deserialize)]
 struct DeviceSnapshot {
+    device_id: String,
+    updated_at: i64,
+    #[serde(default)]
+    latest_op_seq: i64,
     entries: Vec<Item>,
+}
+
+fn checked_snapshot(value: Value, id: &str, rel: &str) -> Result<DeviceSnapshot, String> {
+    gate(&value, Gate::Snapshot, rel)?;
+    let snapshot: DeviceSnapshot = serde_json::from_value(value)
+        .map_err(|_| format!("{rel} 历史快照字段类型不符。"))?;
+    if snapshot.updated_at <= 0 || snapshot.latest_op_seq < 0 {
+        return Err(format!("{rel} 历史快照时间或序号无效。"));
+    }
+    if id.trim().is_empty() || snapshot.device_id != id {
+        return Err(format!("{rel} 历史快照设备标识与文件名不一致。"));
+    }
+    if !snapshot.entries.iter().all(|item| history_type(&item.content_type)) {
+        return Err(format!("{rel} 历史快照包含表情或其他非历史条目。"));
+    }
+    Ok(snapshot)
 }
 
 async fn pull_settings(
@@ -1792,7 +1813,7 @@ async fn pull_emoji(
     let key = format!("cloud_sync_emoji_receipts_{:x}", emoji_target(cfg, paths));
     let mut receipts = progress_map(core, &key)?;
     for id in list_json_ids(client, cfg, &paths.emoji).await? {
-        if same_device(&id, &cfg.device_id) || blocked.contains(&id)
+        if same_device(&id, &cfg.device_id) || device_blocked(blocked, &id)
             || normalize_id(&id).as_ref() != Some(&id) { continue; }
         let (seq, mut item) = match read_emoji(client, cfg, paths, &id).await {
             Ok(Some(snapshot)) => snapshot,
@@ -1913,6 +1934,12 @@ fn progress_map(core: &Core, key: &str) -> Result<HashMap<String, i64>, String> 
 fn save_cursor_map(core: &Core, map: &HashMap<String, i64>) -> Result<(), String> {
     let payload = serde_json::to_string(map).map_err(|e| e.to_string())?;
     core.save_setting(OP_CURSOR.into(), payload).map_err(|_| "操作日志游标保存失败，下次将重试。".into())
+}
+
+fn device_blocked(blocked: &HashSet<String>, id: &str) -> bool {
+    blocked.contains(id) || normalize_id(id).is_some_and(|key| {
+        blocked.iter().any(|other| normalize_id(other).is_some_and(|v| key.eq_ignore_ascii_case(&v)))
+    })
 }
 
 fn same_device(left: &str, right: &str) -> bool {
