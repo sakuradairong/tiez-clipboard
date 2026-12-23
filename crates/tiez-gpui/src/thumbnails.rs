@@ -30,6 +30,7 @@ struct Entry {
 #[derive(Default)]
 pub(crate) struct Cache {
     entries: HashMap<i64, Entry>,
+    item_limit: Option<usize>,
     // A cancelled slot still counts against the cap until its decoder returns.
     pending: HashMap<i64, (Key, Arc<AtomicBool>)>,
     bytes: usize,
@@ -37,6 +38,12 @@ pub(crate) struct Cache {
 }
 
 impl Cache {
+    /// At 900 x 1200 the gallery can show more than 96 thumbnails together.
+    /// Keep the byte cap and avoid continuously evicting visible rows.
+    pub(crate) fn gallery() -> Self {
+        Self { item_limit: Some(192), ..Self::default() }
+    }
+
     /// A cached failure suppresses repeated file opens during paint.
     pub(crate) fn get(&mut self, id: i64, path: &str, width: u32, height: u32)
         -> Option<Option<Arc<RenderImage>>>
@@ -76,7 +83,7 @@ impl Cache {
         self.entries.insert(id, Entry { key, image, bytes, last_used: self.clock });
         // Hold one image even if a single extreme-sized viewport exceeds
         // the budget, so it can paint without entering a decode loop.
-        while self.entries.len() > MAX_ITEMS || (self.bytes > MAX_BYTES && self.entries.len() > 1) {
+        while self.entries.len() > self.item_limit.unwrap_or(MAX_ITEMS) || (self.bytes > MAX_BYTES && self.entries.len() > 1) {
             let oldest = *self.entries.iter().min_by_key(|(_, entry)| entry.last_used)
                 .expect("over-budget cache is nonempty").0;
             self.remove(oldest, cx);
@@ -250,7 +257,7 @@ fn decode_with_cancel(path: &str, bounds: Option<(u32, u32)>, cancelled: &Atomic
     decode_file_with_cancel(file, bounds, cancelled)
 }
 
-fn decode_file_with_cancel(file: std::fs::File, bounds: Option<(u32, u32)>, cancelled: &AtomicBool) -> Option<Arc<RenderImage>> {
+pub(crate) fn decode_file_with_cancel(file: std::fs::File, bounds: Option<(u32, u32)>, cancelled: &AtomicBool) -> Option<Arc<RenderImage>> {
     decode_reader(BufReader::new(CancelReader { file, cancelled }), bounds, cancelled)
 }
 

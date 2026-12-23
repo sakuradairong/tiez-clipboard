@@ -7,14 +7,14 @@ use gpui::{div, img, px, AnyElement, Context, SharedString, Window, prelude::*};
 use gpui_component::input::Input;
 use gpui_component::{ActiveTheme, Sizable as _, h_flex, v_flex};
 
-use crate::extensions::{EmojiRequest, Field, Lane};
+use crate::extensions::{Field, Lane};
 use crate::model::PanelModel;
 
 pub fn render_lane(model: &mut PanelModel, window: &mut Window, cx: &mut Context<PanelModel>) -> impl IntoElement {
     match model.extensions.lane {
         Some(Lane::Cloud) => render_cloud(model, window, cx).into_any_element(),
         Some(Lane::Transfer) => render_transfer(model, window, cx).into_any_element(),
-        Some(Lane::Emoji) => render_emoji(model, window, cx).into_any_element(),
+        Some(Lane::Emoji) => super::emoji_view::render(model, window, cx).into_any_element(),
         Some(Lane::Ocr) => render_ocr(model, window, cx).into_any_element(),
         None => div().into_any_element(),
     }
@@ -216,100 +216,6 @@ fn render_transfer(model: &mut PanelModel, window: &mut Window, cx: &mut Context
     )
 }
 
-fn render_emoji(model: &mut PanelModel, window: &mut Window, cx: &mut Context<PanelModel>) -> gpui::Div {
-    let tab = model.extensions.emoji_tab.clone();
-    let favorites = model.extensions.favorites.clone();
-    let groups = model.extensions.groups.clone();
-    let theme = cx.theme().clone();
-    let mut body = v_flex().gap_1().child(
-        h_flex().gap_1()
-            .child(toggle("emoji-tab-char", "表情", tab != "favorites", cx.listener(|this, _e, _w, cx| {
-                this.set_emoji_tab("emoji", cx);
-            })))
-            .child(toggle("emoji-tab-fav", "收藏", tab == "favorites", cx.listener(|this, _e, _w, cx| {
-                this.set_emoji_tab("favorites", cx);
-            }))),
-    );
-    if tab == "favorites" {
-        body = body.child(field_row(model, Field::EmojiPath, cx));
-        body = body.child(note("填写路径，或把图片拖到这一行。按 Enter 才会读取。不打开系统文件框。"));
-        if favorites.is_empty() {
-            body = body.child(note("还没有收藏表情"));
-        }
-        for (index, path) in favorites.iter().enumerate() {
-            let path_paste = path.clone();
-            let path_remove = path.clone();
-            let name = std::path::Path::new(path)
-                .file_name()
-                .map(|s| s.to_string_lossy().to_string())
-                .unwrap_or_else(|| path.clone());
-            body = body.child(
-                h_flex().gap_1()
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("fav-{index}")))
-                            .flex_1()
-                            .cursor_pointer()
-                            .px_2()
-                            .py_1()
-                            .rounded(px(6.))
-                            .text_size(px(12.))
-                            .truncate()
-                            .hover(|s| s.bg(theme.accent.opacity(0.12)))
-                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _e, _w, cx| {
-                                this.paste_emoji(cx, |destination| EmojiRequest::EmojiPasteImage {
-                                    path: path_paste.clone(), destination,
-                                });
-                            }))
-                            .child(SharedString::from(name)),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(format!("fav-x-{index}")))
-                            .cursor_pointer()
-                            .px_2()
-                            .text_size(px(12.))
-                            .child("移除")
-                            .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _e, _w, cx| {
-                                this.post_ext(crate::extensions::Request::EmojiRemove { path: path_remove.clone() });
-                                cx.notify();
-                            })),
-                    ),
-            );
-        }
-    } else if groups.is_empty() {
-        body = body.child(note("未读到表情数据"));
-    } else {
-        for (gi, group) in groups.iter().enumerate() {
-            body = body.child(note(&group.name));
-            let mut row = h_flex()
-                .id(SharedString::from(format!("emoji-row-{gi}")))
-                .gap_1()
-                .overflow_x_scroll()
-                .py_1();
-            for (ei, emoji) in group.emojis.iter().enumerate() {
-                let text = emoji.clone();
-                row = row.child(
-                    div()
-                        .id(SharedString::from(format!("em-{gi}-{ei}")))
-                        .cursor_pointer()
-                        .px_1()
-                        .text_size(px(16.))
-                        .hover(|s| s.bg(theme.accent.opacity(0.15)))
-                        .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _e, _w, cx| {
-                            this.paste_emoji(cx, |destination| EmojiRequest::EmojiPaste {
-                                text: text.clone(), destination,
-                            });
-                        }))
-                        .child(SharedString::from(emoji.clone())),
-                );
-            }
-            body = body.child(row);
-        }
-    }
-    lane_shell("表情", "点击时选定目标应用。编辑后会尝试把焦点交回原窗口。", model, window, cx, body)
-}
-
 fn render_ocr(model: &mut PanelModel, window: &mut Window, cx: &mut Context<PanelModel>) -> gpui::Div {
     let snap = model.extensions.ocr.clone();
     let theme = cx.theme().clone();
@@ -470,7 +376,7 @@ fn field_row(model: &mut PanelModel, field: Field, cx: &mut Context<PanelModel>)
     } else {
         value
     };
-    let droppable = matches!(field, Field::TransferFile | Field::EmojiPath);
+    let droppable = matches!(field, Field::TransferFile);
     let row = h_flex()
         .id(field_dom_id(field))
         .cursor_pointer()
@@ -508,7 +414,6 @@ fn field_dom_id(field: Field) -> &'static str {
         Field::TransferPath => "field-path",
         Field::TransferChat => "field-chat",
         Field::TransferFile => "field-file",
-        Field::EmojiPath => "field-emoji",
         Field::RelayKey => "field-relay",
     }
 }

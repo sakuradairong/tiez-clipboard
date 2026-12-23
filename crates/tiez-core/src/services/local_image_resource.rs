@@ -50,6 +50,40 @@ pub fn read_local_image(
     read_image_handle(File::open(&path).ok()?, max_bytes)
 }
 
+/// An explicit picker/drop grants read access to one source only. Validate the
+/// bytes before storing them under an extension selected by the decoder.
+pub fn read_selected_image(path: &Path, max_bytes: usize) -> Option<LocalImageResource> {
+    if !path.is_absolute() { return None; }
+    read_image_handle(File::open(path).ok()?, max_bytes)
+}
+
+pub fn open_favorite(root: &Path, path: &Path) -> std::io::Result<File> {
+    crate::managed_file::open_image_source(root, path)
+}
+
+pub fn save_favorite(root: &Path, path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    use std::io::{self, Write};
+    std::fs::create_dir_all(root)?;
+    match crate::managed_file::create_new(root, path) {
+        Ok(mut file) => {
+            let result = file.write_all(bytes);
+            drop(file);
+            if result.is_err() { let _ = crate::managed_file::remove(root, path); }
+            result
+        }
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            let mut saved = Vec::new();
+            open_favorite(root, path)?.take(bytes.len() as u64 + 1).read_to_end(&mut saved)?;
+            if saved == bytes { Ok(()) } else { Err(err) }
+        }
+        Err(err) => Err(err),
+    }
+}
+
+pub fn remove_favorite(root: &Path, path: &Path) -> std::io::Result<()> {
+    crate::managed_file::remove(root, path)
+}
+
 fn read_image_handle(file: File, max_bytes: usize) -> Option<LocalImageResource> {
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > max_bytes as u64 {

@@ -8,12 +8,13 @@ use std::path::{Path, PathBuf};
 use base64::Engine;
 use serde::Deserialize;
 use tiez_core::Core;
+use tiez_core::services::local_image_resource as images;
 use tiez_core::services::clipboard_ops::{self, PanelPaste};
 
 const FAVORITES_KEY: &str = "app.emoji_favorites";
 pub const TAB_KEY: &str = "app.emoji_panel_tab";
 pub const ENABLED_KEY: &str = "app.emoji_panel_enabled";
-const MAX_FAVORITE_BYTES: usize = 8 * 1024 * 1024;
+pub(super) const MAX_FAVORITE_BYTES: usize = 8 * 1024 * 1024;
 pub(super) const MAX_SYNC_PAYLOAD_BYTES: usize = 24 * 1024 * 1024;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -39,61 +40,87 @@ pub fn parse_paths(raw: &str) -> Vec<String> {
 }
 
 pub fn list_favorites(data_dir: &Path, saved: &[String]) -> Vec<String> {
-    let mut paths = saved.to_vec();
+    if !data_dir.is_absolute() { return saved.to_vec(); }
     let dir = data_dir.join("emoji_favorites");
+    let mut disk = Vec::new();
     if let Ok(entries) = std::fs::read_dir(&dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path.is_file() && image_ext(path.extension().and_then(|s| s.to_str()).unwrap_or("")).is_some()
-            {
-                let text = path.to_string_lossy().to_string();
-                if !paths.iter().any(|p| p == &text) {
-                    paths.push(text);
-                }
+            if entry.file_type().is_ok_and(|ty| ty.is_file()) && supported(&path) {
+                disk.push(path.to_string_lossy().into_owned());
             }
         }
     }
-    paths.sort();
-    paths.dedup();
-    paths
+    disk.sort();
+    let mut seen = std::collections::HashSet::new();
+    saved.iter().cloned().chain(disk).filter(|p| supported(Path::new(p)) && seen.insert(p.clone())).collect()
 }
 
-pub fn add_favorite_file(core: &Core, source: &str) -> Result<Vec<String>, String> {
-    let source = source.trim().trim_matches('"');
-    if source.is_empty() {
-        return Err("请填写图片路径".into());
+fn supported(path: &Path) -> bool {
+    path.extension().and_then(|ext| ext.to_str()).and_then(image_ext).is_some()
+}
+
+pub fn refresh(core: &Core) -> Result<Vec<String>, String> {
+    let dir = data_dir(core);
+    let settings = tiez_core::services::settings::get_settings(&core.db).map_err(|e| e.to_string())?;
+    let saved = settings.get(FAVORITES_KEY).map(|raw| serde_json::from_str::<Vec<String>>(raw))
+        .transpose().map_err(|_| "收藏记录格式异常，已保留原设置。")?.unwrap_or_default();
+    let merged = list_favorites(&dir, &saved);
+    if merged != saved { persist(core, &merged)?; }
+    Ok(merged)
+}
+
+pub fn add_files(core: &Core, sources: Vec<PathBuf>) -> Result<(Vec<String>, usize), String> {
+    if sources.len() > 32 { return Err("每次最多选择 32 张图片。".into()); }
+    let dir = data_dir(core);
+    let mut paths = current_paths(core, &dir)?;
+    let mut skipped = 0;
+    for source in sources {
+        let image = supported(&source).then(|| images::read_selected_image(&source, MAX_FAVORITE_BYTES)).flatten();
+        let Some(image) = image.filter(|image| image.extension != "bmp") else {
+            skipped += 1;
+            continue;
+        };
+        let saved = save_bytes(&dir, &image.bytes, image.extension)?;
+        if !paths.contains(&saved) { paths.push(saved); }
     }
-    let ext = image_ext(Path::new(source).extension().and_then(|s| s.to_str()).unwrap_or(""))
-        .ok_or_else(|| "只支持 png、jpg、webp、gif".to_string())?;
-    let bytes = std::fs::read(source).map_err(|e| format!("读取图片失败: {e}"))?;
-    if bytes.is_empty() || bytes.len() > MAX_FAVORITE_BYTES {
-        return Err("图片为空或超过 8MB".into());
-    }
-    let data_dir = data_dir(core);
-    let saved = save_bytes(&data_dir, &bytes, ext)?;
-    let mut paths = current_paths(core, &data_dir);
-    if !paths.iter().any(|p| p == &saved) {
-        paths.push(saved);
-    }
-    paths.sort();
-    paths.dedup();
     persist(core, &paths)?;
-    Ok(paths)
+    Ok((paths, skipped))
+}
+
+pub fn collect_entry(core: &Core, id: i64) -> Result<(Vec<String>, usize), String> {
+    let entry = core.entry_snapshot(id).map_err(|e| e.to_string())?.entry;
+    if entry.content_type != "image" || entry.has_legacy_sync_image_path()
+        || tiez_core::database::has_sensitive_tag(&entry.tags) {
+        return Err("无法收藏此条目，请检查图片来源和敏感标签。".into());
+    }
+    let dir = data_dir(core);
+    let mut paths = current_paths(core, &dir)?;
+    let saved = if entry.is_external {
+        let image = images::read_managed_image(Path::new(&entry.content), &[dir.join("attachments")], MAX_FAVORITE_BYTES)
+            .ok_or("无法读取附件，或图片超过 8 MiB。")?;
+        save_bytes(&dir, &image.bytes, image.extension)?
+    } else {
+        materialize_one(&dir, &entry.content)?.ok_or("图片无效或超过 8 MiB。")?
+    };
+    if !paths.contains(&saved) { paths.push(saved); }
+    persist(core, &paths)?;
+    Ok((paths, 0))
 }
 
 pub fn remove_favorite(core: &Core, path: &str) -> Result<Vec<String>, String> {
-    let data_dir = data_dir(core);
-    let favorites = data_dir.join("emoji_favorites");
-    let target = PathBuf::from(path);
-    let root = favorites.canonicalize().unwrap_or(favorites);
-    let canonical = target.canonicalize().unwrap_or(target);
-    if canonical.starts_with(&root) && canonical.is_file() {
-        let _ = std::fs::remove_file(&canonical);
+    let dir = data_dir(core);
+    let mut paths = current_paths(core, &dir)?;
+    let target = Path::new(path);
+    let root = dir.join("emoji_favorites");
+    if target.parent() == Some(root.as_path()) && supported(target) && paths.iter().any(|p| p == path) {
+        if let Err(err) = images::remove_favorite(&root, target) {
+            if err.kind() != std::io::ErrorKind::NotFound {
+                return Err("无法移除收藏文件，请关闭占用它的程序后重试。".into());
+            }
+        }
     }
-    let paths = current_paths(core, &data_dir)
-        .into_iter()
-        .filter(|p| p != path)
-        .collect::<Vec<_>>();
+    paths.retain(|p| p != path);
     persist(core, &paths)?;
     Ok(paths)
 }
@@ -116,7 +143,7 @@ pub fn perform_emoji(
         }
         EmojiRequest::EmojiPasteImage { path, destination } => {
             destination.validate_target()?;
-            let data_url = file_to_data_url(Path::new(&path))?;
+            let data_url = file_to_data_url(&data_dir(core), Path::new(&path))?;
             runtime.block_on(clipboard_ops::paste_content_transiently(
                 core, &core.db, &core.session, data_url, "image".into(), 0, Some(false), destination,
             ))
@@ -168,7 +195,7 @@ pub fn merge_remote(core: &Core, raw: &str) -> Result<(), String> {
     if raw.len() > MAX_SYNC_PAYLOAD_BYTES { return Err("表情同步数据超过大小限制。".into()); }
     let items: Vec<String> = serde_json::from_str(raw).map_err(|e| format!("表情同步数据无效: {e}"))?;
     let data_dir = data_dir(core);
-    let mut paths = current_paths(core, &data_dir);
+    let mut paths = current_paths(core, &data_dir)?;
     for item in items {
         let trimmed = item.trim();
         if trimmed.is_empty() {
@@ -180,8 +207,6 @@ pub fn merge_remote(core: &Core, raw: &str) -> Result<(), String> {
             }
         }
     }
-    paths.sort();
-    paths.dedup();
     persist(core, &paths)
 }
 
@@ -201,12 +226,13 @@ fn materialize_one(data_dir: &Path, item: &str) -> Result<Option<String>, String
     Ok(Some(save_bytes(data_dir, &bytes, ext)?))
 }
 
-fn current_paths(core: &Core, data_dir: &Path) -> Vec<String> {
+fn current_paths(core: &Core, data_dir: &Path) -> Result<Vec<String>, String> {
     let raw = tiez_core::services::settings::get_settings(&core.db)
-        .ok()
-        .and_then(|map| map.get(FAVORITES_KEY).cloned())
+        .map_err(|error| error.to_string())?
+        .get(FAVORITES_KEY).cloned()
         .unwrap_or_else(|| "[]".into());
-    list_favorites(data_dir, &parse_paths(&raw))
+    let saved: Vec<String> = serde_json::from_str(&raw).map_err(|_| "收藏记录格式异常，已保留原设置。")?;
+    Ok(list_favorites(data_dir, &saved))
 }
 
 fn persist(core: &Core, paths: &[String]) -> Result<(), String> {
@@ -218,31 +244,18 @@ fn save_bytes(data_dir: &Path, bytes: &[u8], ext: &str) -> Result<String, String
     let ext = image_ext(ext).ok_or_else(|| "不支持的图片类型".to_string())?;
     let mut hasher = DefaultHasher::new();
     bytes.hash(&mut hasher);
+    if !data_dir.is_absolute() { return Err("无法确认表情收藏目录。".into()); }
     let dir = data_dir.join("emoji_favorites");
-    std::fs::create_dir_all(&dir).map_err(|e| format!("创建收藏目录失败: {e}"))?;
     let target = dir.join(format!("fav_{:x}.{ext}", hasher.finish()));
-    if !target.exists() {
-        std::fs::write(&target, bytes).map_err(|e| format!("写入收藏失败: {e}"))?;
-    }
+    images::save_favorite(&dir, &target, bytes).map_err(|_| "无法写入收藏目录。".to_string())?;
     Ok(target.to_string_lossy().to_string())
 }
 
-fn file_to_data_url(path: &Path) -> Result<String, String> {
-    let ext = image_ext(path.extension().and_then(|s| s.to_str()).unwrap_or(""))
-        .ok_or_else(|| "不是支持的图片".to_string())?;
-    let bytes = std::fs::read(path).map_err(|e| format!("读取图片失败: {e}"))?;
-    if bytes.len() > MAX_FAVORITE_BYTES {
-        return Err("图片超过 8MB".into());
-    }
-    let mime = match ext {
-        "png" => "image/png",
-        "jpg" => "image/jpeg",
-        "gif" => "image/gif",
-        "webp" => "image/webp",
-        _ => "application/octet-stream",
-    };
-    let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
-    Ok(format!("data:{mime};base64,{b64}"))
+fn file_to_data_url(dir: &Path, path: &Path) -> Result<String, String> {
+    let image = images::read_managed_image(path, &[dir.join("emoji_favorites")], MAX_FAVORITE_BYTES)
+        .ok_or("无法读取收藏图片，文件缺失、损坏或超过 8 MiB。")?;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(image.bytes);
+    Ok(format!("data:{};base64,{b64}", image.mime))
 }
 
 fn decode_data_url(data_url: &str) -> Result<(&str, Vec<u8>), String> {

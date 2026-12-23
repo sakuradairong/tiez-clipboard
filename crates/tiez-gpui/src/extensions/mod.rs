@@ -7,6 +7,7 @@
 mod cloud;
 mod cloud_protocol;
 mod emoji;
+mod emoji_view;
 mod ocr;
 mod relay;
 pub mod shutdown;
@@ -55,7 +56,6 @@ pub enum Field {
     TransferPath,
     TransferChat,
     TransferFile,
-    EmojiPath,
     RelayKey,
 }
 
@@ -72,7 +72,6 @@ impl Field {
             Field::TransferPath => "保存目录",
             Field::TransferChat => "发给手机的文字",
             Field::TransferFile => "发给手机的文件路径",
-            Field::EmojiPath => "要收藏的图片路径",
             Field::RelayKey => "接力密钥",
         }
     }
@@ -87,7 +86,7 @@ impl Field {
             Field::Snapshot => Some("cloud_sync_snapshot_interval_min"),
             Field::TransferPort => Some("file_server_port"),
             Field::TransferPath => Some("file_transfer_path"),
-            Field::TransferChat | Field::TransferFile | Field::EmojiPath | Field::RelayKey => None,
+            Field::TransferChat | Field::TransferFile | Field::RelayKey => None,
         }
     }
 }
@@ -119,7 +118,9 @@ pub enum Request {
     TransferIp { ip: String },
     TransferSend { text: String },
     TransferShare { path: String },
-    EmojiAdd { path: String },
+    EmojiRefresh,
+    EmojiAdd { paths: Vec<std::path::PathBuf> },
+    EmojiCollect { id: i64 },
     EmojiRemove { path: String },
     Ocr { id: i64, force: bool },
     Copy { text: String },
@@ -184,6 +185,10 @@ pub struct Hub {
     pub emoji_tab: String,
     pub favorites: Vec<String>,
     pub groups: Vec<EmojiGroup>,
+    pub remove_target: Option<String>,
+    pub(crate) previews: crate::thumbnails::Cache,
+    char_scroll: gpui::ScrollHandle,
+    favorite_scroll: gpui::UniformListScrollHandle,
     pub ocr: OcrSnapshot,
     pub relay_status: String,
 }
@@ -233,6 +238,10 @@ impl Hub {
             emoji_tab: "emoji".into(),
             favorites: Vec::new(),
             groups: emoji::groups(),
+            remove_target: None,
+            previews: crate::thumbnails::Cache::gallery(),
+            char_scroll: Default::default(),
+            favorite_scroll: gpui::UniformListScrollHandle::new(),
             ocr: OcrSnapshot::idle(),
             relay_status: "尚未查询接力密钥。启动和定时脉冲不会打开密钥库。".into(),
         }
@@ -244,6 +253,7 @@ impl Hub {
 
     pub fn close(&mut self) {
         self.lane = None;
+        self.remove_target = None;
         self.editing = None;
     }
 
@@ -299,7 +309,7 @@ impl Hub {
             Field::Snapshot => self.snapshot_min.clone(),
             Field::TransferPort => self.transfer_port.clone(),
             Field::TransferPath => self.transfer.path.clone(),
-            Field::TransferChat | Field::TransferFile | Field::EmojiPath | Field::RelayKey => String::new(),
+            Field::TransferChat | Field::TransferFile | Field::RelayKey => String::new(),
         }
     }
 
@@ -480,26 +490,33 @@ pub fn perform(
             });
             reply.transfer = Some(transfer::snapshot(core));
         }
-        Request::EmojiAdd { path } => match emoji::add_favorite_file(core, &path) {
-            Ok(paths) => {
-                reply.favorites = Some(paths);
-                cloud::request_soon();
-                reply.cloud = Some(cloud::pulse(core, runtime));
-                reply.reload_history = reply.cloud.as_ref().is_some_and(|s| s.received > 0);
-                reply.hint = Some("已加入表情收藏".into());
+        Request::EmojiRefresh => {
+            reply.refresh_settings = false;
+            match emoji::refresh(core) {
+                Ok(paths) => reply.favorites = Some(paths),
+                Err(error) => reply.hint = Some(format!("读取收藏失败：{error}")),
             }
-            Err(err) => reply.hint = Some(err),
-        },
-        Request::EmojiRemove { path } => match emoji::remove_favorite(core, &path) {
-            Ok(paths) => {
-                reply.favorites = Some(paths);
-                cloud::request_soon();
-                reply.cloud = Some(cloud::pulse(core, runtime));
-                reply.reload_history = reply.cloud.as_ref().is_some_and(|s| s.received > 0);
-                reply.hint = Some("已移除表情".into());
+        }
+        Request::EmojiAdd { .. } | Request::EmojiCollect { .. } | Request::EmojiRemove { .. } => {
+            let change = match request {
+                Request::EmojiAdd { paths } => emoji::add_files(core, paths),
+                Request::EmojiCollect { id } => emoji::collect_entry(core, id),
+                Request::EmojiRemove { path } => emoji::remove_favorite(core, &path).map(|paths| (paths, 0)),
+                _ => unreachable!(),
+            };
+            match change {
+                Ok((paths, skipped)) => {
+                    reply.favorites = Some(paths);
+                    cloud::request_soon();
+                    reply.cloud = Some(cloud::pulse(core, runtime));
+                    reply.reload_history = reply.cloud.as_ref().is_some_and(|s| s.received > 0);
+                    reply.hint = Some(if skipped == 0 { "已更新表情收藏".into() } else {
+                        format!("{skipped} 项导入失败，请选择 8 MiB 以内的 PNG、JPG、GIF 或 WebP。")
+                    });
+                }
+                Err(err) => reply.hint = Some(format!("更新收藏失败：{err}")),
             }
-            Err(err) => reply.hint = Some(err),
-        },
+        }
         Request::Ocr { .. } => unreachable!("OCR is dispatched before synchronous extension work"),
         Request::Copy { text } => {
             reply.hint = Some(match emoji::copy_text(runtime, text) {
@@ -538,7 +555,7 @@ pub fn perform(
 
 fn write_kind(request: &Request) -> shutdown::WriteKind {
     match request {
-        Request::Pulse | Request::CloudNow | Request::EmojiAdd { .. } | Request::EmojiRemove { .. } => {
+        Request::Pulse | Request::CloudNow | Request::EmojiRefresh | Request::EmojiCollect { .. } | Request::EmojiAdd { .. } | Request::EmojiRemove { .. } => {
             shutdown::WriteKind::Cloud
         }
         Request::Ocr { .. } => shutdown::WriteKind::Ocr,
