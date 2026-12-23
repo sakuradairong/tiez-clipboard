@@ -5,14 +5,7 @@ use crate::infrastructure::repository::clipboard_repo::SqliteClipboardRepository
 use rusqlite::{params, Connection};
 use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
-
-fn now_ms() -> i64 {
-    SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .unwrap_or_default()
-        .as_millis() as i64
-}
+use super::clipboard_repo::next_row_revision;
 
 pub trait TagRepository {
     fn set_color(&self, name: &str, color: Option<String>) -> Result<(), String>;
@@ -137,7 +130,7 @@ impl SqliteTagRepository {
             insert.execute(params![id, tag]).map_err(|err| err.to_string())?;
         }
         let json = serde_json::to_string(&tags).map_err(|err| err.to_string())?;
-        let next_version = now_ms().max(version.checked_add(1).ok_or("Clipboard tag version overflow")?);
+        let next_version = next_row_revision(tx, id, 0)?;
         let changed = tx.execute(
             "UPDATE clipboard_history SET tags = ?1, sync_updated_at = ?3,
                 sync_updated_by = COALESCE((SELECT value FROM settings WHERE key = 'app.anon_id'), '')

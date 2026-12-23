@@ -31,6 +31,18 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
+/// Read and update under the same transaction, including nested savepoints.
+/// New capture timestamps may move independently of the HTTP watermark.
+pub(super) fn next_row_revision(conn: &Connection, id: i64, timestamp: i64) -> Result<i64, String> {
+    if conn.is_autocommit() { return Err("同步版本必须在写入事务内计算。".into()); }
+    let previous: i64 = conn.query_row(
+        "SELECT MAX(timestamp, COALESCE(sync_updated_at, 0), ?2,
+           COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key='cloud_sync_cursor'), 0))
+         FROM clipboard_history WHERE id=?1", params![id, timestamp], |row| row.get(0),
+    ).map_err(|e| e.to_string())?;
+    Ok(now_ms().max(previous.checked_add(1).ok_or("同步版本超出范围。")?))
+}
+
 fn with_repository_savepoint<T, F>(conn: &Connection, operation: F) -> Result<T, String>
 where
     F: FnOnce() -> Result<T, String>,
@@ -945,7 +957,7 @@ impl SqliteClipboardRepository {
             )?;
 
             if entry.id > 0 {
-                // Update existing entry (Move to top logic)
+                let revision = next_row_revision(conn, entry.id, entry.timestamp)?;
                 let affected = conn
                     .prepare_cached(
                         "UPDATE clipboard_history SET
@@ -961,7 +973,7 @@ impl SqliteClipboardRepository {
                             is_external = ?9,
                             source_app_path = ?10,
                             use_count = use_count + 1,
-                            sync_updated_at = MAX(sync_updated_at + 1, ?11),
+                            sync_updated_at = ?11,
                             sync_updated_by = COALESCE((SELECT value FROM settings WHERE key = 'app.anon_id'), '')
                          WHERE id = ?12",
                     )
@@ -977,7 +989,7 @@ impl SqliteClipboardRepository {
                             tags_json,
                             if final_is_external { 1 } else { 0 },
                             entry.source_app_path.as_deref(),
-                            entry.timestamp,
+                            revision,
                             entry.id
                         ])
                     .map_err(|e| e.to_string())?;
@@ -1307,7 +1319,10 @@ impl SqliteClipboardRepository {
         id: i64,
         is_pinned: bool,
     ) -> Result<(), String> {
-        let updated_at = now_ms();
+        if conn.is_autocommit() {
+            return with_repository_savepoint(conn, || self.toggle_pin_with_conn(conn, id, is_pinned));
+        }
+        let updated_at = next_row_revision(conn, id, 0)?;
         let changed = if is_pinned {
             // Set pinned_order to max + 1 so it appears at top
             conn.execute(
@@ -1340,8 +1355,11 @@ impl SqliteClipboardRepository {
         conn: &Connection,
         orders: Vec<(i64, i64)>,
     ) -> Result<(), String> {
-        let updated_at = now_ms();
+        if conn.is_autocommit() {
+            return with_repository_savepoint(conn, || self.update_pinned_order_with_conn(conn, orders));
+        }
         for (id, order) in orders {
+            let updated_at = next_row_revision(conn, id, 0)?;
             conn.execute(
                 "UPDATE clipboard_history
                  SET pinned_order = ?1,
@@ -1406,6 +1424,9 @@ impl SqliteClipboardRepository {
         content: &str,
         preview: &str,
     ) -> Result<(), String> {
+        if conn.is_autocommit() {
+            return with_repository_savepoint(conn, || self.update_entry_content_with_conn(conn, id, content, preview));
+        }
         let (old_content_raw, content_type, has_html) = conn
             .query_row(
                 "SELECT content, content_type, (html_content IS NOT NULL) FROM clipboard_history WHERE id = ?",
@@ -1431,14 +1452,7 @@ impl SqliteClipboardRepository {
                      crate::database::public_history_payload_sql()),
             [id], |row| row.get(0),
         ).map_err(|err| err.to_string())?;
-        // An edit must be strictly newer than both the previous revision and
-        // the last acknowledged HTTP watermark, including same-ms edits.
-        let previous: i64 = conn.query_row(
-            "SELECT MAX(timestamp, COALESCE(sync_updated_at, 0),
-               COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key='cloud_sync_cursor'), 0))
-             FROM clipboard_history WHERE id=?1", [id], |row| row.get(0),
-        ).map_err(|e| e.to_string())?;
-        let sync_updated_at = now_ms().max(previous.checked_add(1).ok_or("同步游标超出范围。")?);
+        let sync_updated_at = next_row_revision(conn, id, 0)?;
 
         if is_text_type(&content_type) {
             let hash = calc_text_hash(content) as i64;
@@ -1718,17 +1732,18 @@ impl ClipboardRepository for SqliteClipboardRepository {
     }
 
     fn touch_entry(&self, id: i64, timestamp: i64) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        conn.execute(
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        let revision = next_row_revision(&tx, id, timestamp)?;
+        tx.execute(
             "UPDATE clipboard_history
              SET timestamp = ?1,
-                 sync_updated_at = ?1,
+                 sync_updated_at = ?3,
                  sync_updated_by = COALESCE((SELECT value FROM settings WHERE key = 'app.anon_id'), '')
              WHERE id = ?2",
-            params![timestamp, id],
-        )
-        .map_err(|e| e.to_string())?;
-        Ok(())
+            params![timestamp, id, revision],
+        ).map_err(|e| e.to_string())?;
+        tx.commit().map_err(|e| e.to_string())
     }
 
     fn toggle_pin(&self, id: i64, is_pinned: bool) -> Result<(), String> {
