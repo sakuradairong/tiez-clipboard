@@ -6,6 +6,11 @@ The format is inspired by [Keep a Changelog](https://keepachangelog.com/en/1.1.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Windows 剪贴板读取按格式核对文本编码和终止符，兼容可识别的错标字节数据。富文本按源字节偏移读取 HTML。
+- GPUI 被动面板在点击条目时选择当前外部前台应用。钉住后可以连续粘贴，显式编辑结束后会尝试交回焦点。等待粘贴期间切换窗口或取消会中止操作。
+
 ### Added
 
 - GPUI 主面板增加云同步、局域网文件传输、表情和图片识别入口。四项功能走独立扩展模块，经现有操作线程复用 `tiez-core`；原 React 前端、Tauri 和根工具链保持不变。详见[扩展交接说明](docs/stage3c-gpui-extensions-handoff.md)。本阶段只做了编译检查，没有运行程序。

@@ -286,8 +286,7 @@ unsafe fn integration_thread(
     while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
         if msg.message == WM_HOTKEY && msg.wParam.0 == HOTKEY_ID_TOGGLE as usize {
             // Never block the message loop; channel is unbounded.
-            let target = tiez_core::infrastructure::windows_api::window_tracker::PasteTarget::capture();
-            let _ = tx.send_blocking(crate::UiMsg::Win(crate::WinEvent::HotkeyToggle(target)));
+            let _ = tx.send_blocking(crate::UiMsg::Win(crate::WinEvent::HotkeyToggle));
         }
     }
     if ok { let _ = UnregisterHotKey(None, HOTKEY_ID_TOGGLE); }
@@ -621,6 +620,7 @@ fn update_panel_region(hwnd: HWND) {
 pub fn install_panel_frame(hwnd: HWND, ui: smol::channel::Sender<crate::UiMsg>) -> bool {
     use windows::Win32::UI::Shell::{GetWindowSubclass, RemoveWindowSubclass, SetWindowSubclass};
     unsafe {
+        set_noactivate(hwnd, true);
         if GetWindowSubclass(hwnd, Some(panel_frame_proc), 0x54495a, None).as_bool() {
             return true;
         }
@@ -763,7 +763,9 @@ unsafe extern "system" fn panel_frame_proc(
                 }
                 return result;
             }
-            WM_MOUSEACTIVATE if ex_style_has_noactivate(hwnd) => return LRESULT(MA_NOACTIVATE as isize),
+            // Only explicit input actions activate the panel. GPUI otherwise
+            // returns MA_ACTIVATE, even for an inactive popup.
+            WM_MOUSEACTIVATE => return LRESULT(MA_NOACTIVATE as isize),
             WM_NCLBUTTONDOWN | WM_NCLBUTTONDBLCLK if resize_cursor(wparam.0 as u32).is_some() => {
                 if !ex_style_has_noactivate(hwnd) {
                     // Bypass GPUI: it dispatches NC clicks to the list first,

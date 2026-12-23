@@ -1,17 +1,18 @@
 use crate::global_state::LAST_ACTIVE_HWND;
 use std::path::Path;
-use std::sync::atomic::Ordering;
+use std::sync::{atomic::Ordering, Mutex};
 use windows::Win32::Foundation::CloseHandle;
 use windows::Win32::Foundation::HWND;
 use windows::Win32::System::DataExchange::GetClipboardOwner;
 use windows::Win32::System::ProcessStatus::GetModuleFileNameExW;
 use windows::Win32::System::Threading::{
-    GetCurrentProcessId, OpenProcess, PROCESS_QUERY_INFORMATION, PROCESS_VM_READ,
+    GetCurrentProcessId, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_INFORMATION, PROCESS_QUERY_LIMITED_INFORMATION, PROCESS_VM_READ,
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId, IsIconic,
-    IsWindowVisible, SendMessageTimeoutW, SetForegroundWindow, GetAncestor, GA_ROOT, GUITHREADINFO,
+    GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+    IsWindowVisible, SendMessageTimeoutW, SetForegroundWindow,
     EVENT_SYSTEM_FOREGROUND, SMTO_ABORTIFHUNG, WINEVENT_OUTOFCONTEXT, WM_NULL,
 };
 use windows::Win32::Foundation::{LPARAM, WPARAM};
@@ -44,56 +45,88 @@ impl WindowIdentity {
     }
 }
 
-/// Captured before a passive panel show, with the native input control.
-#[derive(Clone, Copy, Debug)]
+/// A live external foreground window, with its process and GUI thread identity.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PasteTarget {
     window: WindowIdentity,
-    focused_control: WindowIdentity,
 }
+
+/// Return destination for a specific tray interaction.
+pub struct TrayFocus {
+    target: PasteTarget,
+    tray: Option<WindowIdentity>,
+}
+
+impl TrayFocus {
+    pub fn capture() -> Option<Self> {
+        if let Some(target) = PasteTarget::capture() { return Some(Self { target, tray: None }); }
+        let origin = WindowIdentity::capture(unsafe { GetForegroundWindow() })?;
+        let TrackedForeground::Tray(tray, Some(target)) = *TRACKED_FOREGROUND.lock().ok()? else {
+            return None;
+        };
+        (tray == origin && is_tray_class(&window_class(origin.handle())))
+            .then_some(Self { target, tray: Some(tray) })
+    }
+
+    pub fn restore(self, menu_owner: Option<usize>) -> bool {
+        if self.target.is_foreground() { return true; }
+        if let Some(owner) = menu_owner {
+            if unsafe { GetForegroundWindow().0 as usize } == owner {
+                return self.target.restore_from_owned_window(owner);
+            }
+        }
+        let Some(tray) = self.tray else { return false; };
+        self.origin_is_foreground() && self.target.restore_from(tray.handle())
+    }
+
+    pub fn origin_is_foreground(&self) -> bool {
+        let Some(tray) = self.tray else { return self.target.is_foreground(); };
+        let Ok(foreground) = TRACKED_FOREGROUND.lock() else { return false; };
+        let unchanged = matches!(*foreground, TrackedForeground::Tray(origin, Some(target))
+            if origin == tray && target == self.target);
+        drop(foreground);
+        unchanged && WindowIdentity::capture(tray.handle()) == Some(tray)
+            && unsafe { GetForegroundWindow() == tray.handle() }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum TrackedForeground {
+    Other,
+    App(PasteTarget),
+    Tray(WindowIdentity, Option<PasteTarget>),
+}
+
+static TRACKED_FOREGROUND: Mutex<TrackedForeground> = Mutex::new(TrackedForeground::Other);
 
 impl PasteTarget {
     pub fn capture() -> Option<Self> {
-        let foreground = unsafe { GetForegroundWindow() };
-        if is_own_process_window(foreground) || is_system_focus_window(foreground) {
+        let window = WindowIdentity::capture(unsafe { GetForegroundWindow() })?;
+        if window.pid == unsafe { GetCurrentProcessId() } || is_paste_shell(window.handle(), &window_class(window.handle())) {
             return None;
         }
-        let window = WindowIdentity::capture(foreground)?;
-        let focused_control = Self::focus(window)?;
-        let target = Self { window, focused_control };
+        let target = Self { window };
         target.is_foreground().then_some(target)
-    }
-
-    fn focus(window: WindowIdentity) -> Option<WindowIdentity> {
-        let mut info = GUITHREADINFO {
-            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
-            ..GUITHREADINFO::default()
-        };
-        unsafe {
-            GetGUIThreadInfo(window.thread, &mut info).ok()?;
-            if info.hwndActive != window.handle()
-                || GetAncestor(info.hwndFocus, GA_ROOT) != window.handle()
-            {
-                return None;
-            }
-        }
-        WindowIdentity::capture(info.hwndFocus)
     }
 
     fn is_live(self) -> bool {
         WindowIdentity::capture(self.window.handle()) == Some(self.window)
-            && WindowIdentity::capture(self.focused_control.handle()) == Some(self.focused_control)
             && !unsafe { IsIconic(self.window.handle()).as_bool() }
     }
 
     /// Restore a captured target while the explicit TieZ interaction still owns focus.
     pub fn restore_from_owned_window(self, origin: usize) -> bool {
+        let origin = HWND(origin as _);
+        is_own_process_window(origin) && self.restore_from(origin)
+    }
+
+    fn restore_from(self, origin: HWND) -> bool {
         unsafe {
-            let origin = HWND(origin as _);
-            if !is_own_process_window(origin) || !self.is_live() || GetForegroundWindow() != origin {
+            if !self.is_live() || GetForegroundWindow() != origin {
                 return false;
             }
             if !SetForegroundWindow(self.window.handle()).as_bool() {
-                return false;
+                return self.is_foreground();
             }
             // An external input queue may process activation asynchronously.
             let _ = SendMessageTimeoutW(self.window.handle(), WM_NULL, WPARAM(0), LPARAM(0),
@@ -109,7 +142,6 @@ impl PasteTarget {
     pub fn is_foreground(self) -> bool {
         (unsafe { GetForegroundWindow() == self.window.handle() })
             && self.is_live()
-            && Self::focus(self.window) == Some(self.focused_control)
             && unsafe { GetForegroundWindow() == self.window.handle() }
     }
 }
@@ -258,39 +290,54 @@ pub fn is_window_visible(hwnd: HWND) -> bool {
     unsafe { IsWindowVisible(hwnd).as_bool() }
 }
 
-fn is_system_focus_window(hwnd: HWND) -> bool {
-    if hwnd.0.is_null() {
-        return true;
-    }
-
+fn window_class(hwnd: HWND) -> String {
     let mut class_name = [0u16; 256];
     let len = unsafe { GetClassNameW(hwnd, &mut class_name) };
-    let class_str = if len > 0 {
-        String::from_utf16_lossy(&class_name[..len as usize])
-    } else {
-        String::new()
-    };
+    String::from_utf16_lossy(&class_name[..len.max(0) as usize])
+}
 
-    matches!(
-        class_str.as_str(),
-        // Taskbar / tray / shell surfaces (these should NOT receive paste)
-        "Shell_TrayWnd"
-            | "Shell_SecondaryTrayWnd"
-            | "TrayNotifyWnd"
-            | "NotifyIconOverflowWindow"
-            | "ReBarWindow32"
-            | "MSTaskSwWClass"
-            // Note: Progman and WorkerW (desktop windows) are intentionally NOT filtered
-            // because users may need to paste when renaming files on the desktop
-            | "Button"
-            // System UI overlays that should NOT receive paste
-            | "ImmersiveLauncher"
-            | "ShellExperienceHost"
-            | "TaskSwitcherWnd"
-            | "MultitaskingViewFrame" // Note: Windows.UI.Core.CoreWindow, SearchUI, Cortana, XamlExplorerHostIslandWindow,
-                                      // and ApplicationFrameWindow are intentionally NOT filtered because users may need
-                                      // to paste in Windows search box and other UWP app input fields
-    )
+fn is_tray_class(class: &str) -> bool {
+    matches!(class, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "TrayNotifyWnd"
+        | "NotifyIconOverflowWindow" | "TopLevelWindowForOverflowXamlIsland")
+}
+
+fn is_system_focus_window(hwnd: HWND) -> bool {
+    hwnd.0.is_null() || is_system_focus_class(&window_class(hwnd))
+}
+
+fn is_system_focus_class(class: &str) -> bool {
+    matches!(class, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "TrayNotifyWnd"
+        | "NotifyIconOverflowWindow" | "ReBarWindow32" | "MSTaskSwWClass" | "Button"
+        | "ImmersiveLauncher" | "ShellExperienceHost" | "TaskSwitcherWnd" | "MultitaskingViewFrame")
+}
+
+fn is_paste_shell(hwnd: HWND, class: &str) -> bool {
+    if class.is_empty() || is_tray_class(class) || is_system_focus_class(class)
+        || matches!(class, "Progman" | "WorkerW" | "#32768")
+    {
+        return true;
+    }
+    // Modern shell surfaces can share the same class as ordinary UWP/WinUI
+    // windows. Check the executable only for these generic classes.
+    if !matches!(class, "Windows.UI.Core.CoreWindow" | "ApplicationFrameWindow"
+        | "XamlExplorerHostIslandWindow" | "Microsoft.UI.Content.DesktopChildSiteBridge")
+    {
+        return false;
+    }
+    unsafe {
+        let mut pid = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else { return false; };
+        let mut path = [0u16; 1024];
+        let mut len = path.len() as u32;
+        let queried = QueryFullProcessImageNameW(process, PROCESS_NAME_WIN32,
+            windows::core::PWSTR(path.as_mut_ptr()), &mut len).is_ok();
+        let _ = CloseHandle(process);
+        queried && String::from_utf16_lossy(&path[..len as usize]).rsplit('\\').next().is_some_and(|name| {
+            ["StartMenuExperienceHost.exe", "ShellExperienceHost.exe", "ShellHost.exe",
+                "SearchHost.exe", "SearchApp.exe"].iter().any(|shell| name.eq_ignore_ascii_case(shell))
+        })
+    }
 }
 
 unsafe extern "system" fn event_hook_callback(
@@ -302,24 +349,33 @@ unsafe extern "system" fn event_hook_callback(
     _dw_event_thread: u32,
     _dwms_event_time: u32,
 ) {
-    if event == EVENT_SYSTEM_FOREGROUND && !hwnd.0.is_null() {
-        // Skip hidden windows
-        if !unsafe { IsWindowVisible(hwnd).as_bool() } {
-            return;
-        }
-
-        // Skip our own app windows
-        if is_own_process_window(hwnd) {
-            return;
-        }
-
-        // Skip system/shell windows that shouldn't receive paste
-        if is_system_focus_window(hwnd) {
-            return;
-        }
-
-        // Only store valid user windows (this is the "Save" part)
-        LAST_ACTIVE_HWND.store(hwnd.0 as usize, Ordering::SeqCst);
-        // println!("[DEBUG] Hook captured last focus HWND: {}", hwnd.0);
+    if event != EVENT_SYSTEM_FOREGROUND { return; }
+    let mut foreground = match TRACKED_FOREGROUND.lock() {
+        Ok(foreground) => foreground,
+        Err(_) => return,
+    };
+    let Some(window) = WindowIdentity::capture(hwnd) else {
+        *foreground = TrackedForeground::Other;
+        return;
+    };
+    let class = window_class(hwnd);
+    let own = window.pid == unsafe { GetCurrentProcessId() };
+    // Keep the existing source-attribution history independent of tray return.
+    if !own && !is_system_focus_class(&class) {
+        LAST_ACTIVE_HWND.store(window.hwnd, Ordering::SeqCst);
     }
+    *foreground = match *foreground {
+        previous if !own && is_tray_class(&class) => {
+            let previous = match previous {
+                TrackedForeground::App(target) => Some(target),
+                TrackedForeground::Tray(_, previous) => previous,
+                TrackedForeground::Other => None,
+            };
+            TrackedForeground::Tray(window, previous)
+        }
+        _ if !own && !is_paste_shell(hwnd, &class) => {
+            TrackedForeground::App(PasteTarget { window })
+        }
+        _ => TrackedForeground::Other,
+    };
 }
