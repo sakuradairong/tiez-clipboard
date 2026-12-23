@@ -918,15 +918,89 @@ async fn pull_settings(
     Ok(changed)
 }
 
+fn history_type(kind: &str) -> bool {
+    database::uses_text_content_hash(kind) || kind == "image"
+}
+
+// Compatibility reads allow omitted fields. Destructive cleanup requires
+// explicit evidence, including a zero deletion marker for live entries.
+fn explicit_history_version(raw: &Value) -> bool {
+    let positive = |field: &str| raw.get(field).and_then(Value::as_i64).is_some_and(|n| n > 0);
+    if !positive("hash_version") { return false; }
+    match raw.get("deleted_at").and_then(Value::as_i64) {
+        Some(0) => {
+            (positive("updated_at") || positive("timestamp"))
+                && (raw.get("updated_at").is_none() || positive("updated_at"))
+                && (raw.get("timestamp").is_none() || positive("timestamp"))
+        }
+        Some(n) => n > 0,
+        None => false,
+    }
+}
+
+fn cleanup_identity(item: &Item) -> Option<((String, i64, i64), i64)> {
+    if !history_type(&item.content_type) || !matches!(item.hash_version, 1 | 2)
+        || item.content_hash == 0 || item.deleted_at < 0 || !item_payload_is_public(item)
+    {
+        return None;
+    }
+    let version = if item.deleted_at > 0 {
+        if !item.content.is_empty() || item.html_content.is_some()
+            || item.content_blob_hash.is_some() || item.html_blob_hash.is_some()
+        {
+            return None;
+        }
+        if revision(item) != item.deleted_at { return None; }
+        item.deleted_at
+    } else {
+        if item.content_type != "rich_text" && (item.html_content.is_some() || item.html_blob_hash.is_some()) {
+            return None;
+        }
+        if item.content_blob_hash.is_some() {
+            if !item.content.is_empty() { return None; }
+        } else {
+            if item.content.trim().is_empty() { return None; }
+            let actual = if item.content_type == "image" {
+                database::sync_inline_image_hash(&item.content)?
+            } else if item.hash_version == 1 {
+                database::calc_legacy_text_hash(&item.content) as i64
+            } else {
+                database::calc_text_hash(&item.content) as i64
+            };
+            if actual != item.content_hash { return None; }
+        }
+        revision(item)
+    };
+    (version > 0).then(|| ((item.content_type.clone(), item.hash_version, item.content_hash), version))
+}
+
+fn covered_history(item: &Item, coverage: &HashMap<(String, i64, i64), (i64, &Item)>) -> bool {
+    let Some((key, version)) = cleanup_identity(item) else { return false };
+    let Some(&(published, saved)) = coverage.get(&key) else { return false };
+    if published < version || (published == version && saved.deleted_at != item.deleted_at) {
+        return false;
+    }
+    // The snapshot is inline. Prove referenced bytes against it without
+    // downloading attachments or trusting a declared content hash alone.
+    if let Some(hash) = &item.content_blob_hash {
+        if saved.deleted_at != 0 || sha256_hex(saved.content.as_bytes()) != *hash { return false; }
+    }
+    if let Some(hash) = &item.html_blob_hash {
+        return item.html_content.is_none()
+            && saved.html_content.as_ref().is_some_and(|html| sha256_hex(html.as_bytes()) == *hash);
+    }
+    item.deleted_at > 0 || item.html_content == saved.html_content
+}
+
 async fn cleanup_own_ops(client: &reqwest::Client, cfg: &Config, ops: &str, max_seq: i64, snapshot: &[Item]) -> Result<(), String> {
     if max_seq <= 0 {
         return Ok(());
     }
     let mut coverage = HashMap::new();
     for item in snapshot {
-        if let Some(key) = sync_key(item) {
-            let version = coverage.entry(key).or_insert(0);
-            *version = (*version).max(revision(item));
+        if let Some((key, version)) = cleanup_identity(item) {
+            let entry = coverage.entry(key).or_insert((version, item));
+            if version > entry.0 { *entry = (version, item); }
         }
     }
     for (device_id, seq) in list_ops(client, cfg, ops).await? {
@@ -935,13 +1009,13 @@ async fn cleanup_own_ops(client: &reqwest::Client, cfg: &Config, ops: &str, max_
         }
         let rel = format!("{}/{}", ops.trim_end_matches('/'), ops_name(&device_id, seq));
         let Doc::Value(value) = fetch_doc(client, cfg, &rel).await? else { continue };
+        if !value.get("entries").and_then(Value::as_array)
+            .is_some_and(|entries| !entries.is_empty() && entries.iter().all(explicit_history_version))
+        {
+            continue;
+        }
         let Ok(batch) = checked_batch(value, &device_id, seq, &rel) else { continue };
-        // History snapshots cannot acknowledge emoji (or a mixed batch),
-        // a filtered-out key, or a revision newer than the published one.
-        if !batch.entries.is_empty() && batch.entries.iter().all(|item| {
-            item.content_type != "emoji_sync" && sync_key(item)
-                .and_then(|key| coverage.get(&key)).is_some_and(|v| *v >= revision(item))
-        }) {
+        if batch.entries.iter().all(|item| covered_history(item, &coverage)) {
             delete_if_exists(client, cfg, &rel).await?;
         }
     }
