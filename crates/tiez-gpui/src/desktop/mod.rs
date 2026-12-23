@@ -43,7 +43,6 @@ impl Preferences {
 pub enum UiEvent {
     Show,
     TrayAvailabilityChanged,
-    Summon(Option<tiez_core::infrastructure::windows_api::window_tracker::PasteTarget>),
     OpenSettings,
     OpenDesktopSettings,
     OpenFeedback,
@@ -210,7 +209,6 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
                 model.show_panel(window, cx);
             }
         }
-        UiEvent::Summon(target) => model.show_panel_with_target(target, window, cx),
         UiEvent::OpenSettings => {
             model.desktop.open = false;
             model.on_open_settings(&crate::model::OpenSettingsAct, window, cx);

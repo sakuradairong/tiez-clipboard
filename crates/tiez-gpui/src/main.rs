@@ -59,7 +59,7 @@ pub enum UiMsg {
 }
 
 pub enum WinEvent {
-    HotkeyToggle(Option<tiez_core::infrastructure::windows_api::window_tracker::PasteTarget>),
+    HotkeyToggle,
     HotkeyReady { label: String, ok: bool },
     ReconcileFrame(std::sync::Arc<std::sync::atomic::AtomicBool>),
     UserResize { before: (f32, f32), after: (f32, f32) },

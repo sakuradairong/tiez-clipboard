@@ -245,14 +245,14 @@ impl PanelPaste {
         Self { target, panel, sequence: std::sync::Arc::new(sequence.into()), cancelled }
     }
 
-    fn validate(&self, valid: bool) -> AppResult<()> {
-        if valid && !self.cancelled.load(Ordering::Acquire) {
-            Ok(())
-        } else {
-            Err(AppError::Validation(
-                "目标窗口或输入焦点已改变，未继续粘贴。请在目标窗口重新唤出面板。".into(),
-            ))
+    fn validate_target(&self) -> Result<(), String> {
+        if self.cancelled.load(Ordering::Acquire) {
+            return Err("粘贴已取消。".into());
         }
+        if !self.target.is_foreground() {
+            return Err("粘贴开始后，目标窗口已离开前台或关闭。请点回目标窗口，再点击条目。".into());
+        }
+        Ok(())
     }
 
     fn validate_input(&self) -> AppResult<()> {
@@ -274,10 +274,7 @@ impl crate::infrastructure::windows_api::win_clipboard::ClipboardWrite for Panel
     }
 
     fn check(&self) -> Result<(), String> {
-        self.validate(self.target.is_foreground()).map_err(|err| match err {
-            AppError::Validation(message) => message,
-            other => other.to_string(),
-        })?;
+        self.validate_target()?;
         let sequence = crate::infrastructure::windows_api::win_clipboard::get_clipboard_sequence_number();
         if sequence == 0 || sequence != self.sequence.load(Ordering::Acquire) {
             return Err("系统剪贴板已变化，未继续粘贴。".into());
@@ -369,7 +366,7 @@ pub(crate) async fn copy_to_clipboard_for_panel(
     let mut html_content: Option<String> = None;
     #[cfg(target_os = "windows")]
     if let Some(destination) = &panel_paste {
-        destination.validate(destination.target.is_foreground())?;
+        destination.validate_target().map_err(AppError::Validation)?;
     }
 
     // 0. Resolve full content if ID is provided and content is placeholder/truncated
@@ -401,7 +398,7 @@ pub(crate) async fn copy_to_clipboard_for_panel(
     if paste {
         #[cfg(target_os = "windows")]
         if let Some(destination) = &panel_paste {
-            destination.validate(destination.target.is_foreground())?;
+            destination.validate_target().map_err(AppError::Validation)?;
         }
         if panel_paste.is_none() {
             remember_recent_paste(core, &content, &current_type, html_content.as_deref());

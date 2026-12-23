@@ -261,7 +261,7 @@ pub struct PanelModel {
     /// A `PasteEntry` op is in flight: blur-hide is deferred (see the
     /// activation observer) and re-pastes are single-flighted.
     pub pasting: bool,
-    paste_target: Option<PasteTarget>,
+    editing_target: Option<PasteTarget>,
     editing_panel: bool,
     paste_cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub light: bool,
@@ -387,19 +387,15 @@ impl PanelModel {
 
         // Auto-hide when the panel loses activation (activate mode only; in
         // no-activate mode the window never becomes active in the first
-        // place) — but never during an in-flight paste: hiding mid-focus-
-        // handoff makes Windows reassign the foreground away from the paste
-        // target and aborts the paste. The core's hide_window_after_paste
-        // hides the panel after the keystroke instead.
+        // place). During a paste handoff, wait for the operation reply before
+        // hiding the panel so Windows can keep the destination in foreground.
         let activation_sub = cx.observe_window_activation(window, |this, window, cx| {
             if window.is_window_active() {
                 this.shared.focused.store(true, std::sync::atomic::Ordering::SeqCst);
             } else {
                 let was_active = this.shared.focused.swap(false, std::sync::atomic::Ordering::SeqCst);
-                let was_editing = std::mem::take(&mut this.editing_panel);
-                if was_editing && !this.pasting {
-                    this.paste_target = None;
-                }
+                this.editing_panel = false;
+                this.editing_target = None;
                 if was_active && this.visible && !this.pinned_mode && !this.pasting {
                     this.hide_panel(cx);
                 }
@@ -432,7 +428,7 @@ impl PanelModel {
             visible: false,
             pinned_mode: config.pinned,
             pasting: false,
-            paste_target: None,
+            editing_target: None,
             editing_panel: false,
             paste_cancelled: None,
             light: config.light,
@@ -610,11 +606,11 @@ impl PanelModel {
 
     fn handle_win_event(&mut self, event: WinEvent, window: &mut Window, cx: &mut Context<Self>) {
         match event {
-            WinEvent::HotkeyToggle(target) => {
+            WinEvent::HotkeyToggle => {
                 if self.visible {
                     self.hide_panel(cx);
                 } else {
-                    self.show_panel_with_target(target, window, cx);
+                    self.show_panel(window, cx);
                 }
             }
             WinEvent::HotkeyReady { label, ok } => {
@@ -655,7 +651,8 @@ impl PanelModel {
                 // Core-initiated hide (paste flow): mirror the state so the
                 // next hotkey toggle shows instead of hides.
                 self.visible = false;
-                self.paste_target = None;
+                self.editing_target = None;
+                self.editing_panel = false;
                 self.hover_preview_ended(cx);
                 if !self.desktop.can_hide_panel() { self.show_panel(window, cx); }
                 cx.notify();
@@ -1727,19 +1724,36 @@ impl PanelModel {
         if self.pasting {
             return;
         }
+        if self.status_hint == self.paste_status {
+            self.status_hint = None;
+        }
         let panel = self.shared.hwnd();
         let sequence = tiez_core::infrastructure::windows_api::win_clipboard::get_clipboard_sequence_number();
         self.pasting = true;
-        let Some(target) = self.paste_target.filter(|target| {
-            target.is_foreground() || (self.editing_panel && target.restore_from_owned_window(panel))
-        }) else {
-            self.pasting = false;
-            self.paste_target = None;
-            self.status_hint = Some("无法粘贴，目标窗口或输入焦点已改变。请在目标窗口重新唤出面板。".into());
-            cx.notify();
-            return;
+        let target = if let Some(target) = PasteTarget::capture() {
+            // A passive panel targets the app foreground at the user's action.
+            Ok(target)
+        } else if self.editing_panel && win32::panel_is_foreground(win32::HWND(panel as *mut _)) {
+            match self.editing_target {
+                Some(target) if target.restore_from_owned_window(panel) => Ok(target),
+                Some(_) => Err("无法把焦点交回原窗口。请点回目标窗口，再点击条目。"),
+                None => Err("开始编辑前没有可用的目标窗口。请点回目标窗口，再点击条目。"),
+            }
+        } else {
+            Err("无法找到可粘贴的前台应用。请点回目标窗口，再点击条目。")
+        };
+        let target = match target {
+            Ok(target) => target,
+            Err(message) => {
+                self.pasting = false;
+                self.status_hint = Some(message.into());
+                self.paste_status = self.status_hint.clone();
+                cx.notify();
+                return;
+            }
         };
         self.editing_panel = false;
+        self.editing_target = None;
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let destination = tiez_core::services::clipboard_ops::PanelPaste::new(
             target, panel, sequence, cancelled.clone(),
@@ -1747,6 +1761,7 @@ impl PanelModel {
         if self.ops_tx.send(OpRequest::PasteEntry { entry_id, rich, expected, destination }).is_err() {
             self.pasting = false;
             self.status_hint = Some("无法粘贴，操作线程已停止。".into());
+            self.paste_status = self.status_hint.clone();
             cx.notify();
             return;
         }
@@ -2368,10 +2383,6 @@ impl PanelModel {
     // ------------------------------------------------------------------
 
     pub fn show_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        self.show_panel_with_target(PasteTarget::capture(), window, cx);
-    }
-
-    pub fn show_panel_with_target(&mut self, target: Option<PasteTarget>, window: &mut Window, cx: &mut Context<Self>) {
         // Also catch system color-mode changes if native integration failed.
         let light = theme::prefers_light(&self.color_mode);
         if light != self.light {
@@ -2384,7 +2395,6 @@ impl PanelModel {
         }
         self.invalidate_list_actions();
         if !self.visible {
-            self.paste_target = target;
             self.thumbnails.on_summon(cx);
         }
         if !win32::show_panel_near_cursor(
@@ -2424,12 +2434,15 @@ impl PanelModel {
         if let Some(cancelled) = &self.paste_cancelled {
             cancelled.store(true, std::sync::atomic::Ordering::Release);
         }
-        #[cfg(windows)]
-        win32::hide_panel_window(win32::HWND(hwnd as *mut _));
-        self.paste_target = None;
+        let editing_target = self.editing_target.take();
         self.editing_panel = false;
         self.shared.focused.store(false, std::sync::atomic::Ordering::SeqCst);
         self.visible = false;
+        #[cfg(windows)]
+        {
+            if let Some(target) = editing_target { target.restore_from_owned_window(hwnd); }
+            win32::hide_panel_window(win32::HWND(hwnd as *mut _));
+        }
         self.thumbnails.cancel_outside(|_| false);
         self.hover_preview_ended(cx);
         cx.notify();
@@ -2442,13 +2455,13 @@ impl PanelModel {
             let hwnd = self.shared.hwnd();
             if hwnd != 0 {
                 let panel = win32::HWND(hwnd as *mut _);
-                let already_editing = self.editing_panel && win32::panel_is_foreground(panel);
-                if !already_editing && self.paste_target.is_some_and(|target| !target.is_foreground()) {
-                    self.paste_target = None;
+                if !win32::panel_is_foreground(panel) {
+                    self.editing_target = PasteTarget::capture();
                 }
                 self.editing_panel = win32::activate_panel(panel);
                 if !self.editing_panel {
-                    self.status_hint = Some("无法激活搜索框。请点回目标窗口，再重新唤出面板。".into());
+                    self.editing_target = None;
+                    self.status_hint = Some("无法激活面板输入框。请再次点击输入框。".into());
                     cx.notify();
                 }
             }
