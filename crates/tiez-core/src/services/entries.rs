@@ -95,7 +95,7 @@ pub(crate) fn session_snapshot(session: &SessionHistory, id: i64) -> AppResult<d
         .ok_or_else(|| AppError::Validation("Session clipboard entry is missing".into()))
 }
 
-fn session_snapshot_for_persistence(session: &SessionHistory, id: i64) -> AppResult<database::ClipboardEntry> {
+pub(crate) fn session_snapshot_for_persistence(session: &SessionHistory, id: i64) -> AppResult<database::ClipboardEntry> {
     let items = session.0.lock().map_err(|err| AppError::Internal(err.to_string()))?;
     if items.is_privacy_pending(id) {
         return Err(AppError::Validation("该条目未完成隐私检查，仅保留在本次会话，无法置顶或打标签转存。".into()));

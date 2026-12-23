@@ -1518,6 +1518,21 @@ pub use utils::{
     split_rich_html_and_named_formats, strip_sync_rich_markers, truncate_html_for_preview,
 };
 
+/// Scan a manual edit without holding a database or session lock. The writer
+/// checks the returned generation again after acquiring its storage lock.
+pub(crate) fn scan_text_edit(core: &crate::Core, text: &str) -> Option<u64> {
+    let settings = &core.settings;
+    let (generation, kinds, rules) = {
+        let generation = settings.capture_generation.read().ok()?;
+        if !settings.privacy_protection.load(Ordering::Relaxed) { return Some(*generation); }
+        let kinds = settings.privacy_protection_kinds.lock().ok()?.clone();
+        let rules = settings.privacy_protection_custom_rules.lock().ok()?.clone();
+        (*generation, kinds, rules)
+    };
+    (privacy_scan_complete(text) && rules.iter().all(|rule| regex::Regex::new(rule).is_ok())
+        && !contains_sensitive_info(text, &kinds, &rules)).then_some(generation)
+}
+
 /// Store typed cloud data without consulting the clipboard or dereferencing
 /// any path supplied by another device. A matched row is never overwritten.
 pub(crate) fn import_sync_entry(
