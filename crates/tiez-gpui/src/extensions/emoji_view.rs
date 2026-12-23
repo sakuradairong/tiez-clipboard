@@ -565,7 +565,9 @@ fn thumbnail(
         let decoded = executor
             .spawn(async move {
                 let _guard = guard;
-                if Path::new(&key.path).parent() != Some(root.as_path()) {
+                if cancelled.load(std::sync::atomic::Ordering::Acquire)
+                    || Path::new(&key.path).parent() != Some(root.as_path())
+                {
                     return None;
                 }
                 let file = tiez_core::services::local_image_resource::FavoriteSource::open(

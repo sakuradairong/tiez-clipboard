@@ -97,11 +97,18 @@ fn favorite_path(root: &Path, path: &Path) -> bool {
         })
 }
 
-pub fn favorite_name(path: &Path) -> bool {
+fn hashed_stem(path: &Path) -> bool {
     path.file_stem()
         .and_then(|s| s.to_str())
         .and_then(|s| s.strip_prefix("fav_"))
         .is_some_and(|s| (1..=16).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+}
+
+pub fn favorite_name(path: &Path) -> bool {
+    hashed_stem(path) && matches!(
+        path.extension().and_then(|e| e.to_str()),
+        Some("png" | "jpg" | "gif" | "webp")
+    )
 }
 
 fn verified(path: &Path, image: &LocalImageResource) -> bool {
@@ -151,7 +158,11 @@ impl FavoriteSource {
         }
         let ext = self.path.extension()?.to_str()?.to_ascii_lowercase();
         let ext = if ext == "jpeg" { "jpg" } else { &ext };
-        (allow_legacy && !favorite_name(&self.path) && ext == image.extension).then_some(image)
+        // Older registered aliases (e.g. .jpeg) are read-only. A hash-like
+        // name must still identify the actual bytes, even for those aliases.
+        let same_stem = !hashed_stem(&self.path)
+            || self.path.file_stem()? == Path::new(&content_name("fav", &image)).file_stem()?;
+        (allow_legacy && same_stem && ext == image.extension).then_some(image)
     }
 
     pub fn preview(mut self) -> Option<File> {
@@ -209,6 +220,9 @@ impl FavoriteBatch {
                 if existing.is_none_or(|old| old.bytes != image.bytes) {
                     return Err("同名图片无法核对，已保留原文件。".into());
                 }
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::Other => {
+                return Err("创建或校验失败，可能残留未登记文件。".into());
             }
             Err(_) => return Err("无法在收藏目录中新建文件。".into()),
         }
