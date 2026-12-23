@@ -1431,7 +1431,14 @@ impl SqliteClipboardRepository {
                      crate::database::public_history_payload_sql()),
             [id], |row| row.get(0),
         ).map_err(|err| err.to_string())?;
-        let sync_updated_at = now_ms();
+        // An edit must be strictly newer than both the previous revision and
+        // the last acknowledged HTTP watermark, including same-ms edits.
+        let previous: i64 = conn.query_row(
+            "SELECT MAX(timestamp, COALESCE(sync_updated_at, 0),
+               COALESCE((SELECT CAST(value AS INTEGER) FROM settings WHERE key='cloud_sync_cursor'), 0))
+             FROM clipboard_history WHERE id=?1", [id], |row| row.get(0),
+        ).map_err(|e| e.to_string())?;
+        let sync_updated_at = now_ms().max(previous.checked_add(1).ok_or("同步游标超出范围。")?);
 
         if is_text_type(&content_type) {
             let hash = calc_text_hash(content) as i64;
@@ -1470,6 +1477,9 @@ impl SqliteClipboardRepository {
                      WHERE id = ?6",
                     params![content, preview, hash, new_type, sync_updated_at, id],
                 ).map_err(|e| e.to_string())?;
+                // The caller owns the same write transaction. Revive the new
+                // key only. There is no per-row delete in the peer protocol.
+                self.clear_tombstone_with_conn(conn, new_type, content, hash)?;
             }
             return Ok(());
         }
@@ -1749,8 +1759,10 @@ impl ClipboardRepository for SqliteClipboardRepository {
     }
 
     fn update_entry_content(&self, id: i64, content: &str, preview: &str) -> Result<(), String> {
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        self.update_entry_content_with_conn(&conn, id, content, preview)
+        let mut conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let tx = conn.transaction().map_err(|e| e.to_string())?;
+        self.update_entry_content_with_conn(&tx, id, content, preview)?;
+        tx.commit().map_err(|e| e.to_string())
     }
 
     fn get_entry_content(&self, id: i64) -> Result<Option<String>, String> {

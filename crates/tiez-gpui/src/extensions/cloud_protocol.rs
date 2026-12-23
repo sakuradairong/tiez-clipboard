@@ -333,8 +333,8 @@ fn items_tombstones(conn: &rusqlite::Connection, prefs: &Prefs, items: &mut Vec<
     Ok(())
 }
 
-async fn sync_http(core: &Core, cfg: &Config, local: &[Item], revision: UploadRevision<'_>) -> Result<Outcome, String> {
-    let entries: Vec<Item> = local.iter().filter(|item| item.timestamp > cfg.cursor).cloned().collect();
+async fn sync_http(core: &Core, cfg: &Config, local: &[Item], upload: UploadRevision<'_>) -> Result<Outcome, String> {
+    let entries: Vec<Item> = local.iter().filter(|item| revision(item) > cfg.cursor).cloned().collect();
     let body = serde_json::json!({
         "device_id": cfg.device_id,
         "cursor": cfg.cursor,
@@ -347,7 +347,7 @@ async fn sync_http(core: &Core, cfg: &Config, local: &[Item], revision: UploadRe
         request = request.bearer_auth(cfg.api_key.trim());
     }
     let request = request.build().map_err(|e| e.to_string())?;
-    revision.check()?;
+    upload.check()?;
     let response = client.execute(request).await.map_err(|e| format!("HTTP 同步失败：{e}。没有改本地历史。"))?;
     if !response.status().is_success() {
         return Err(format!("HTTP 同步返回 {}。没有改本地历史，也没有推进游标。", response.status()));
@@ -360,9 +360,9 @@ async fn sync_http(core: &Core, cfg: &Config, local: &[Item], revision: UploadRe
     let parsed: HttpBody = serde_json::from_value(value).map_err(|e| format!("HTTP 响应字段类型不符：{e}"))?;
     let mut remote = parsed.entries;
     let (received, generation) = apply_complete(core, &mut remote, &cfg.prefs)?;
-    let local_max = entries.iter().map(|item| item.timestamp).max().unwrap_or(cfg.cursor);
-    let remote_max = remote.iter().map(|item| item.timestamp).max().unwrap_or(cfg.cursor);
-    let next = parsed.cursor.unwrap_or(cfg.cursor).max(local_max).max(remote_max);
+    let local_max = entries.iter().map(revision).max().unwrap_or(cfg.cursor);
+    let remote_max = remote.iter().map(revision).max().unwrap_or(cfg.cursor);
+    let next = cfg.cursor.max(parsed.cursor.unwrap_or_default()).max(local_max).max(remote_max);
     core.save_setting(HTTP_CURSOR.into(), next.to_string()).map_err(|e| e.to_string())?;
     Ok(Outcome { uploaded: entries.len(), received, apply_generation: generation, note: String::new() })
 }

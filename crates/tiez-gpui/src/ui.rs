@@ -587,6 +587,8 @@ fn render_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEl
             let accent = cx.theme().accent;
             overlay_backdrop(cx).p_3().gap_2()
                 .child(div().text_size(px(14.)).child("编辑正文"))
+                .when(matches!(&model.overlay, Overlay::TextEditor { expected, .. } if expected.entry.id > 0),
+                    |root| root.child(div().text_size(px(11.)).child("同步按内容合并。其他设备可能保留旧版，等价内容可能不更新。")))
                 .child(div().flex_1().min_h_0().child(gpui_component::input::Textarea::new(input)
                     .h(relative(1.)).disabled(*saving)))
                 .when_some(error.clone(), |root, e| root.child(div().text_size(px(12.)).child(SharedString::from(e))))
