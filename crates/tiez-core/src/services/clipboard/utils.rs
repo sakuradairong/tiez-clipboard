@@ -347,15 +347,10 @@ fn strip_leading_office_metadata_text(text: &str) -> String {
         return normalized;
     }
 
-    // Strip CF_HTML header if present in this context
-    let stripped_header = normalize_clipboard_plain_text(&normalized);
-    if stripped_header.is_empty() {
-        return String::new();
-    }
-
-    let lower = stripped_header.to_ascii_lowercase();
+    // This is already body text. Never dispatch it back to the CF_HTML parser.
+    let lower = normalized.to_ascii_lowercase();
     if !(lower.contains("microsoftinternetexplorer") || lower.contains("documentnotspecified")) {
-        return stripped_header;
+        return normalized;
     }
 
     let stripped = OFFICE_METADATA_PREFIX_RE
@@ -365,12 +360,12 @@ fn strip_leading_office_metadata_text(text: &str) -> String {
             )
             .unwrap()
         })
-        .replace(&stripped_header, "")
+        .replace(&normalized, "")
         .trim()
         .to_string();
 
     if stripped.is_empty() {
-        stripped_header
+        normalized
     } else {
         stripped
     }
@@ -390,14 +385,6 @@ fn extract_renderable_html_region(html: &str) -> String {
         let start = start_idx + "<!--StartFragment-->".len();
         if let Some(end_rel) = trimmed[start..].find("<!--EndFragment-->") {
             return trimmed[start..start + end_rel].trim().to_string();
-        }
-    }
-
-    // Fallback: If it has CF_HTML header but no markers, try to strip the header
-    if looks_like_cf_html_header_text(trimmed) {
-        let stripped = normalize_clipboard_plain_text(trimmed);
-        if !stripped.is_empty() && stripped.len() < trimmed.len() {
-            return stripped;
         }
     }
 
@@ -507,10 +494,6 @@ fn looks_like_html_fragment_shallow(text: &str) -> bool {
     let trimmed = text.trim_start_matches('\u{feff}').trim_start();
     if trimmed.starts_with('<') {
         return true;
-    }
-
-    if looks_like_cf_html_header_text(trimmed) {
-        return false;
     }
 
     let lower = trimmed.to_ascii_lowercase();
@@ -724,87 +707,22 @@ fn plain_text_has_rich_html_signals(text: &str) -> bool {
 }
 
 pub fn looks_like_cf_html_header_text(text: &str) -> bool {
-    let lower = text.to_ascii_lowercase();
-    lower.contains("version:0.9")
-        || (lower.contains("starthtml:") && lower.contains("startfragment:"))
+    cf_html_header(text.as_bytes(), false).is_some()
 }
 
 pub fn normalize_clipboard_plain_text(text: &str) -> String {
-    static INLINE_CF_HTML_HEADER_RE: OnceLock<Regex> = OnceLock::new();
-
-    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    if !looks_like_cf_html_header_text(&normalized) {
-        return normalized;
-    }
-
-    // Try parsing as CF_HTML first to get any legitimate fragments
-    if let Some(html) = parse_cf_html(normalized.as_bytes()) {
-        let plain = extract_plain_text_from_htmlish(&html);
-        if !plain.trim().is_empty() {
-            return plain;
+    // Preserve original byte offsets (including CRLF) until after parsing.
+    let mut body = text;
+    if let Some(header) = cf_html_header(text.as_bytes(), false) {
+        if let Some(html) = cf_html_payload(text.as_bytes(), false, Some(&header)) {
+            let plain = extract_plain_text_from_htmlish(&html);
+            if !plain.trim().is_empty() { return plain; }
+        }
+        if let Some(rest) = text.get(header.end..).map(str::trim).filter(|s| !s.is_empty()) {
+            body = rest;
         }
     }
-
-    // Aggressively strip header metadata lines if present
-    let mut lines = normalized.lines();
-    let mut cleaned_lines = Vec::new();
-    let mut in_header = true;
-
-    while let Some(line) = lines.next() {
-        let trimmed = line.trim();
-        if in_header {
-            let lower = trimmed.to_lowercase();
-            let is_header_key = lower.starts_with("version:")
-                || lower.starts_with("starthtml:")
-                || lower.starts_with("endhtml:")
-                || lower.starts_with("startfragment:")
-                || lower.starts_with("endfragment:")
-                || lower.starts_with("sourceurl:");
-
-            if is_header_key || trimmed.is_empty() {
-                continue;
-            }
-            // First line that doesn't look like a header key ends the header
-            in_header = false;
-        }
-        cleaned_lines.push(line);
-    }
-
-    let result = cleaned_lines.join("\n").trim().to_string();
-    if !result.is_empty() && result != normalized {
-        if looks_like_html_fragment(&result) {
-            let plain = extract_plain_text_from_htmlish(&result);
-            if !plain.trim().is_empty() {
-                return plain;
-            }
-        }
-        return result;
-    }
-
-    let stripped_inline = INLINE_CF_HTML_HEADER_RE
-        .get_or_init(|| {
-            Regex::new(
-                r"(?is)\b(?:version:\s*[^\s]+|starthtml:\s*\d+|endhtml:\s*\d+|startfragment:\s*\d+|endfragment:\s*\d+|sourceurl:\s*\S+)",
-            )
-            .unwrap()
-        })
-        .replace_all(&normalized, " ");
-    let inline_result = normalize_plain_text_layout(stripped_inline.as_ref())
-        .trim()
-        .to_string();
-
-    if inline_result.is_empty() {
-        return normalized;
-    }
-
-    if looks_like_html_fragment(&inline_result) {
-        let plain = extract_plain_text_from_htmlish(&inline_result);
-        if !plain.trim().is_empty() {
-            return plain;
-        }
-    }
-
-    inline_result
+    body.replace("\r\n", "\n").replace('\r', "\n")
 }
 
 pub fn infer_rich_html_from_plain_text(
@@ -817,7 +735,7 @@ pub fn infer_rich_html_from_plain_text(
         return None;
     }
 
-    let html = parse_cf_html(trimmed.as_bytes())?;
+    let html = parse_cf_html(text.as_bytes())?;
     let plain_text = extract_plain_text_from_htmlish(&html);
     if plain_text.is_empty() {
         return None;
@@ -2416,99 +2334,116 @@ fn decode_cf_html_bytes(bytes: &[u8], wide: bool) -> Option<std::borrow::Cow<'_,
     }
 }
 
-pub fn parse_cf_html(raw: &[u8]) -> Option<String> {
-    if raw.is_empty() {
+#[derive(Default)]
+struct CfHtmlHeader {
+    end: usize,
+    document: [Option<usize>; 2],
+    fragment: [Option<usize>; 2],
+}
+
+// Only a leading protocol header supplies offsets. Project the bounded
+// prefix to ASCII (one byte per code unit), never decode the body here.
+fn cf_html_header(raw: &[u8], wide: bool) -> Option<CfHtmlHeader> {
+    static VERSION: OnceLock<Regex> = OnceLock::new();
+    static FIELD: OnceLock<Regex> = OnceLock::new();
+    let stride = if wide { 2 } else { 1 };
+    let bom = if wide && raw.starts_with(b"\xff\xfe") { 2 }
+        else if !wide && raw.starts_with(b"\xef\xbb\xbf") { 3 } else { 0 };
+    let mut units = raw[bom..raw.len().min(16 * 1024)].chunks_exact(stride).map(|unit| {
+        if unit[0].is_ascii() && (!wide || unit[1] == 0) { unit[0] } else { b'?' }
+    }).enumerate().skip_while(|(_, ch)| ch.is_ascii_whitespace());
+    let (first, b'V' | b'v') = units.next()? else { return None; };
+    let prefix: String = std::iter::once(b'V').chain(units.map(|(_, byte)| byte))
+        .take_while(|&byte| byte != b'<' && byte != 0).map(char::from).collect();
+    let mut cursor = VERSION.get_or_init(|| {
+        Regex::new(r"(?i)^version:[ \t]*[0-9]+\.[0-9]+[ \r\n\t]+").unwrap()
+    }).find(&prefix)?.end();
+    let field = FIELD.get_or_init(|| Regex::new(
+        r"(?i)^[ \r\n\t]*(?:(StartHTML|EndHTML|StartFragment|EndFragment|StartSelection|EndSelection):[ \t]*(-1|[0-9]+)|SourceURL:[ \t]*[^ \t\r\n]+)"
+    ).unwrap());
+    let mut header = CfHtmlHeader::default();
+    while let Some(fields) = field.captures(&prefix[cursor..]) {
+        cursor += fields.get(0)?.end();
+        let Some(key) = fields.get(1) else { continue; };
+        let value = fields.get(2)?.as_str().parse::<usize>().ok();
+        match key.as_str().to_ascii_lowercase().as_str() {
+            "starthtml" => header.document[0] = value,
+            "endhtml" => header.document[1] = value,
+            "startfragment" => header.fragment[0] = value,
+            "endfragment" => header.fragment[1] = value,
+            _ => {}
+        }
+    }
+    if prefix.as_bytes().get(cursor).is_some_and(|c| !c.is_ascii_whitespace()) {
         return None;
     }
+    header.end = bom + (first + cursor) * stride;
+    (header.document.iter().all(Option::is_some) || header.fragment.iter().all(Option::is_some))
+        .then_some(header)
+}
 
-    // CF_HTML is UTF-8 and its offsets count bytes in the original buffer.
-    // Accept legacy wide HTML only with a BOM or a recognizable wide prefix.
-    let wide = raw.starts_with(b"\xFF\xFE") || raw.starts_with(b"V\0e\0r\0s\0i\0o\0n\0:\0")
-        || (raw.starts_with(b"<\0") && raw.get(2).is_some_and(u8::is_ascii_graphic)
-            && raw.get(3) == Some(&0));
+fn cf_html_payload(raw: &[u8], wide: bool, header: Option<&CfHtmlHeader>) -> Option<String> {
+    let stride = if wide { 2 } else { 1 };
+    let body = if let Some(header) = header {
+        // Each range stands alone. Bad trailing bytes outside it are irrelevant.
+        for (range, full) in [(header.document, true), (header.fragment, false)] {
+            let [Some(start), Some(end)] = range else { continue; };
+            if start < header.end || start >= end || start % stride != 0 || end % stride != 0 {
+                continue;
+            }
+            if let Some(text) = raw.get(start..end).and_then(|part| decode_cf_html_bytes(part, wide)) {
+                if !text.trim().is_empty() {
+                    return Some(if full { text.into_owned() } else { repair_html_fragment(&text) });
+                }
+            }
+        }
+        raw.get(header.end..)?
+    } else {
+        raw
+    };
+
+    // Search markers in the original encoding, including when decoding all
+    // the bytes would fail. No header recognition below this point.
+    let marker = |bytes: &[u8], label: &str| {
+        let encoded: Vec<u8> = if wide {
+            label.encode_utf16().flat_map(u16::to_le_bytes).collect()
+        } else {
+            label.as_bytes().to_vec()
+        };
+        bytes.windows(encoded.len()).step_by(stride).position(|part| part == encoded)
+            .map(|index| (index * stride, encoded.len()))
+    };
+    if let Some((start, len)) = marker(body, "<!--StartFragment-->") {
+        let rest = &body[start + len..];
+        if let Some((end, _)) = marker(rest, "<!--EndFragment-->") {
+            if let Some(fragment) = decode_cf_html_bytes(&rest[..end], wide) {
+                return Some(repair_html_fragment(&fragment));
+            }
+        }
+    }
+    let text = decode_cf_html_bytes(body, wide)?;
+    let text = text.trim_start_matches('\u{feff}').trim();
+    if looks_like_html_fragment_shallow(text) {
+        return Some(repair_html_fragment(text));
+    }
+    header.and_then(|_| text.find('<')).map(|start| repair_html_fragment(&text[start..]))
+}
+
+pub fn parse_cf_html(raw: &[u8]) -> Option<String> {
+    // CF_HTML is UTF-8. Some legacy publishers use UTF-16LE without a
+    // BOM and put whitespace before the version or opening tag.
+    let mut pairs = raw.chunks_exact(2).skip_while(|unit| unit[1] == 0 && unit[0].is_ascii_whitespace());
+    let wide = raw.starts_with(b"\xff\xfe")
+        || (matches!(pairs.next(), Some([b'<' | b'V' | b'v', 0]))
+            && pairs.next().is_some_and(|unit| unit[0].is_ascii_graphic() && unit[1] == 0));
     let end = if wide {
         raw.chunks_exact(2).position(|pair| pair == [0, 0]).map(|units| units * 2)
     } else {
         raw.iter().position(|&byte| byte == 0)
     };
     let raw = &raw[..end.unwrap_or(raw.len())];
-    let raw_str = decode_cf_html_bytes(raw, wide)?;
-    let raw_str = raw_str.trim_start_matches('\u{feff}');
-
-    let parse_offset = |key: &str| -> Option<usize> {
-        let idx = raw_str.find(key)?;
-        let val_start = idx + key.len();
-        let val_str: String = raw_str[val_start..]
-            .chars()
-            .take_while(|c| c.is_ascii_digit() || c.is_whitespace())
-            .collect();
-        val_str.trim().parse::<usize>().ok()
-    };
-
-    // Prefer the full document for styles, with a validated fragment as fallback.
-    for (start, end, is_full_doc) in [("StartHTML:", "EndHTML:", true), ("StartFragment:", "EndFragment:", false)] {
-        let (Some(s), Some(e)) = (parse_offset(start), parse_offset(end)) else { continue; };
-        if s >= e || (wide && (s % 2 != 0 || e % 2 != 0)) { continue; }
-        if let Some(c) = raw.get(s..e).and_then(|bytes| decode_cf_html_bytes(bytes, wide)).filter(|c| !c.is_empty()) {
-            if is_full_doc {
-                return Some(c.into_owned());
-            } else {
-                return Some(repair_html_fragment(&c));
-            }
-        }
-    }
-
-    // Fallback search for fragments if offsets failed or produced invalid results
-    let start_marker = "<!--StartFragment-->";
-    let end_marker = "<!--EndFragment-->";
-    if let Some(s_idx) = raw_str.find(start_marker) {
-        let after_s = s_idx + start_marker.len();
-        if let Some(e_idx) = raw_str[after_s..].find(end_marker) {
-            return Some(repair_html_fragment(&raw_str[after_s..after_s + e_idx]));
-        }
-    }
-
-    // Last resort heuristics
-    if raw_str.contains("Version:") {
-        let mut in_header = true;
-        let mut cleaned_lines = Vec::new();
-        for line in raw_str.lines() {
-            let trimmed = line.trim();
-            if in_header {
-                let lower = trimmed.to_ascii_lowercase();
-                let is_header_key = lower.starts_with("version:")
-                    || lower.starts_with("starthtml:")
-                    || lower.starts_with("endhtml:")
-                    || lower.starts_with("startfragment:")
-                    || lower.starts_with("endfragment:")
-                    || lower.starts_with("sourceurl:");
-
-                if is_header_key || trimmed.is_empty() {
-                    continue;
-                }
-                in_header = false;
-            }
-            cleaned_lines.push(line);
-        }
-
-        let cleaned = cleaned_lines.join("\n").trim().to_string();
-        if looks_like_html_fragment_shallow(&cleaned) {
-            return Some(repair_html_fragment(&cleaned));
-        }
-
-        if let Some(first_bracket) = raw_str.find('<') {
-            let potential = &raw_str[first_bracket..];
-            if looks_like_html_fragment_shallow(potential) {
-                return Some(repair_html_fragment(potential));
-            }
-        }
-    }
-
-    if looks_like_html_fragment_shallow(&raw_str) {
-        return Some(repair_html_fragment(&raw_str));
-    }
-
-    None
+    let header = cf_html_header(raw, wide);
+    cf_html_payload(raw, wide, header.as_ref())
 }
 
 #[cfg(test)]
