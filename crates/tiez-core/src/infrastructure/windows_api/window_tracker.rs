@@ -202,6 +202,17 @@ fn process_image_path(pid: u32) -> Option<String> {
     }
 }
 
+/// Used only for deciding whether a click may be directed at an IME popup.
+pub fn is_input_process(pid: u32) -> bool {
+    process_image_path(pid).is_some_and(|path| {
+        let name = path.rsplit('\\').next().unwrap_or("").to_ascii_lowercase();
+        matches!(name.as_str(), "textinputhost.exe" | "inputapp.exe" | "ctfmon.exe"
+            | "chxsmartimeshim.exe" | "tabtip.exe" | "weaselserver.exe"
+            | "sogoucloud.exe" | "sogouimeservice.exe" | "baidupinyin.exe" | "qqpinyin.exe")
+            || name.ends_with("ime.exe")
+    })
+}
+
 // Clipboard owners can be hidden message windows. Source attribution needs
 // a stable process identity, not eligibility to receive simulated input.
 fn resolve_app_info_from_hwnd(hwnd: HWND) -> Option<ActiveAppInfo> {

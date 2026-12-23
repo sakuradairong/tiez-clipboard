@@ -141,9 +141,31 @@ fn belongs_to_tiez(target: HWND) -> bool {
     }
 }
 
+// Candidate UI is commonly hosted by a different process. Query both the
+// leaf and the root, even when the composition finished before UI dispatch.
+fn input_surface(target: HWND) -> bool {
+    unsafe {
+        for window in [target, GetAncestor(target, GA_ROOT)] {
+            let mut class = [0u16; 128];
+            let len = GetClassNameW(window, &mut class);
+            let name = String::from_utf16_lossy(&class[..len as usize]).to_ascii_lowercase();
+            if name == "ime" || name.starts_with("msctfime") || name.starts_with("cicero")
+                || name.contains("candidate") || name.contains("imeui") || name.contains("imewnd")
+                || name.contains("imeclass") || name.contains("inputsite")
+                || name == "iptip_main_window" || name == "microsoft.windows.inputsite.windowclass" {
+                return true;
+            }
+            let mut pid = 0;
+            GetWindowThreadProcessId(window, Some(&mut pid));
+            if pid != 0 && tiez_core::infrastructure::windows_api::window_tracker::is_input_process(pid) { return true; }
+        }
+        false
+    }
+}
+
 pub fn foreground_changed(hwnd: HWND) -> bool {
     let foreground = unsafe { GetForegroundWindow() };
-    !foreground.is_invalid() && !belongs_to_tiez(foreground) && dismissible(hwnd)
+    !foreground.is_invalid() && !belongs_to_tiez(foreground) && !input_surface(foreground) && dismissible(hwnd)
 }
 
 pub fn external(hwnd: HWND, x: i32, y: i32) -> bool {
@@ -157,7 +179,8 @@ pub fn external(hwnd: HWND, x: i32, y: i32) -> bool {
         {
             return false;
         }
-        !belongs_to_tiez(WindowFromPoint(POINT { x, y }))
+        let target = WindowFromPoint(POINT { x, y });
+        !belongs_to_tiez(target) && !input_surface(target)
     }
 }
 

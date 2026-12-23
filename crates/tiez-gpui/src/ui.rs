@@ -83,6 +83,13 @@ pub fn render_panel(
         .when(model.settings_open, |root| root.when_some(model.settings_page.clone(), |root, page| root.child(page)))
         .when(!model.settings_open && !model.desktop.open, |root| root
             .when(model.extensions.lane.is_none(), |root| root
+                .when(model.text_draft.is_some() && matches!(model.overlay, Overlay::None), |root| {
+                    let draft = model.text_draft.as_ref().unwrap();
+                    let label = if draft.error.is_some() { "保存失败 · 恢复正文草稿" }
+                        else if draft.request.is_some() { "正文保存中…" } else { "继续编辑正文草稿" };
+                    root.child(menu_item("resume-body", label, cx.theme().accent,
+                        cx.listener(|m, _, w, cx| m.resume_text_edit(w, cx))))
+                })
                 .child(render_search_bar(model, cx))
                 .child(render_category_bar(model, cx))
                 .child(render_pinned_toggle(model, cx)))
@@ -584,19 +591,30 @@ fn render_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEl
     match &model.overlay {
         Overlay::None => div().into_any_element(),
         Overlay::TextLoading { .. } => overlay_backdrop(cx).p_3().child("正在读取正文…").into_any_element(),
-        Overlay::TextEditor { input, saving, error, .. } => {
+        Overlay::TextEditor => {
+            let Some(draft) = &model.text_draft else { return div().into_any_element(); };
+            let saving = draft.request.is_some();
+            let input = &draft.input;
+            let error = &draft.error;
             let accent = cx.theme().accent;
             overlay_backdrop(cx).p_3().gap_2()
                 .child(div().text_size(px(14.)).child("编辑正文"))
-                .when(matches!(&model.overlay, Overlay::TextEditor { expected, .. } if expected.entry.id > 0),
+                .when(draft.expected.entry.id > 0,
                     |root| root.child(div().text_size(px(11.)).child("同步按内容合并。其他设备可能保留旧版，等价内容可能不更新。")))
+                .child(div().text_size(px(11.)).child("Esc 暂收，草稿仅保留到本次退出。"))
                 .child(div().flex_1().min_h_0().child(gpui_component::input::Textarea::new(input)
-                    .h(relative(1.)).disabled(*saving)))
+                    .h(relative(1.)).disabled(saving)))
                 .when_some(error.clone(), |root, e| root.child(div().text_size(px(12.)).child(SharedString::from(e))))
-                .child(menu_item("save-body", if *saving { "正在保存…" } else { "保存正文" }, accent,
+                .child(menu_item("save-body", if saving { "正在保存…" } else { "保存正文" }, accent,
                     cx.listener(|m, _, _, cx| m.save_text_edit(cx))))
-                .when(!*saving, |root| root.child(menu_item("cancel-body", "放弃编辑 · Esc", accent,
-                    cx.listener(|m, _, _, cx| { m.overlay = Overlay::None; cx.notify(); }))))
+                .when(!saving, |root| root.child(menu_item("cancel-body", "放弃草稿", accent,
+                    cx.listener(|m, _, _, cx| {
+                        if m.text_draft.as_ref().is_some_and(|draft| draft.request.is_none()) {
+                            m.text_draft = None;
+                            m.overlay = Overlay::None;
+                            cx.notify();
+                        }
+                    }))))
                 .into_any_element()
         }
         Overlay::TagEditorLoading { .. } => overlay_backdrop(cx).p_3().child("正在读取标签…").into_any_element(),
