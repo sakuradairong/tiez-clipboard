@@ -15,6 +15,7 @@ pub struct EntrySnapshot {
 impl EntrySnapshot {
     fn protected(&self) -> bool {
         crate::database::has_sensitive_tag(&self.entry.tags)
+            || crate::domain::models::reserved_payload(&self.entry.content, &self.entry.preview, self.entry.html_content.as_deref())
             || self.revision.as_ref().is_some_and(|revision| revision.encrypted)
     }
 }
@@ -102,6 +103,29 @@ impl Core {
             return Err(AppError::Validation("敏感或受保护的条目不能导出或编辑。".into()));
         }
         Ok(snapshot)
+    }
+
+    pub fn exportable_entry(&self, id: i64) -> AppResult<ClipboardEntry> {
+        use crate::domain::models::{export_origin, ExportOrigin};
+        use crate::error::AppError;
+        let entry = self.public_snapshot(id)?.entry;
+        if export_origin(&entry.source_app, entry.source_app_path.as_deref(), &entry.content_type,
+            entry.is_external, &entry.content) == ExportOrigin::Unknown {
+            return Err(AppError::Validation("无法确认条目来源或内容归属，已阻止导出。".into()));
+        }
+        if entry.content_type == "image" {
+            if entry.is_external {
+                let root = self.data_dir.0.lock().map_err(|_| AppError::Internal("无法读取附件目录。".into()))?.join("attachments");
+                let path = std::path::Path::new(&entry.content);
+                if path.parent() != Some(root.as_path()) || !crate::managed_file::managed_image_name(path)
+                    || crate::managed_file::open_image_source(&root, path).is_err() {
+                    return Err(AppError::Validation("无法确认图片的受管附件身份。".into()));
+                }
+            } else if crate::database::sync_inline_image_hash(&entry.content).is_none() {
+                return Err(AppError::Validation("内嵌图片格式无效或超过尺寸限制。".into()));
+            }
+        }
+        Ok(entry)
     }
 
     pub fn editable_text(&self, id: i64) -> AppResult<EntrySnapshot> {

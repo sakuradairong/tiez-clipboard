@@ -96,7 +96,7 @@ pub fn collect_entry(core: &Core, id: i64) -> Result<(Vec<String>, usize), Strin
     let dir = data_dir(core);
     let mut paths = current_paths(core, &dir)?;
     let saved = if entry.is_external {
-        let image = images::read_managed_image(Path::new(&entry.content), &[dir.join("attachments")], MAX_FAVORITE_BYTES)
+        let image = images::read_attachment(Path::new(&entry.content), &dir.join("attachments"), MAX_FAVORITE_BYTES)
             .ok_or("无法读取附件，或图片超过 8 MiB。")?;
         save_bytes(&dir, &image.bytes, image.extension)?
     } else {

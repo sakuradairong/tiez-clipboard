@@ -269,11 +269,50 @@ fn authorize_entry_paste(
     Ok((content, kind, html))
 }
 
+// Use the real panel owner. Guarded writes never set the legacy ten-second
+// hash markers, even on partial failure. write_clipboard verifies owner and
+// sequence after CloseClipboard, and the listener checks both on every notice.
+#[cfg(windows)]
+struct ExplicitCopy { panel: usize, sequence: std::sync::atomic::AtomicU32 }
+
+#[cfg(windows)]
+impl ClipboardWrite for ExplicitCopy {
+    fn owner(&self) -> HWND { HWND(self.panel as *mut _) }
+    fn check(&self) -> Result<(), String> {
+        let mut pid = 0;
+        unsafe { GetWindowThreadProcessId(self.owner(), Some(&mut pid)); }
+        if pid != std::process::id() { return Err("复制窗口已失效。".into()); }
+        let sequence = crate::infrastructure::windows_api::win_clipboard::get_clipboard_sequence_number();
+        if sequence == 0 || sequence != self.sequence.load(Ordering::Acquire) {
+            return Err("剪贴板已变化，已取消本次复制。".into());
+        }
+        Ok(())
+    }
+    fn written(&self, sequence: u32) { self.sequence.store(sequence, Ordering::Release); }
+}
+
 /// Explicit Copy uses exactly the snapshot that passed the export checks.
 /// Never re-resolve a changed row or enter the focus/keystroke paste path.
 impl crate::Core {
+    #[cfg(windows)]
     pub async fn copy_public_entry(&self, id: i64) -> AppResult<()> {
-        let entry = self.public_snapshot(id)?.entry;
+        let owner = ExplicitCopy {
+            panel: self.host.panel_hwnd().filter(|h| *h != 0)
+                .ok_or_else(|| AppError::Validation("复制窗口已关闭。".into()))?,
+            sequence: crate::infrastructure::windows_api::win_clipboard::get_clipboard_sequence_number().into(),
+        };
+        let mut entry = self.exportable_entry(id)?;
+        if entry.content_type == "image" && entry.is_external {
+            use base64::Engine;
+            let root = self.data_dir.0.lock().map_err(|_| AppError::Internal("无法读取附件目录。".into()))?.join("attachments");
+            let image = crate::services::local_image_resource::read_attachment(
+                std::path::Path::new(&entry.content), &root, crate::database::MAX_ENCODED_IMAGE_BYTES,
+            ).ok_or_else(|| AppError::Validation("无法确认图片的受管附件内容。".into()))?;
+            // Pass only the verified bytes downstream. No second path lookup.
+            entry.content = format!("data:{};base64,{}", image.mime,
+                base64::engine::general_purpose::STANDARD.encode(image.bytes));
+            entry.is_external = false;
+        }
         let (mut content, kind, html) = authorize_entry_paste(
             entry.content, entry.content_type, entry.html_content, &entry.source_app, entry.is_external,
         )?;
@@ -281,7 +320,7 @@ impl crate::Core {
             let plain = crate::services::clipboard::derive_rich_text_content(&content, html.as_deref());
             if !plain.trim().is_empty() { content = plain; }
         }
-        prepare_saved_clipboard_payload(self, &content, &kind, html.as_deref(), true, None).await
+        prepare_saved_with_guard(self, &content, &kind, html.as_deref(), true, Some(&owner)).await
     }
 }
 

@@ -25,11 +25,6 @@ fn invalid(message: &str) -> AppError {
 }
 
 impl Core {
-    /// Neither export route may materialize protected content outside the DB.
-    pub fn exportable_entry(&self, id: i64) -> AppResult<crate::domain::models::ClipboardEntry> {
-        Ok(self.public_snapshot(id)?.entry)
-    }
-
     pub fn open_with_default(
         &self,
         id: i64,
@@ -45,23 +40,22 @@ impl Core {
             "url" | "link" => launch(OsStr::new(&network_url(content)?))?,
             "file" | "folder" | "directory" | "video" | "image" if entry.is_external => {
                 let image = kind == "image";
-                if from_sync {
-                    if !image || entry.has_legacy_sync_image_path() {
-                        return Err(invalid("无法确认同步文件的本地来源。"));
-                    }
-                    let path = Path::new(content);
+                if from_sync && !image {
+                    return Err(invalid("同步的文件路径不能作为本地文件打开。"));
+                }
+                if image {
                     let root = self
                         .data_dir
                         .0
                         .lock()
                         .map_err(|_| invalid("无法读取附件目录。"))?
                         .join("attachments");
-                    if path.parent() != Some(&root)
-                        || !managed_file::managed_image_name(path)
-                        || managed_file::open_image_source(&root, path).is_err()
-                    {
-                        return Err(invalid("无法确认同步文件的本地来源。"));
-                    }
+                    crate::services::local_image_resource::read_attachment(
+                        Path::new(content),
+                        &root,
+                        database::MAX_ENCODED_IMAGE_BYTES,
+                    )
+                    .ok_or_else(|| invalid("图片附件内容与受管文件名不符或无法读取。"))?;
                 }
                 let path = local_path(content, image)?;
                 launch(path.as_os_str())?;
@@ -120,6 +114,7 @@ fn network_url(raw: &str) -> AppResult<String> {
     if raw.len() > 8192 || raw.chars().any(char::is_control) {
         return Err(invalid("链接过长或含控制字符。"));
     }
+    let forbidden = |s: &str| s.chars().any(char::is_control) || s.contains(['\\', '"']);
     let raw = raw.trim();
     let lower = raw.to_ascii_lowercase();
     let normalized = if lower.starts_with("www.") {
@@ -131,13 +126,15 @@ fn network_url(raw: &str) -> AppResult<String> {
     if !["https://", "http://", "mailto:"]
         .iter()
         .any(|prefix| lower.starts_with(prefix))
-        || normalized.contains(['\\', '"'])
-        || urlencoding::decode(&normalized)
-            .map_or(true, |value| value.chars().any(char::is_control))
+        || forbidden(&normalized)
+        || urlencoding::decode(&normalized).map_or(true, |value| forbidden(&value))
     {
         return Err(invalid("只支持安全的 HTTP、HTTPS 或邮件链接。"));
     }
     let url = reqwest::Url::parse(&normalized).map_err(|_| invalid("链接格式无效。"))?;
+    if url.as_str().len() > 8192 {
+        return Err(invalid("规范化后的链接超过 8192 字节。"));
+    }
     match url.scheme() {
         "http" | "https" if url.host_str().is_some() => Ok(url.into()),
         "mailto" if !url.path().is_empty() && !url.has_host() => Ok(url.into()),
@@ -173,48 +170,83 @@ fn local_path(content: &str, image: bool) -> AppResult<PathBuf> {
     if metadata.is_dir() && !image {
         fs::read_dir(path).map_err(missing)?;
     } else {
-        let ext = path
+        let file = fs::File::open(path).map_err(missing)?;
+        let resolved = managed_file::opened_path(&file).map_err(missing)?;
+        let name = resolved
+            .file_name()
+            .and_then(OsStr::to_str)
+            .ok_or_else(|| invalid("无法确认文件名。"))?;
+        let ext = resolved
             .extension()
             .and_then(OsStr::to_str)
             .unwrap_or("")
             .to_ascii_lowercase();
-        if !metadata.is_file()
-            || (image
-                && !matches!(
-                    ext.as_str(),
-                    "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
-                ))
-            || matches!(
+        let allowed = if image {
+            matches!(
                 ext.as_str(),
-                "exe"
-                    | "com"
-                    | "cmd"
-                    | "bat"
-                    | "msi"
-                    | "msp"
-                    | "scr"
-                    | "pif"
-                    | "lnk"
-                    | "url"
-                    | "scf"
-                    | "hta"
-                    | "ps1"
-                    | "psm1"
-                    | "vbs"
-                    | "vbe"
-                    | "js"
-                    | "jse"
-                    | "wsf"
-                    | "wsh"
-                    | "reg"
-                    | "cpl"
-                    | "msc"
-                    | "appref-ms"
+                "png" | "jpg" | "jpeg" | "gif" | "webp" | "bmp"
             )
+        } else {
+            matches!(
+                ext.as_str(),
+                "txt"
+                    | "log"
+                    | "md"
+                    | "csv"
+                    | "tsv"
+                    | "json"
+                    | "pdf"
+                    | "rtf"
+                    | "docx"
+                    | "xlsx"
+                    | "pptx"
+                    | "odt"
+                    | "ods"
+                    | "odp"
+                    | "epub"
+                    | "png"
+                    | "jpg"
+                    | "jpeg"
+                    | "gif"
+                    | "webp"
+                    | "bmp"
+                    | "tif"
+                    | "tiff"
+                    | "heic"
+                    | "avif"
+                    | "mp3"
+                    | "wav"
+                    | "flac"
+                    | "ogg"
+                    | "m4a"
+                    | "aac"
+                    | "wma"
+                    | "opus"
+                    | "mp4"
+                    | "mkv"
+                    | "avi"
+                    | "mov"
+                    | "wmv"
+                    | "flv"
+                    | "webm"
+                    | "m4v"
+                    | "mpeg"
+                    | "mpg"
+            )
+        };
+        if !metadata.is_file()
+            || !allowed
+            || name.ends_with([' ', '.'])
+            || !path
+                .file_name()
+                .and_then(OsStr::to_str)
+                .is_some_and(|raw| raw.eq_ignore_ascii_case(name))
+            || raw.ends_with(['/', '\\'])
         {
-            return Err(invalid("不支持直接运行程序、脚本、快捷方式或无效图片。"));
+            return Err(invalid(
+                "出于安全考虑，不直接打开程序、脚本、文件名不一致或未列入白名单的文件。",
+            ));
         }
-        fs::File::open(path).map_err(missing)?;
     }
     Ok(path.to_owned())
 }

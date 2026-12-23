@@ -133,7 +133,7 @@ pub trait ClipboardRepository {
 }
 
 pub type SyncHistoryRow = (
-    String, String, i64, Option<String>, String, i64, i64, String, String, i32, String, i32, i64, i64,
+    String, String, i64, Option<String>, String, i64, i64, String, String, i32, String, i32, i64, i64, Option<String>, bool,
 );
 
 pub struct SqliteClipboardRepository {
@@ -370,13 +370,13 @@ impl SqliteClipboardRepository {
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT content_type, content, content_hash, html_content, source_app, timestamp,
                     sync_updated_at, sync_updated_by, preview, is_pinned, tags, use_count, pinned_order,
-                    content_hash_version FROM clipboard_history ch WHERE {}
+                    content_hash_version, source_app_path, is_external FROM clipboard_history ch WHERE {}
                     ORDER BY id ASC LIMIT ?1 OFFSET ?2", crate::database::public_history_payload_sql()
         )).map_err(|err| err.to_string())?;
         let rows = stmt.query_map(params![limit, offset], |row| Ok((
             row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?,
             row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?,
-            row.get(12)?, row.get(13)?,
+            row.get(12)?, row.get(13)?, row.get(14)?, row.get(15)?,
         ))).map_err(|err| err.to_string())?;
         rows.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())
     }

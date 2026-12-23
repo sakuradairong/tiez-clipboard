@@ -1,8 +1,8 @@
 //! Bounded reads of actual images from explicitly trusted local directories.
 
-use image::{ImageFormat, ImageReader, Limits};
+use image::ImageFormat;
 use std::fs::File;
-use std::io::{Cursor, Read};
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 pub struct LocalImageResource {
@@ -24,6 +24,19 @@ pub fn clipboard_image_roots(data_dir: &Path) -> Vec<PathBuf> {
     // Office and chat applications publish delayed images from temporary caches.
     roots.push(std::env::temp_dir());
     roots
+}
+
+fn content_name(prefix: &str, image: &LocalImageResource) -> String {
+    use std::hash::{Hash, Hasher};
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    image.bytes.hash(&mut hasher);
+    format!("{prefix}_{:x}.{}", hasher.finish(), image.extension)
+}
+
+pub fn read_attachment(path: &Path, root: &Path, limit: usize) -> Option<LocalImageResource> {
+    if root.file_name()? != "attachments" || !crate::managed_file::managed_image_name(path) { return None; }
+    let image = read_managed_image(path, &[root.to_owned()], limit)?;
+    (path.file_name()?.to_str()? == content_name("img", &image)).then_some(image)
 }
 
 /// Only an explicitly managed attachment can cross the sync boundary.
@@ -97,10 +110,8 @@ fn read_image_handle(file: File, max_bytes: usize) -> Option<LocalImageResource>
         return None;
     }
 
-    let mut reader = ImageReader::new(Cursor::new(&bytes))
-        .with_guessed_format()
-        .ok()?;
-    let (extension, mime) = match reader.format()? {
+    let format = crate::database::bounded_image_format(&bytes)?;
+    let (extension, mime) = match format {
         ImageFormat::Png => ("png", "image/png"),
         ImageFormat::Jpeg => ("jpg", "image/jpeg"),
         ImageFormat::Gif => ("gif", "image/gif"),
@@ -108,13 +119,7 @@ fn read_image_handle(file: File, max_bytes: usize) -> Option<LocalImageResource>
         ImageFormat::Bmp => ("bmp", "image/bmp"),
         _ => return None,
     };
-    let mut limits = Limits::default();
-    limits.max_image_width = Some(16_384);
-    limits.max_image_height = Some(16_384);
-    limits.max_alloc = Some(128 * 1024 * 1024);
-    reader.limits(limits);
-    // Validate the payload without replacing the original animated bytes.
-    reader.decode().ok()?;
+    crate::database::decode_bounded_image(&bytes)?;
     Some(LocalImageResource {
         bytes,
         extension,
@@ -125,6 +130,7 @@ fn read_image_handle(file: File, max_bytes: usize) -> Option<LocalImageResource>
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::Cursor;
     use std::fs;
 
     fn fixture() -> (PathBuf, PathBuf, Vec<u8>) {

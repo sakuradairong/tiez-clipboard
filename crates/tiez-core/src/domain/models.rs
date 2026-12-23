@@ -47,3 +47,42 @@ impl ClipboardEntry {
 fn default_true() -> bool {
     true
 }
+
+/// A source label alone never grants access to a local file.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ExportOrigin { Local, Synchronized, Unknown }
+
+pub fn export_origin(source: &str, process: Option<&str>, kind: &str, external: bool, content: &str) -> ExportOrigin {
+    use ExportOrigin::*;
+    if is_sync_source(source) {
+        if process.is_some() { return Unknown; }
+        return match (source, kind, external) {
+            (CLOUD_MANAGED_IMAGE_SOURCE, "image", true) if !content.starts_with("data:") => Synchronized,
+            (CLOUD_SYNC_SOURCE, "image", false) if content.starts_with("data:image/") => Synchronized,
+            (CLOUD_SYNC_SOURCE, "text" | "rich_text" | "code" | "url" | "file" | "video", false) => Synchronized,
+            _ => Unknown,
+        };
+    }
+    let name = source.trim();
+    let Some(path) = process.filter(|p| !p.chars().any(char::is_control)).map(std::path::Path::new) else {
+        return Unknown;
+    };
+    if name.is_empty() || name.eq_ignore_ascii_case("unknown") || !path.is_absolute()
+        || !path.file_name().and_then(|n| n.to_str()).is_some_and(|n| n.eq_ignore_ascii_case(name)) {
+        return Unknown;
+    }
+    match (kind, external) {
+        ("image", true) if !content.starts_with("data:") => Local,
+        ("image", false) if content.starts_with("data:image/") => Local,
+        ("file" | "video" | "folder" | "directory", true) => Local,
+        ("text" | "code" | "rich_text" | "html" | "url" | "link", false) => Local,
+        _ => Unknown,
+    }
+}
+
+pub fn reserved_payload(content: &str, preview: &str, html: Option<&str>) -> bool {
+    [Some(content), Some(preview), html].into_iter().flatten().any(|value| {
+        ["dpapi:", "enc:"].iter().any(|prefix| value.trim_start().get(..prefix.len())
+            .is_some_and(|s| s.eq_ignore_ascii_case(prefix)))
+    })
+}
