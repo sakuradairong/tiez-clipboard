@@ -29,6 +29,9 @@ pub enum OpRequest {
     Search { term: String, limit: i32, tag_only: bool, epoch: u64 },
     TagItems { tag: String, epoch: u64 },
     Content { id: i64 },
+    CopyEntry { id: i64, epoch: u32 },
+    LoadTextEdit { id: i64, token: u64 },
+    SaveTextEdit { expected: std::sync::Arc<tiez_core::EntrySnapshot>, text: String, token: u64 },
     OpenDefault { id: i64, epoch: u32, active: bool },
     Pin { id: i64, pinned: bool },
     LoadTagEdit { id: i64, token: u64 },
@@ -89,6 +92,9 @@ pub enum OpReply {
     },
     TagItemsDone { tag: String, entries: Vec<ClipboardEntry>, epoch: u64, error: Option<String> },
     ContentDone { id: i64, text: String, error: Option<String> },
+    Copied { epoch: u32, result: Result<(), String> },
+    TextEditLoaded { token: u64, result: Result<tiez_core::EntrySnapshot, String> },
+    TextEditSaved { token: u64, result: Result<(), String> },
     Opened { epoch: u32, active: bool, result: Result<(), String> },
     PinDone { old_id: i64, new_id: i64, pinned: bool, session_conflict: bool, error: Option<String> },
     TagEditLoaded { token: u64, expected: Result<tiez_core::services::entries::EntryTagRevision, String> },
@@ -309,6 +315,16 @@ fn handle(
         OpRequest::Content { id } => match core.content(id) {
             Ok(text) => OpReply::ContentDone { id, text, error: None },
             Err(e) => OpReply::ContentDone { id, text: String::new(), error: Some(e.to_string()) },
+        },
+        OpRequest::CopyEntry { id, epoch } => OpReply::Copied {
+            epoch, result: runtime.block_on(core.copy_public_entry(id))
+                .map_err(|e| e.to_string()),
+        },
+        OpRequest::LoadTextEdit { id, token } => OpReply::TextEditLoaded {
+            token, result: core.editable_text(id).map_err(|e| e.to_string()),
+        },
+        OpRequest::SaveTextEdit { expected, text, token } => OpReply::TextEditSaved {
+            token, result: core.save_text_edit(&expected, text).map_err(|e| e.to_string()),
         },
         OpRequest::OpenDefault { id, epoch, active } => OpReply::Opened {
             epoch, active, result: core.open_with_default(id, crate::win32::open_default)

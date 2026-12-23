@@ -87,7 +87,7 @@ pub fn render_panel(
                 .child(render_category_bar(model, cx))
                 .child(render_pinned_toggle(model, cx)))
             .child(render_main_column(model, window, cx))
-            .when(model.status_hint.as_ref().is_some_and(|s| ["失败", "异常", "不可用", "未全部", "不能", "无法", "错误", "已保留", "已更改"].iter().any(|word| s.contains(word))), |root| root.child(render_footer(model, cx))))
+            .when(model.status_hint.as_ref().is_some_and(|s| ["已复制到剪贴板", "失败", "异常", "不可用", "未全部", "不能", "无法", "错误", "已保留", "已更改"].iter().any(|word| s.contains(word))), |root| root.child(render_footer(model, cx))))
         .when(model.search_incomplete, |root| {
             root.child(div().px_2().py_1().text_size(px(11.)).child("部分记录的标签或正文无法核对，搜索结果可能不完整。"))
         })
@@ -507,6 +507,10 @@ fn render_menu(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEleme
         menu = menu.child(menu_item("menu-open", "使用默认程序打开    Alt+D", theme.accent, cx.listener(move |m, _, _, cx| {
                 if m.take_menu_target(target) { m.open_default_for(target, cx); } cx.notify();
             })))
+            .child(menu_item("menu-copy", "复制到剪贴板", theme.accent, cx.listener(move |m, _, _, cx| m.copy_or_edit(target, false, cx))))
+            .when(model.entries.iter().any(|e| e.id == target.id && matches!(e.content_type.as_str(), "text" | "code")), |menu| {
+                menu.child(menu_item("menu-edit", "编辑正文", theme.accent, cx.listener(move |m, _, _, cx| m.copy_or_edit(target, true, cx))))
+            })
             .child(menu_item("menu-plain", "纯文本粘贴    Shift+Enter", theme.accent, cx.listener(move |m, _, _, cx| {
                 if m.take_menu_target(target) { m.paste_target_entry(target, false, cx); } cx.notify();
             })))
@@ -536,10 +540,10 @@ fn render_menu(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEleme
     }
     div().absolute().inset_0().occlude().bg(theme.background.opacity(0.35))
         .on_mouse_down(gpui::MouseButton::Left, cx.listener(|m, _, _, cx| { m.tools_open = false; m.action_menu = None; cx.notify(); }))
-        .child(div().absolute().top(px(38.)).right(px(10.)).w(px(236.)).max_h_full()
-            .id("menu-scroll").overflow_y_scroll().p_2().rounded(px(10.)).border_1().border_color(theme.border)
+        .child(div().absolute().top(px(38.)).bottom(px(8.)).right(px(10.)).w(px(236.))
+            .child(div().w_full().max_h_full().id("menu-scroll").overflow_y_scroll().p_2().rounded(px(10.)).border_1().border_color(theme.border)
             .bg(theme.popover).text_color(theme.foreground)
-            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(menu))
+            .on_mouse_down(gpui::MouseButton::Left, |_, _, cx| cx.stop_propagation()).child(menu)))
         .into_any_element()
 }
 
@@ -578,6 +582,20 @@ fn render_footer(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
 fn render_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElement {
     match &model.overlay {
         Overlay::None => div().into_any_element(),
+        Overlay::TextLoading { .. } => overlay_backdrop(cx).p_3().child("正在读取正文…").into_any_element(),
+        Overlay::TextEditor { input, saving, error, .. } => {
+            let accent = cx.theme().accent;
+            overlay_backdrop(cx).p_3().gap_2()
+                .child(div().text_size(px(14.)).child("编辑正文"))
+                .child(div().flex_1().min_h_0().child(gpui_component::input::Textarea::new(input)
+                    .h(relative(1.)).disabled(*saving)))
+                .when_some(error.clone(), |root, e| root.child(div().text_size(px(12.)).child(SharedString::from(e))))
+                .child(menu_item("save-body", if *saving { "正在保存…" } else { "保存正文" }, accent,
+                    cx.listener(|m, _, _, cx| m.save_text_edit(cx))))
+                .when(!*saving, |root| root.child(menu_item("cancel-body", "放弃编辑 · Esc", accent,
+                    cx.listener(|m, _, _, cx| { m.overlay = Overlay::None; cx.notify(); }))))
+                .into_any_element()
+        }
         Overlay::TagEditorLoading { .. } => overlay_backdrop(cx).p_3().child("正在读取标签…").into_any_element(),
         Overlay::TagEditor { .. } => render_tag_editor_overlay(model, cx).into_any_element(),
         Overlay::ConfirmClear => render_confirm_clear_overlay(model, cx).into_any_element(),

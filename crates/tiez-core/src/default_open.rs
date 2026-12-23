@@ -27,13 +27,7 @@ fn invalid(message: &str) -> AppError {
 impl Core {
     /// Neither export route may materialize protected content outside the DB.
     pub fn exportable_entry(&self, id: i64) -> AppResult<crate::domain::models::ClipboardEntry> {
-        let snapshot = self
-            .entry_snapshot(id)
-            .map_err(|_| invalid("无法读取原条目或核对标签，请刷新后重试。"))?;
-        if snapshot.protected() {
-            return Err(invalid("敏感或受保护的条目不能导出。"));
-        }
-        Ok(snapshot.entry)
+        Ok(self.public_snapshot(id)?.entry)
     }
 
     pub fn open_with_default(

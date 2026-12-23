@@ -167,6 +167,11 @@ impl Category {
 #[derive(Debug)]
 pub enum Overlay {
     None,
+    TextLoading { target: ListTarget, token: u64 },
+    TextEditor {
+        token: u64, expected: Arc<tiez_core::EntrySnapshot>,
+        input: Entity<gpui_component::input::TextareaState>, saving: bool, error: Option<String>,
+    },
     /// Tag editor for one entry: toggled existing tags + a free-input field.
     TagEditorLoading { target: ListTarget, token: u64 },
     TagEditor { entry_id: i64, expected: tiez_core::services::entries::EntryTagRevision, tags: Vec<String>, input: Entity<InputState> },
@@ -1251,6 +1256,49 @@ impl PanelModel {
                 self.apply_entries(entries, keep, cx);
             }
             OpReply::ContentDone { .. } => {}
+            OpReply::Copied { epoch, result } => {
+                if self.visible && self.panel_epoch == epoch {
+                    self.status_hint = Some(match result {
+                        Ok(()) => "已复制到剪贴板".into(),
+                        Err(e) => format!("复制失败：{e}"),
+                    });
+                    cx.notify();
+                }
+            }
+            OpReply::TextEditLoaded { token, result } => {
+                let Overlay::TextLoading { target, token: waiting } = self.overlay else { return; };
+                if token != waiting { return; }
+                self.overlay = Overlay::None;
+                if !self.visible || self.desktop.quitting || !self.target_is_current(target) {
+                    cx.notify();
+                    return;
+                }
+                match result {
+                    Ok(snapshot) => {
+                        let input = cx.new(|cx| gpui_component::input::TextareaState::new(window, cx)
+                            .default_value(snapshot.entry.content.clone()));
+                        self.overlay = Overlay::TextEditor {
+                            token, expected: Arc::new(snapshot), input: input.clone(), saving: false, error: None,
+                        };
+                        self.activate_for_input(cx);
+                        input.focus_handle(cx).focus(window, cx);
+                    }
+                    Err(e) => self.status_hint = Some(format!("无法编辑正文：{e}")),
+                }
+                cx.notify();
+            }
+            OpReply::TextEditSaved { token, result } => {
+                if result.is_ok() { self.request_list(); }
+                if let Overlay::TextEditor { token: active, saving, error, .. } = &mut self.overlay {
+                    if *active == token {
+                        match result {
+                            Ok(()) => self.overlay = Overlay::None,
+                            Err(e) => { *saving = false; *error = Some(e); }
+                        }
+                    }
+                }
+                cx.notify();
+            }
             OpReply::Opened { epoch, active, result } => {
                 if epoch != self.panel_epoch || !self.visible { return; }
                 match result {
@@ -1587,6 +1635,9 @@ impl PanelModel {
             return self.settings_page.as_ref()
                 .is_some_and(|page| page.read(cx).input_is_composing(window, cx));
         }
+        if let Overlay::TextEditor { input, .. } = &self.overlay {
+            return input.read(cx).is_composing();
+        }
         let input = match &self.overlay {
             Overlay::TagEditor { input, .. } | Overlay::TagManager { input, .. } => input,
             _ if self.extensions.lane.is_some() => &self.extensions.draft,
@@ -1688,7 +1739,8 @@ impl PanelModel {
                 self.status_hint = Some("正在清空历史…".into());
                 cx.notify();
             }
-            Overlay::TagEditorLoading { .. } => {}
+            Overlay::TextEditor { .. } => cx.propagate(),
+            Overlay::TextLoading { .. } | Overlay::TagEditorLoading { .. } => {}
             Overlay::None => self.paste_selected(true, window, cx),
         }
     }
@@ -2171,6 +2223,36 @@ impl PanelModel {
 
     pub fn on_move_pinned_down(&mut self, _: &MovePinnedDownAct, _w: &mut Window, cx: &mut Context<Self>) {
         self.on_move_pinned(false, cx);
+    }
+
+    pub(crate) fn copy_or_edit(&mut self, target: ListTarget, edit: bool, cx: &mut Context<Self>) {
+        if !self.take_menu_target(target) || !self.visible || self.desktop.quitting || self.pasting { return; }
+        self.hover_preview_ended(cx);
+        let request = if edit {
+            self.overlay_token = self.overlay_token.wrapping_add(1);
+            let token = self.overlay_token;
+            self.overlay = Overlay::TextLoading { target, token };
+            OpRequest::LoadTextEdit { id: target.id, token }
+        } else {
+            OpRequest::CopyEntry { id: target.id, epoch: self.panel_epoch }
+        };
+        if self.ops_tx.send(request).is_err() {
+            self.overlay = Overlay::None;
+            self.status_hint = Some("操作失败，工作线程已停止。".into());
+        }
+        cx.notify();
+    }
+
+    pub(crate) fn save_text_edit(&mut self, cx: &mut Context<Self>) {
+        if !self.visible || self.desktop.quitting { return; }
+        let Overlay::TextEditor { input, expected, token, saving, error } = &mut self.overlay else { return; };
+        if *saving || input.read(cx).is_composing() { return; }
+        let text = input.read(cx).value().to_string();
+        *saving = self.ops_tx.send(OpRequest::SaveTextEdit {
+            expected: expected.clone(), text, token: *token,
+        }).is_ok();
+        *error = (!*saving).then(|| "操作线程已停止。".into());
+        cx.notify();
     }
 
     pub fn on_open_default(&mut self, _: &OpenDefaultAct, _w: &mut Window, cx: &mut Context<Self>) {

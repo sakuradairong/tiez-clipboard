@@ -269,6 +269,22 @@ fn authorize_entry_paste(
     Ok((content, kind, html))
 }
 
+/// Explicit Copy uses exactly the snapshot that passed the export checks.
+/// Never re-resolve a changed row or enter the focus/keystroke paste path.
+impl crate::Core {
+    pub async fn copy_public_entry(&self, id: i64) -> AppResult<()> {
+        let entry = self.public_snapshot(id)?.entry;
+        let (mut content, kind, html) = authorize_entry_paste(
+            entry.content, entry.content_type, entry.html_content, &entry.source_app, entry.is_external,
+        )?;
+        if kind == "rich_text" {
+            let plain = crate::services::clipboard::derive_rich_text_content(&content, html.as_deref());
+            if !plain.trim().is_empty() { content = plain; }
+        }
+        prepare_saved_clipboard_payload(self, &content, &kind, html.as_deref(), true, None).await
+    }
+}
+
 pub(crate) fn resolve_entry_paste(
     state: &DbState, session: &SessionHistory, id: i64,
 ) -> AppResult<Option<(String, String, Option<String>)>> {

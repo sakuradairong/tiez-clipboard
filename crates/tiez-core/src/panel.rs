@@ -13,8 +13,7 @@ pub struct EntrySnapshot {
 }
 
 impl EntrySnapshot {
-    #[cfg(windows)]
-    pub(crate) fn protected(&self) -> bool {
+    fn protected(&self) -> bool {
         crate::database::has_sensitive_tag(&self.entry.tags)
             || self.revision.as_ref().is_some_and(|revision| revision.encrypted)
     }
@@ -89,6 +88,72 @@ impl Core {
             (entry, Some(revision))
         };
         Ok(EntrySnapshot { entry, revision })
+    }
+
+    pub(crate) fn public_snapshot(&self, id: i64) -> AppResult<EntrySnapshot> {
+        use crate::error::AppError;
+        let snapshot = if id < 0 {
+            let entry = entries::session_snapshot_for_persistence(&self.session, id)?;
+            EntrySnapshot { entry, revision: None }
+        } else {
+            self.entry_snapshot(id).map_err(|_| AppError::Validation("无法读取原条目或核对标签，请刷新后重试。".into()))?
+        };
+        if snapshot.protected() {
+            return Err(AppError::Validation("敏感或受保护的条目不能导出或编辑。".into()));
+        }
+        Ok(snapshot)
+    }
+
+    pub fn editable_text(&self, id: i64) -> AppResult<EntrySnapshot> {
+        let snapshot = self.public_snapshot(id)?;
+        let entry = &snapshot.entry;
+        if !matches!(entry.content_type.as_str(), "text" | "code") || entry.is_external
+            || entry.html_content.is_some() || entry.content.len() > 256 * 1024 {
+            return Err(crate::error::AppError::Validation("仅支持编辑 256 KiB 以内的纯文本和代码。".into()));
+        }
+        Ok(snapshot)
+    }
+
+    /// Manual saves are independent from opening an external, disposable copy.
+    pub fn save_text_edit(&self, expected: &EntrySnapshot, text: String) -> AppResult<()> {
+        use crate::error::AppError;
+        use crate::services::clipboard;
+        let id = expected.entry.id;
+        let changed = || AppError::Validation("条目或隐私设置已变更，请重新打开编辑器。".into());
+        if expected.protected() || !matches!(expected.entry.content_type.as_str(), "text" | "code")
+            || expected.entry.is_external || expected.entry.html_content.is_some() {
+            return Err(changed());
+        }
+        if text.trim().is_empty() || text.len() > 256 * 1024 || text.contains('\0')
+            || ["dpapi:", "enc:"].iter().any(|p| text.trim_start().get(..p.len()).is_some_and(|s| s.eq_ignore_ascii_case(p))) {
+            return Err(AppError::Validation("正文为空、格式无效或超过 256 KiB。".into()));
+        }
+        let generation = clipboard::scan_text_edit(self, &text)
+            .ok_or_else(|| AppError::Validation("正文未通过隐私检查，已保留原内容。".into()))?;
+        let preview = clipboard::build_entry_preview(&expected.entry.content_type, &text, None);
+        if id < 0 {
+            let mut session = self.session.0.lock().map_err(|_| changed())?;
+            if session.is_privacy_pending(id) { return Err(changed()); }
+            let entry = session.iter_mut().find(|e| e.id == id && **e == expected.entry).ok_or_else(changed)?;
+            if self.settings.capture_notice_generation.load(Ordering::Acquire) != generation { return Err(changed()); }
+            entry.content = text;
+            entry.preview = preview;
+        } else {
+            let mut conn = self.db.conn.lock().map_err(|_| changed())?;
+            let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let (entry, revision) = self.persistent_snapshot(&tx, id)?;
+            if entry != expected.entry || Some(revision) != expected.revision
+                || self.settings.capture_notice_generation.load(Ordering::Acquire) != generation {
+                return Err(changed());
+            }
+            self.db.repo.update_entry_content_with_conn(&tx, id, &text, &preview)
+                .map_err(|_| AppError::Validation("正文保存失败，请检查是否与其他条目重复。".into()))?;
+            tx.commit()?;
+        }
+        clipboard::invalidate_capture_dedup();
+        self.host.publish(crate::Event::ClipboardChanged);
+        if id > 0 { self.host.publish(crate::Event::SyncRequested); }
+        Ok(())
     }
 
     pub fn delete_confirmed(&self, expected: &EntrySnapshot) -> AppResult<()> {
