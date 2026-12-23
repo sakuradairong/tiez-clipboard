@@ -39,7 +39,7 @@ actions!(
         TagEditorAct,
         MovePinnedUpAct,
         MovePinnedDownAct,
-        OpenDetailAct,
+        OpenDefaultAct,
         RequestClearHistoryAct,
         OpenSettingsAct,
     ]
@@ -71,7 +71,7 @@ pub fn install_keybindings(cx: &mut App) {
         KeyBinding::new("alt-p", PinSelectedAct, None),
         KeyBinding::new("alt-x", DeleteSelectedAct, None),
         KeyBinding::new("alt-g", TagEditorAct, None),
-        KeyBinding::new("alt-d", OpenDetailAct, None),
+        KeyBinding::new("alt-d", OpenDefaultAct, None),
         KeyBinding::new("alt-up", MovePinnedUpAct, None),
         KeyBinding::new("alt-down", MovePinnedDownAct, None),
         KeyBinding::new("ctrl-shift-delete", RequestClearHistoryAct, None),
@@ -167,14 +167,12 @@ impl Category {
 #[derive(Debug)]
 pub enum Overlay {
     None,
-    /// Full-text / full-image preview for one entry.
-    Detail { entry_id: i64, target: ListTarget, token: u64, loading: bool, text: String, snapshot: Option<Arc<tiez_core::DetailSnapshot>>, image: crate::thumbnails::DetailImage },
     /// Tag editor for one entry: toggled existing tags + a free-input field.
     TagEditorLoading { target: ListTarget, token: u64 },
     TagEditor { entry_id: i64, expected: tiez_core::services::entries::EntryTagRevision, tags: Vec<String>, input: Entity<InputState> },
     /// Clear-history confirmation (Enter = confirm, Esc = cancel).
     ConfirmClear,
-    ConfirmDelete { target: ListTarget, token: u64, snapshot: Option<Arc<tiez_core::DetailSnapshot>> },
+    ConfirmDelete { target: ListTarget, token: u64, snapshot: Option<Arc<tiez_core::EntrySnapshot>> },
     TagManager { input: Entity<InputState>, editing: Option<String>, deleting: Option<String> },
 }
 
@@ -713,9 +711,6 @@ impl PanelModel {
         self.pin_reorder_pending = false;
         self.global_tag_load = None;
         self.tag_save = None;
-        if matches!(self.overlay, Overlay::Detail { loading: true, .. }) {
-            self.overlay = Overlay::None;
-        }
     }
 
     /// Request the view's data source from the ops worker.
@@ -775,7 +770,7 @@ impl PanelModel {
 
     fn invalidate_list_actions(&mut self) {
         self.action_menu = None;
-        if matches!(self.overlay, Overlay::Detail { .. } | Overlay::ConfirmDelete { .. }) {
+        if matches!(self.overlay, Overlay::ConfirmDelete { .. }) {
             self.overlay = Overlay::None;
             if let Some(cancelled) = &self.paste_cancelled {
                 cancelled.store(true, std::sync::atomic::Ordering::Release);
@@ -806,7 +801,6 @@ impl PanelModel {
 
     fn invalidate_changed_target(&mut self, id: i64) {
         if self.action_menu.is_some_and(|target| target.id == id)
-            || matches!(self.overlay, Overlay::Detail { entry_id, .. } if entry_id == id)
             || matches!(self.overlay, Overlay::ConfirmDelete { target, .. } if target.id == id)
         {
             self.invalidate_list_actions();
@@ -1255,25 +1249,18 @@ impl PanelModel {
                 self.apply_entries(entries, keep, cx);
             }
             OpReply::ContentDone { .. } => {}
-            OpReply::DetailDone { token, entry } => {
-                let Overlay::Detail { token: expected, target, .. } = &self.overlay else { return; };
-                if token != *expected || !self.target_is_current(*target) { return; }
-                let target = *target;
-                match entry {
-                    Ok(snapshot) if snapshot.entry.id == target.id => {
-                        let entry = &snapshot.entry;
-                        let text = if entry.content_type == "rich_text" {
-                            tiez_core::services::clipboard::derive_rich_text_content(&entry.content, entry.html_content.as_deref())
-                        } else if entry.content_type == "image" {
-                            String::new()
-                        } else {
-                            entry.content.clone()
-                        };
-                        self.overlay = Overlay::Detail { entry_id: target.id, target, token, loading: false, text, snapshot: Some(Arc::new(snapshot)), image: Default::default() };
-                    }
-                    _ => {
-                        self.overlay = Overlay::None;
-                        self.status_hint = Some("无法读取详情，请刷新后重试。".into());
+            OpReply::Opened { epoch, active, result } => {
+                if epoch != self.panel_epoch || !self.visible { return; }
+                match result {
+                    Err(error) => self.status_hint = Some(format!("打开失败：{error}")),
+                    Ok(()) => {
+                        self.status_hint = None;
+                        // The original open action never explicitly hid a passive
+                        // window. An activated editor may lose focus on launch.
+                        if active && !self.pinned_mode && !self.pasting && !self.settings_open
+                            && self.extensions.lane.is_none() && self.list_shortcuts_enabled() {
+                            self.hide_without_restore(cx);
+                        }
                     }
                 }
                 cx.notify();
@@ -1686,7 +1673,7 @@ impl PanelModel {
                 cx.notify();
             }
             Overlay::TagEditorLoading { .. } => {}
-            Overlay::Detail { .. } | Overlay::None => self.paste_selected(true, window, cx),
+            Overlay::None => self.paste_selected(true, window, cx),
         }
     }
 
@@ -1699,7 +1686,7 @@ impl PanelModel {
         if self.extensions.lane.is_some() {
             return;
         }
-        if matches!(self.overlay, Overlay::None | Overlay::Detail { .. }) {
+        if matches!(self.overlay, Overlay::None) {
             self.paste_selected(false, window, cx);
         }
     }
@@ -1709,24 +1696,21 @@ impl PanelModel {
             || self.pin_drag_source.is_some() { return; }
         if self.input.read(cx).value().as_ref() != self.query.as_str() { return; }
         match &self.overlay {
-            Overlay::Detail { target, snapshot: Some(snapshot), .. } if self.target_is_current(*target) => {
-                self.paste_target_entry(*target, rich, Some((**snapshot).clone()), cx);
-            }
             Overlay::None if self.action_menu.is_none() && !self.tools_open => {
                 if let Some(target) = self.selected_entry_id().and_then(|id| self.list_target(id)) {
-                    self.paste_target_entry(target, rich, None, cx);
+                    self.paste_target_entry(target, rich, cx);
                 }
             }
             _ => {}
         }
     }
 
-    pub(crate) fn paste_target_entry(&mut self, action: ListTarget, rich: bool, expected: Option<tiez_core::DetailSnapshot>, cx: &mut Context<Self>) {
+    pub(crate) fn paste_target_entry(&mut self, action: ListTarget, rich: bool, cx: &mut Context<Self>) {
         if !self.visible || self.desktop.quitting || self.desktop.open || self.extensions.lane.is_some()
             || self.pin_drag_source.is_some() || self.input.read(cx).value().as_ref() != self.query.as_str()
             || !self.target_is_current(action) { return; }
         let entry_id = action.id;
-        self.submit_paste(cx, |destination| OpRequest::PasteEntry { entry_id, rich, expected, destination });
+        self.submit_paste(cx, |destination| OpRequest::PasteEntry { entry_id, rich, destination });
     }
 
     pub(crate) fn paste_emoji(
@@ -2167,25 +2151,20 @@ impl PanelModel {
         self.on_move_pinned(false, cx);
     }
 
-    pub fn on_open_detail(&mut self, _: &OpenDetailAct, _w: &mut Window, cx: &mut Context<Self>) {
-        if let Overlay::Detail { .. } = &self.overlay {
-            self.overlay = Overlay::None;
-            cx.notify();
-            return;
-        }
+    pub fn on_open_default(&mut self, _: &OpenDefaultAct, _w: &mut Window, cx: &mut Context<Self>) {
         if !self.list_shortcuts_enabled() { return; }
         let Some(target) = self.selected_entry_id().and_then(|id| self.list_target(id)) else { return; };
-        self.open_detail_for(target, cx);
+        self.open_default_for(target, cx);
     }
 
-    pub(crate) fn open_detail_for(&mut self, target: ListTarget, cx: &mut Context<Self>) {
-        if !self.target_is_current(target) { return; }
-        self.overlay_token = self.overlay_token.wrapping_add(1);
-        let token = self.overlay_token;
-        self.overlay = Overlay::Detail { entry_id: target.id, target, token, loading: true, text: String::new(), snapshot: None, image: Default::default() };
-        if self.ops_tx.send(OpRequest::Detail { id: target.id, token }).is_err() {
-            self.overlay = Overlay::None;
-            self.status_hint = Some("无法打开详情，操作线程已停止。".into());
+    pub(crate) fn open_default_for(&mut self, target: ListTarget, cx: &mut Context<Self>) {
+        if !self.visible || self.desktop.quitting || self.desktop.open || self.pasting
+            || self.pin_drag_source.is_some() || !self.target_is_current(target)
+            || self.input.read(cx).value().as_ref() != self.query.as_str() { return; }
+        self.hover_preview_ended(cx);
+        let active = win32::panel_is_foreground(win32::HWND(self.shared.hwnd() as *mut _));
+        if self.ops_tx.send(OpRequest::OpenDefault { id: target.id, epoch: self.panel_epoch, active }).is_err() {
+            self.status_hint = Some("打开失败，操作线程已停止。".into());
         }
         cx.notify();
     }
@@ -2525,52 +2504,13 @@ impl PanelModel {
         if !self.thumbnails.has_pending() { return; }
         cx.defer_in(window, |model, _, _| {
             let viewport = model.scroll.viewport_bounds();
-            model.thumbnails.cancel_outside(|(id, detail)| {
+            model.thumbnails.cancel_outside(|id| {
                 if !model.visible || model.settings_open || model.desktop.open || model.desktop.quitting
                     || model.extensions.lane.is_some() { return false; }
-                if detail {
-                    matches!(model.overlay, Overlay::Detail { entry_id, .. } if entry_id == id)
-                } else {
-                    model.row_positions.get(&id).and_then(|&row| model.scroll.bounds_for_item(row))
-                        .is_some_and(|bounds| bounds.intersects(&viewport))
-                }
+                model.row_positions.get(&id).and_then(|&row| model.scroll.bounds_for_item(row))
+                    .is_some_and(|bounds| bounds.intersects(&viewport))
             });
         });
-    }
-
-    pub(crate) fn detail_thumbnail(&mut self, window: &Window, cx: &mut Context<Self>)
-        -> Option<Option<Arc<gpui::RenderImage>>>
-    {
-        let Overlay::Detail { token, image, snapshot: Some(snapshot), .. } = &mut self.overlay else { return None; };
-        match image {
-            crate::thumbnails::DetailImage::Ready(image) => return Some(image.clone()),
-            crate::thumbnails::DetailImage::Pending { .. } => return None,
-            crate::thumbnails::DetailImage::Idle => {}
-        }
-        let token = *token;
-        let snapshot = snapshot.clone();
-        let scale = window.scale_factor();
-        let size = window.viewport_size();
-        let bounds = ((f32::from(size.width) * scale).ceil() as u32,
-                      (f32::from(size.height) * scale).ceil() as u32);
-        let job = crate::thumbnails::DetailJob::default();
-        let cancelled = job.cancelled.clone();
-        *image = crate::thumbnails::DetailImage::Pending { _job: job };
-        let executor = cx.background_executor().clone();
-        cx.spawn(async move |this, cx| {
-            let image = executor.spawn(async move {
-                crate::thumbnails::decode_detail(&snapshot, bounds, &cancelled)
-            }).await;
-            let _ = this.update(cx, |this, cx| {
-                if let Overlay::Detail { token: active, image: slot, .. } = &mut this.overlay {
-                    if *active == token {
-                        *slot = crate::thumbnails::DetailImage::Ready(image);
-                        cx.notify();
-                    }
-                }
-            });
-        }).detach();
-        None
     }
 
     pub(crate) fn thumbnail(&mut self, entry_index: usize, window: &Window, cx: &mut Context<Self>)
@@ -2582,7 +2522,7 @@ impl PanelModel {
         {
             return Some(None);
         }
-        let id = (entry.id, false);
+        let id = entry.id;
         let scale = window.scale_factor();
         let viewport = window.viewport_size();
         // Round width up so normal live resizing reuses the same image.

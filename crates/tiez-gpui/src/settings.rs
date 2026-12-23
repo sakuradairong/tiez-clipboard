@@ -715,7 +715,7 @@ impl Render for SettingsModel {
         }
         if self.section == Some(Section::DefaultApps) {
             root = root.child(section_title("默认打开程序"))
-                .child(div().text_size(px(12.)).child("自定义程序选择器与按类型打开功能尚未迁移。原程序映射已保留；当前可用条目详情、复制和粘贴。"));
+                .child(div().text_size(px(12.)).child("条目使用系统默认程序打开。原自定义程序映射已保留，暂不调用。临时副本的编辑不会写回历史。"));
         }
         if self.section == Some(Section::Data) {
             root = root.child(section_title("数据位置"))
@@ -758,7 +758,7 @@ impl Render for SettingsModel {
             root = root.child(section_title("关于 TieZ"))
                 .child(div().text_size(px(13.)).child(SharedString::from(format!("TieZ GPUI v{}", env!("CARGO_PKG_VERSION")))))
                 .child(div().text_size(px(12.)).line_height(relative(1.7)).child(SharedString::from(format!(
-                    "呼出面板：{}\n↑ ↓ 选择 · Enter 粘贴\nShift+Enter 纯文本粘贴\nAlt+P 置顶 · Alt+G 标签\nAlt+D 详情 · Alt+X 删除\nAlt+↑ ↓ 调整置顶顺序\nAlt+S 设置 · Esc 返回\nCtrl+Shift+Del 清空历史", self.hotkey_label))))
+                    "呼出面板：{}\n↑ ↓ 选择 · Enter 粘贴\nShift+Enter 纯文本粘贴\nAlt+P 置顶 · Alt+G 标签\nAlt+D 使用默认程序打开 · Alt+X 删除\nAlt+↑ ↓ 调整置顶顺序\nAlt+S 设置 · Esc 返回\nCtrl+Shift+Del 清空历史", self.hotkey_label))))
                 .child(section_title("数据位置"))
                 .child(div().w_full().text_size(px(11.)).overflow_hidden().child(SharedString::from(self.data_dir.replace('\\', "\\\u{200b}"))))
                 .child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).child("设置自动保存。关闭面板后，TieZ 会继续在托盘运行。"));

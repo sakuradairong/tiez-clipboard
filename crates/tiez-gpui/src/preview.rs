@@ -9,7 +9,7 @@
 //! HTML note instead of a live HTML render.
 //!
 //! Data flow: the panel forwards op replies here; full text arrives via
-//! `OpRequest::Content` like the detail overlay. The window is opened lazily
+//! `OpRequest::Content`. The window is opened lazily
 //! on the first hover and then reused (hidden/shown via Win32, never closed),
 //! matching the settings-window lifecycle.
 

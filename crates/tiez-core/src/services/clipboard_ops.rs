@@ -248,7 +248,7 @@ pub async fn copy_to_clipboard(
 ) -> AppResult<()> {
     copy_to_clipboard_for_panel(
         core, state, session, content, content_type, paste, id,
-        delete_after_use, paste_with_format, move_to_top, None, None,
+        delete_after_use, paste_with_format, move_to_top, None,
     ).await
 }
 
@@ -300,7 +300,6 @@ pub(crate) async fn copy_to_clipboard_for_panel(
     paste_with_format: Option<bool>,
     move_to_top: Option<bool>,
     panel_paste: Option<PanelPaste>,
-    expected: Option<crate::panel::DetailSnapshot>,
 ) -> AppResult<()> {
     println!(
         "[DEBUG] copy_to_clipboard called: id={}, paste={}, content_type={}, content_len={}",
@@ -318,16 +317,7 @@ pub(crate) async fn copy_to_clipboard_for_panel(
 
     // 0. Resolve full content if ID is provided and content is placeholder/truncated
     let mut current_type = content_type;
-    if let Some(expected) = expected.as_ref() {
-        if expected.entry.id != id || !expected.same_revision(&core.entry_snapshot(id)?) {
-            return Err(AppError::Validation("条目已更改，请重新打开详情。".into()));
-        }
-        let entry = &expected.entry;
-        (content, current_type, html_content) = authorize_entry_paste(
-            entry.content.clone(), entry.content_type.clone(), entry.html_content.clone(),
-            &entry.source_app, entry.is_external,
-        )?;
-    } else if id != 0 {
+    if id != 0 {
         let resolved = resolve_entry_paste(state, session, id)?
             .ok_or_else(|| AppError::Validation("无法读取原条目，请刷新历史后再试。".into()))?;
         (content, current_type, html_content) = resolved;

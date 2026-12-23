@@ -7,24 +7,9 @@ use crate::Core;
 use std::sync::atomic::Ordering;
 
 #[derive(Debug, Clone)]
-pub struct DetailSnapshot {
+pub struct EntrySnapshot {
     pub entry: ClipboardEntry,
     revision: Option<crate::infrastructure::repository::tag_repo::TagRevision>,
-    image_identity: Option<u128>,
-    // On Windows this read handle excludes replacement and in-place writes
-    // for the life of the displayed image and its queued paste action.
-    image_handle: Option<std::sync::Arc<std::fs::File>>,
-}
-
-impl DetailSnapshot {
-    /// Clone the verified source handle; the pathname may now name another file.
-    pub fn open_image(&self) -> std::io::Result<Option<std::fs::File>> {
-        self.image_handle.as_ref().map(|file| file.try_clone()).transpose()
-    }
-
-    pub(crate) fn same_revision(&self, other: &Self) -> bool {
-        self.entry == other.entry && self.revision == other.revision && self.image_identity == other.image_identity
-    }
 }
 
 impl Core {
@@ -73,39 +58,6 @@ impl Core {
         history::get_clipboard_content(&self.db, &self.session, id)
     }
 
-    pub fn entry_snapshot(&self, id: i64) -> AppResult<DetailSnapshot> {
-        use crate::error::AppError;
-        let (entry, revision) = if id < 0 {
-            (entries::session_snapshot(&self.session, id)?, None)
-        } else {
-            let conn = self.db.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
-            let (entry, revision) = self.persistent_snapshot(&conn, id)?;
-            (entry, Some(revision))
-        };
-        if entry.has_legacy_sync_image_path() {
-            return Err(AppError::Validation("旧同步图片的文件来源无法确认。".into()));
-        }
-        let (image_identity, image_handle) = if entry.is_external && entry.content_type == "image" {
-            let mut options = std::fs::OpenOptions::new();
-            options.read(true);
-            #[cfg(windows)]
-            {
-                use std::os::windows::fs::OpenOptionsExt;
-                use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
-                options.share_mode(FILE_SHARE_READ.0).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0);
-            }
-            let file = options.open(&entry.content)?;
-            let metadata = file.metadata()?;
-            if !metadata.is_file() || crate::managed_file::is_reparse(&metadata) {
-                return Err(AppError::Validation("详情图片已更改或无法验证。".into()));
-            }
-            (Some(crate::managed_file::identity(&file)?), Some(std::sync::Arc::new(file)))
-        } else {
-            (None, None)
-        };
-        Ok(DetailSnapshot { entry, revision, image_identity, image_handle: image_handle })
-    }
-
     fn persistent_snapshot(&self, conn: &rusqlite::Connection, id: i64) -> AppResult<(ClipboardEntry, crate::infrastructure::repository::tag_repo::TagRevision)> {
         use crate::error::AppError;
         let revision = crate::infrastructure::repository::tag_repo::SqliteTagRepository::current_tags(conn, id)?;
@@ -118,8 +70,8 @@ impl Core {
         Ok((entry, revision))
     }
 
-    /// Delete confirmation needs the row revision without pinning an image file.
-    pub fn delete_snapshot(&self, id: i64) -> AppResult<DetailSnapshot> {
+    /// Full payload and row revision, without retaining database or image handles.
+    pub fn entry_snapshot(&self, id: i64) -> AppResult<EntrySnapshot> {
         use crate::error::AppError;
         let (entry, revision) = if id < 0 {
             (entries::session_snapshot(&self.session, id)?, None)
@@ -128,10 +80,10 @@ impl Core {
             let (entry, revision) = self.persistent_snapshot(&conn, id)?;
             (entry, Some(revision))
         };
-        Ok(DetailSnapshot { entry, revision, image_identity: None, image_handle: None })
+        Ok(EntrySnapshot { entry, revision })
     }
 
-    pub fn delete_confirmed(&self, expected: &DetailSnapshot) -> AppResult<()> {
+    pub fn delete_confirmed(&self, expected: &EntrySnapshot) -> AppResult<()> {
         use crate::error::AppError;
         let id = expected.entry.id;
         let changed = || AppError::Validation("待删除条目已变更，请刷新后重新确认。".into());
@@ -253,12 +205,11 @@ impl Core {
         entry_id: i64,
         rich: bool,
         destination: clipboard_ops::PanelPaste,
-        expected: Option<DetailSnapshot>,
     ) -> AppResult<()> {
         clipboard_ops::copy_to_clipboard_for_panel(
             self, &self.db, &self.session, String::new(), String::new(), true, entry_id,
             self.settings.delete_after_paste.load(Ordering::Relaxed), Some(rich), None,
-            Some(destination), expected,
+            Some(destination),
         ).await
     }
 }

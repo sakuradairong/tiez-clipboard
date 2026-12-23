@@ -33,7 +33,7 @@ impl Core {
         // This snapshot checks both tag stores, reads the full payload by signed
         // ID and releases the session/connection guard before any filesystem I/O.
         let entry = self
-            .delete_snapshot(id)
+            .entry_snapshot(id)
             .map_err(|_| invalid("无法读取原条目或核对标签，请刷新后重试。"))?
             .entry;
         if database::has_sensitive_tag(&entry.tags) {
