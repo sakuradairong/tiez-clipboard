@@ -276,15 +276,12 @@ fn is_snipping_tool_source(
 }
 
 #[cfg(windows)]
-fn read_clipboard_text_fresh() -> Option<String> {
-    crate::infrastructure::windows_api::win_clipboard::read_bounded_text().ok().flatten()
-        .filter(|text| !text.trim().is_empty())
-}
+use crate::infrastructure::windows_api::win_clipboard::DecodedText;
 
-#[cfg(not(windows))]
-fn read_clipboard_text_fresh() -> Option<String> {
-    Clipboard::new().ok().and_then(|mut clipboard| clipboard.get_text().ok())
-        .filter(|text| !text.trim().is_empty())
+#[cfg(windows)]
+fn read_clipboard_text_fresh() -> Option<DecodedText> {
+    crate::infrastructure::windows_api::win_clipboard::read_bounded_text().ok().flatten()
+        .filter(|text| !text.as_str().trim().is_empty())
 }
 
 fn read_clipboard_image_once(
@@ -485,12 +482,13 @@ fn clipboard_html_animated_image_data_url() -> Option<String> {
     .and_then(|html| extract_animated_image_data_url_from_html(&html))
 }
 
+#[cfg(windows)]
 fn probe_rich_text_payload(
     source_snapshot: &crate::infrastructure::windows_api::window_tracker::ActiveAppInfo,
-    initial_text: Option<String>,
+    initial_text: Option<&DecodedText>,
     still_current: impl Fn() -> bool,
 ) -> Option<(String, String)> {
-    let mut latest_text = initial_text.filter(|text| !text.trim().is_empty());
+    let mut refreshed = None;
     let mut saw_candidate_format = false;
 
     for (attempt_idx, delay_ms) in RICH_TEXT_RETRY_DELAYS_MS.iter().enumerate() {
@@ -500,9 +498,12 @@ fn probe_rich_text_payload(
         }
         if !still_current() { return None; }
 
-        if let Some(text) = read_clipboard_text_fresh() {
-            latest_text = Some(text);
+        if attempt_idx > 0 || initial_text.is_none() {
+            if let Some(text) = read_clipboard_text_fresh() {
+                refreshed = Some(text);
+            }
         }
+        let latest_text = refreshed.as_ref().or(initial_text);
         if !still_current() { return None; }
 
         let parsed_html = unsafe {
@@ -520,18 +521,12 @@ fn probe_rich_text_payload(
 
         if let Some(html) = parsed_html {
             if !still_current() { return None; }
-            let plain_text = latest_text
-                .as_deref()
-                .map(|text| {
-                    let recovered = recover_capture_text_with_html(text, &html);
-                    derive_rich_text_content(recovered.as_deref().unwrap_or(text), Some(&html))
-                })
-                .unwrap_or_else(|| derive_rich_text_content("", Some(&html)));
+            // All three decoders are final. HTML may supply missing text or
+            // clean leaked markup, never reinterpret UTF-16 units as bytes.
+            let source = latest_text.map(DecodedText::as_str).unwrap_or_default();
+            let plain_text = derive_rich_text_content(source, Some(&html));
             let normalized_text = if plain_text.trim().is_empty() {
-                latest_text
-                    .as_deref()
-                    .map(normalize_clipboard_plain_text)
-                    .unwrap_or_default()
+                normalize_clipboard_plain_text(source)
             } else {
                 plain_text
             };
@@ -552,7 +547,7 @@ fn probe_rich_text_payload(
             }
         }
 
-        if let Some(text) = latest_text.as_deref() {
+        if let Some(text) = latest_text.map(DecodedText::as_str) {
             if let Some(html) = infer_rich_html_from_plain_text(
                 text,
                 &source_snapshot.app_name,
@@ -570,7 +565,7 @@ fn probe_rich_text_payload(
 
         let should_keep_waiting = saw_candidate_format
             || latest_text
-                .as_deref()
+                .map(DecodedText::as_str)
                 .map(looks_like_cf_html_header_text)
                 .unwrap_or(false)
             || is_likely_rich_text_source(source_snapshot);
@@ -863,7 +858,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
             None
         } else {
             clipboard_preflight_hash(
-                preflight_text.as_deref(),
+                preflight_text.as_ref().map(DecodedText::as_str),
                 preflight_image.map(|image| image.bytes.as_slice()),
                 clipboard_files.as_deref(),
             )
@@ -943,8 +938,8 @@ pub fn start_clipboard_monitor(core: crate::Core) {
 
         if !handled {
             let rich_text_enabled = policy.capture_rich_text;
-            let initial_text = preflight_text.clone()
-                .filter(|text| !text.trim().is_empty());
+            let initial_text = preflight_text.as_ref()
+                .filter(|text| !text.as_str().trim().is_empty());
 
             // Fast-path: if the clipboard has a GIF format, skip the expensive
             // rich text probing entirely and let the image handler (section 3)
@@ -967,10 +962,9 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                 && rich_candidate;
 
             if should_probe_rich_text {
-                if let Some((text, html)) =
-                    probe_rich_text_payload(&source_snapshot, initial_text.clone(), still_current)
+                if let Some((normalized_text, html)) =
+                    probe_rich_text_payload(&source_snapshot, initial_text, still_current)
                 {
-                    let normalized_text = normalize_clipboard_plain_text(&text);
                     let current_hash = calc_text_hash(&normalized_text);
                     let current_html_hash =
                         calc_text_hash(&crate::services::clipboard::repair_html_fragment(&html));
@@ -997,7 +991,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                         let html_animated_gif_fallback =
                             extract_animated_image_data_url_from_html(&html);
                         let prefer_image = should_prefer_image_over_rich_text(
-                            &text,
+                            &normalized_text,
                             &html,
                             clipboard_gif_data.is_some(),
                             html_animated_gif_fallback.is_some(),
@@ -1077,7 +1071,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                         || {
                             if policy.privacy_enabled() { None } else {
                                 read_clipboard_text_fresh()
-                                    .and_then(|text| extract_animated_image_data_url_from_text(&text))
+                                    .and_then(|text| extract_animated_image_data_url_from_text(text.as_str()))
                             }
                         },
                     ).filter(|_| still_current())
@@ -1227,8 +1221,8 @@ pub fn start_clipboard_monitor(core: crate::Core) {
 
         // 4. Check Text
         if !handled {
-            if let Some(text) = preflight_text.clone() {
-                let normalized_text = normalize_clipboard_plain_text(&text);
+            if let Some(text) = preflight_text.as_ref() {
+                let normalized_text = normalize_clipboard_plain_text(text.as_str());
                 if !normalized_text.trim().is_empty() {
                     let mut hasher = std::collections::hash_map::DefaultHasher::new();
                     use std::hash::{Hash, Hasher};
@@ -1274,7 +1268,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
         if !still_current() { return; }
         if policy.privacy_enabled() {
             if matches!(snapshot, Some(Snapshot::Bitmap(_) | Snapshot::Ready(ClipboardData::Files(_) | ClipboardData::Image { .. }))) {
-                if let Some(text) = preflight_text.filter(|text| !text.is_empty()) {
+                if let Some(text) = preflight_text.map(DecodedText::into_string).filter(|text| !text.is_empty()) {
                     // Keep the text in the privacy pipeline even if it resembles an image URL.
                     snapshot = Some(Snapshot::Ready(ClipboardData::Text(text)));
                 } else if has_rich_text_candidate_format() {
