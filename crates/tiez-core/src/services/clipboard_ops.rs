@@ -26,7 +26,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 #[cfg(target_os = "windows")]
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowThreadProcessId, IsIconic, IsWindowVisible, SetForegroundWindow,
+    GetForegroundWindow, GetWindowThreadProcessId, IsIconic, SetForegroundWindow,
 };
 
 #[cfg(any(not(windows), test))]
@@ -616,10 +616,8 @@ async fn restore_focus_before_paste(_core: &crate::Core) -> AppResult<()> {
                     "粘贴已中止：目标窗口是 TieZ，历史记录已保留".to_string(),
                 ));
             }
-            if !IsWindowVisible(target_hwnd).as_bool() {
-                return Err(AppError::Internal(
-                    "Target window is no longer visible".to_string(),
-                ));
+            if !crate::infrastructure::windows_api::window_tracker::can_restore_application(target_hwnd) {
+                return Err(AppError::Validation("无法确认原应用的窗口身份，已取消粘贴。".into()));
             }
 
             let fg_hwnd = GetForegroundWindow();
@@ -1382,20 +1380,35 @@ fn send_paste_keystroke_guarded(
         };
 
         use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
+        // Non-panel entry points must also reject a shell or an unknown
+        // foreground process, including changes during a modifier wait.
+        let fallback = if destination.is_none() {
+            Some(PasteTarget::capture().ok_or_else(|| AppError::Validation(
+                "无法确认前台应用的窗口身份，已取消粘贴。".into()))?)
+        } else {
+            None
+        };
+        let validate = || -> AppResult<()> {
+            if let Some(destination) = destination {
+                destination.validate_input()
+            } else if fallback.is_some_and(PasteTarget::is_foreground) {
+                Ok(())
+            } else {
+                Err(AppError::Validation("粘贴目标已改变或无法确认，已停止发送按键。".into()))
+            }
+        };
         // Do not synthesize releases for keys the user still holds.
         let modifiers = [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN];
         for delay in [0, 15, 30, 45] {
             if delay > 0 { std::thread::sleep(std::time::Duration::from_millis(delay)); }
-            if let Some(destination) = destination { destination.validate_input()?; }
+            validate()?;
             if !modifiers.iter().any(|key| GetAsyncKeyState(i32::from(key.0)) < 0) { break; }
             if delay == 45 {
                 return Err(AppError::Validation("请松开 Ctrl、Shift、Alt 或 Windows 键，再重试粘贴。".into()));
             }
         }
         let send = |inputs: &[INPUT], pending: &mut Vec<PasteKey>| {
-            if let Some(destination) = destination {
-                destination.validate_input()?;
-            }
+            validate()?;
             send_paste_inputs(inputs, pending)
         };
         let mut pending_keys = Vec::new();
@@ -1498,6 +1511,7 @@ fn send_paste_keystroke_guarded(
                         destination.target.window_handle()
                     } else {
                         std::thread::sleep(std::time::Duration::from_millis(250));
+                        validate()?;
                         GetForegroundWindow()
                     };
                     let target_thread = GetWindowThreadProcessId(target_hwnd, None);
