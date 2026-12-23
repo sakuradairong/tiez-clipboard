@@ -306,6 +306,23 @@ fn is_system_focus_class(class: &str) -> bool {
         | "ImmersiveLauncher" | "ShellExperienceHost" | "TaskSwitcherWnd" | "MultitaskingViewFrame")
 }
 
+fn system_folder_window(hwnd: HWND, class: &str, directory: &str, name: &str) -> bool {
+    use windows::Win32::System::SystemInformation::GetSystemWindowsDirectoryW;
+
+    if class != "CabinetWClass" || !name.eq_ignore_ascii_case("explorer.exe")
+        || unsafe { GetAncestor(hwnd, GA_ROOT) } != hwnd
+    {
+        return false;
+    }
+    // Query the shared Windows directory, independent of environment overrides.
+    let mut buffer = [0u16; 1024];
+    let len = unsafe { GetSystemWindowsDirectoryW(Some(&mut buffer)) } as usize;
+    if len == 0 || len >= buffer.len() { return false; }
+    String::from_utf16(&buffer[..len]).is_ok_and(|windows| {
+        directory.eq_ignore_ascii_case(windows.trim_end_matches('\\'))
+    })
+}
+
 // A class alone cannot establish application identity. Generic shell hosts
 // are ambiguous, and familiar shell processes may change their window class.
 fn trusted_application(window: WindowIdentity, class: &str) -> bool {
@@ -318,9 +335,14 @@ fn trusted_application(window: WindowIdentity, class: &str) -> bool {
         return false;
     }
     let Some(path) = process_image_path(window.pid) else { return false; };
-    let Some((_, name)) = path.rsplit_once('\\') else { return false; };
+    let Some((directory, name)) = path.rsplit_once('\\') else { return false; };
+    if (name.eq_ignore_ascii_case("explorer.exe") || class == "CabinetWClass")
+        && !system_folder_window(window.handle(), class, directory, name)
+    {
+        return false;
+    }
     !["StartMenuExperienceHost.exe", "ShellExperienceHost.exe", "ShellHost.exe",
-        "SearchHost.exe", "SearchApp.exe", "SearchUI.exe", "explorer.exe",
+        "SearchHost.exe", "SearchApp.exe", "SearchUI.exe",
         "TextInputHost.exe", "LockApp.exe"].iter().any(|shell| name.eq_ignore_ascii_case(shell))
         && WindowIdentity::capture(window.handle()) == Some(window)
 }
