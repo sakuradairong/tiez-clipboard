@@ -419,7 +419,8 @@ async fn sync_webdav(
         uploaded += count;
     }
 
-    let (mut received, mut generation, stale) = pull_ops(core, &client, cfg, &paths, &head, &mut notes).await?;
+    let mut blocked = HashSet::new();
+    let (mut received, mut generation, stale) = pull_ops(core, &client, cfg, &paths, &head, &mut notes, &mut blocked).await?;
     if stale {
         if let Ok(rebuilt) = rebuild_head(&client, cfg, &paths, &head, &mut notes).await {
             if rebuilt != head {
@@ -432,7 +433,7 @@ async fn sync_webdav(
                 }
             }
         }
-        let (extra, extra_gen, _) = pull_ops_listed(core, &client, cfg, &paths, &mut notes).await?;
+        let (extra, extra_gen) = pull_ops_listed(core, &client, cfg, &paths, &mut notes, &mut blocked).await?;
         received += extra;
         if extra_gen != 0 {
             generation = extra_gen;
@@ -511,7 +512,7 @@ async fn sync_webdav(
     Ok(Outcome {
         uploaded,
         received,
-        apply_generation: generation,
+        apply_generation: if cloud::apply_active() { cloud::generation() } else { generation },
         note: notes.join(" "),
     })
 }
@@ -676,126 +677,98 @@ async fn rebuild_head(
     Ok(head)
 }
 
-async fn pull_ops(
-    core: &Core,
-    client: &reqwest::Client,
-    cfg: &Config,
-    paths: &Paths,
-    head: &SyncHead,
-    notes: &mut Vec<String>,
-) -> Result<(usize, u64, bool), String> {
-    let mut cursors = load_cursor_map(core);
-    let mut received = 0usize;
-    let mut generation = 0u64;
-    let mut stale = false;
-    let mut pulled = 0usize;
-    for (device_id, device_head) in &head.devices {
-        if same_device(device_id, &cfg.device_id) || device_head.latest_op_seq <= 0 {
-            continue;
-        }
-        let mut last = cursors.get(device_id).copied().unwrap_or(0);
-        if device_head.latest_op_seq <= last {
-            continue;
-        }
-        for seq in (last + 1)..=device_head.latest_op_seq {
-            if pulled >= MAX_OP_PULL {
-                notes.push("本轮操作日志达到 2000 批，其余留到下一次。没有删远程文件。".into());
-                save_cursor_map(core, &cursors);
-                return Ok((received, generation, stale));
-            }
-            pulled += 1;
-            let rel = format!("{}/{}", paths.ops.trim_end_matches('/'), ops_name(device_id, seq));
-            match fetch_doc(client, cfg, &rel).await? {
-                Doc::Missing => {
-                    stale = true;
-                    break;
-                }
-                Doc::Value(value) => {
-                    if gate(&value, Gate::Ops, &rel).is_err() {
-                        notes.push(format!("{rel} 与已知操作日志字段不一致。已停止合并这一批，没有覆盖该文件，游标停在 {last}。"));
-                        stale = true;
-                        break;
-                    }
-                    let mut batch: OpsBatch = serde_json::from_value(value).map_err(|e| e.to_string())?;
-                    if batch.device_id != *device_id {
-                        stale = true;
-                        break;
-                    }
-                    enrich(client, cfg, &paths.blobs, &mut batch.entries).await?;
-                    let (count, gen) = apply_complete(core, &mut batch.entries, &cfg.prefs)?;
-                    received += count;
-                    if gen != 0 {
-                        generation = gen;
-                    }
-                    last = last.max(batch.seq).max(seq);
-                    cursors.insert(device_id.clone(), last);
-                }
-            }
-        }
-    }
-    save_cursor_map(core, &cursors);
-    Ok((received, generation, stale))
-}
-
-async fn pull_ops_listed(
-    core: &Core,
-    client: &reqwest::Client,
-    cfg: &Config,
-    paths: &Paths,
-    notes: &mut Vec<String>,
-) -> Result<(usize, u64, bool), String> {
-    let refs = list_ops(client, cfg, &paths.ops).await?;
-    let mut cursors = load_cursor_map(core);
-    let mut blocked_devices = HashSet::new();
-    let mut received = 0usize;
-    let mut generation = 0u64;
-    for (device_id, seq) in refs {
-        if same_device(&device_id, &cfg.device_id) || blocked_devices.contains(&device_id) {
-            continue;
-        }
-        let last = cursors.get(&device_id).copied().unwrap_or(0);
-        if seq <= last {
-            continue;
-        }
-        let rel = format!("{}/{}", paths.ops.trim_end_matches('/'), ops_name(&device_id, seq));
-        let Doc::Value(value) = fetch_doc(client, cfg, &rel).await? else {
-            blocked_devices.insert(device_id);
-            continue;
-        };
-        if gate(&value, Gate::Ops, &rel).is_err() {
-            notes.push(format!("{rel} 不兼容。没有合并，也没有删除。"));
-            blocked_devices.insert(device_id);
-            continue;
-        }
-        let mut batch: OpsBatch = match serde_json::from_value(value) {
-            Ok(batch) => batch,
-            Err(err) => {
-                notes.push(format!("{rel} 字段类型不符：{err}。没有合并。"));
-                blocked_devices.insert(device_id);
-                continue;
-            }
-        };
-        if batch.device_id != device_id {
-            blocked_devices.insert(device_id);
-            continue;
-        }
-        enrich(client, cfg, &paths.blobs, &mut batch.entries).await?;
-        let (count, gen) = apply_complete(core, &mut batch.entries, &cfg.prefs)?;
-        received += count;
-        if gen != 0 {
-            generation = gen;
-        }
-        cursors.insert(device_id, last.max(batch.seq).max(seq));
-    }
-    save_cursor_map(core, &cursors);
-    Ok((received, generation, false))
-}
-
 #[derive(Deserialize)]
 struct OpsBatch {
     device_id: String,
     seq: i64,
     entries: Vec<Item>,
+}
+
+// Never use an untrusted body sequence as a high-water mark. The caller
+// supplies the exact device and sequence used to construct the GET path.
+fn checked_batch(value: Value, id: &str, seq: i64, rel: &str) -> Result<OpsBatch, String> {
+    gate(&value, Gate::Ops, rel)?;
+    let batch: OpsBatch = serde_json::from_value(value)
+        .map_err(|_| format!("{rel} 日志字段类型不符。"))?;
+    if id.is_empty() || seq <= 0 || batch.device_id != id || batch.seq != seq {
+        return Err(format!("{rel} 日志设备或序号与文件名不一致。"));
+    }
+    Ok(batch)
+}
+
+async fn receive_op(
+    core: &Core, client: &reqwest::Client, cfg: &Config, paths: &Paths, id: &str, seq: i64,
+) -> Result<Option<(usize, u64)>, String> {
+    let rel = format!("{}/{}", paths.ops.trim_end_matches('/'), ops_name(id, seq));
+    let Doc::Value(value) = fetch_doc(client, cfg, &rel).await? else { return Ok(None) };
+    let mut batch = checked_batch(value, id, seq, &rel)?;
+    enrich(client, cfg, &paths.blobs, &mut batch.entries).await?;
+    apply_complete(core, &mut batch.entries, &cfg.prefs).map(Some)
+}
+
+async fn pull_ops(
+    core: &Core, client: &reqwest::Client, cfg: &Config, paths: &Paths,
+    head: &SyncHead, notes: &mut Vec<String>, blocked: &mut HashSet<String>,
+) -> Result<(usize, u64, bool), String> {
+    let mut cursors = load_cursor_map(core);
+    let (mut received, mut generation, mut stale, mut pulled) = (0, 0, false, 0);
+    'devices: for (id, device) in &head.devices {
+        let mut last = cursors.get(id).copied().unwrap_or(0);
+        if same_device(id, &cfg.device_id) || device.latest_op_seq <= last { continue; }
+        for seq in (last + 1)..=device.latest_op_seq {
+            if pulled >= MAX_OP_PULL {
+                notes.push("本轮操作日志达到 2000 批，其余留到下一次。".into());
+                break 'devices;
+            }
+            pulled += 1;
+            match receive_op(core, client, cfg, paths, id, seq).await {
+                Ok(Some((count, gen))) => {
+                    received += count;
+                    generation = generation.max(gen);
+                    last = seq;
+                    cursors.insert(id.clone(), seq);
+                }
+                Ok(None) => {
+                    stale = true;
+                    break;
+                }
+                Err(err) => {
+                    blocked.insert(id.clone());
+                    notes.push(format!("{err} 该设备本轮停止，游标保留在 {last}。"));
+                    break;
+                }
+            }
+        }
+    }
+    save_cursor_map(core, &cursors)?;
+    Ok((received, generation, stale))
+}
+
+async fn pull_ops_listed(
+    core: &Core, client: &reqwest::Client, cfg: &Config, paths: &Paths,
+    notes: &mut Vec<String>, blocked: &mut HashSet<String>,
+) -> Result<(usize, u64), String> {
+    let refs = list_ops(client, cfg, &paths.ops).await?;
+    let mut cursors = load_cursor_map(core);
+    let (mut received, mut generation) = (0, 0);
+    for (id, seq) in refs {
+        let last = cursors.get(&id).copied().unwrap_or(0);
+        if same_device(&id, &cfg.device_id) || blocked.contains(&id) || seq <= last { continue; }
+        match receive_op(core, client, cfg, paths, &id, seq).await {
+            Ok(Some((count, gen))) => {
+                received += count;
+                generation = generation.max(gen);
+                cursors.insert(id, seq);
+            }
+            result => {
+                let err = result.err().unwrap_or_else(|| "枚举的操作日志已缺失。".into());
+                notes.push(format!("{err} 该设备本轮停止，游标保留在 {last}。"));
+                blocked.insert(id);
+            }
+        }
+    }
+    save_cursor_map(core, &cursors)?;
+    Ok((received, generation))
 }
 
 async fn pull_snapshots(
@@ -1387,7 +1360,7 @@ async fn list_ops(client: &reqwest::Client, cfg: &Config, rel: &str) -> Result<V
         let Some(stem) = name.strip_suffix(".json") else { continue };
         let Some((device_id, seq)) = stem.rsplit_once("__") else { continue };
         let Ok(seq) = seq.parse::<i64>() else { continue };
-        if device_id.is_empty() {
+        if device_id.is_empty() || seq <= 0 || name != ops_name(device_id, seq) {
             continue;
         }
         refs.push((device_id.to_string(), seq));
@@ -1680,9 +1653,9 @@ fn load_cursor_map(core: &Core) -> HashMap<String, i64> {
     load_map(core, OP_CURSOR)
 }
 
-fn save_cursor_map(core: &Core, map: &HashMap<String, i64>) {
-    let payload = serde_json::to_string(map).unwrap_or_else(|_| "{}".into());
-    let _ = core.save_setting(OP_CURSOR.into(), payload);
+fn save_cursor_map(core: &Core, map: &HashMap<String, i64>) -> Result<(), String> {
+    let payload = serde_json::to_string(map).map_err(|e| e.to_string())?;
+    core.save_setting(OP_CURSOR.into(), payload).map_err(|_| "操作日志游标保存失败，下次将重试。".into())
 }
 
 fn same_device(left: &str, right: &str) -> bool {
