@@ -146,7 +146,11 @@ pub async fn sync_once(core: &Core, cfg: &Config, force_snapshot: bool) -> Resul
     let (mut local, revision) = collect_local(core, &cfg.prefs, &data_dir, &mut notes)?;
     assign_device(&mut local, cfg);
     match cfg.provider {
-        Provider::Http => sync_http(core, cfg, &local, revision).await,
+        Provider::Http => {
+            let mut result = sync_http(core, cfg, &local, revision).await?;
+            result.note = notes.join(" ");
+            Ok(result)
+        }
         Provider::WebDav => sync_webdav(core, cfg, force_snapshot, local, notes, revision).await,
     }
 }
@@ -232,13 +236,13 @@ fn collect_local<'a>(core: &'a Core, prefs: &Prefs, data_dir: &Path, notes: &mut
         for (content_type, mut content, stored_hash, html_content, source, timestamp,
              sync_at, sync_by, preview, pinned, tags_raw, use_count, pinned_order, hash_version, process, external) in rows {
             use tiez_core::domain::models::{export_origin, reserved_payload, ExportOrigin};
+            if !prefs.allows(&content_type) {
+                continue;
+            }
             if export_origin(&source, process.as_deref(), &content_type, external, &content) == ExportOrigin::Unknown
                 || reserved_payload(&content, &preview, html_content.as_deref())
                 || (content_type == "image" && !external && database::sync_inline_image_hash(&content).is_none()) {
                 if notes.is_empty() { notes.push("部分记录来源或内容无法核对，已排除上传。".into()); }
-                continue;
-            }
-            if !prefs.allows(&content_type) {
                 continue;
             }
             let tags: Vec<String> = serde_json::from_str(&tags_raw).map_err(|err| err.to_string())?;
@@ -502,7 +506,7 @@ async fn sync_webdav(
             Err(err) => notes.push(err),
         }
     }
-    let _ = core.save_setting(HTTP_CURSOR.into(), now.to_string());
+    // Only the HTTP endpoint can acknowledge its own outbound revisions.
     Ok(Outcome {
         uploaded,
         received,
@@ -1062,11 +1066,9 @@ fn apply_complete(core: &Core, items: &mut [Item], prefs: &Prefs) -> Result<(usi
 
 pub(super) fn item_payload_is_public(item: &Item) -> bool {
     !database::has_sensitive_tag(&item.tags)
-        && [Some(item.content.as_str()), Some(item.preview.as_str()), item.html_content.as_deref()]
-            .into_iter().flatten().all(|text| {
-                !["dpapi:", "enc:"].iter().any(|prefix| text.get(..prefix.len())
-                    .is_some_and(|start| start.eq_ignore_ascii_case(prefix)))
-            })
+        && !tiez_core::domain::models::reserved_payload(
+            &item.content, &item.preview, item.html_content.as_deref(),
+        )
 }
 
 async fn download_blob(client: &reqwest::Client, cfg: &Config, blobs: &str, kind: &str, hash: &str, remaining: usize) -> Result<Vec<u8>, String> {
