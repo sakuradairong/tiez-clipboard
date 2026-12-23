@@ -433,8 +433,15 @@ pub fn open_default(target: &std::ffi::OsStr) -> tiez_core::error::AppResult<()>
         return Err(AppError::Validation("打开目标为空或含空字符。".into()));
     }
     wide.push(0);
+    // Some shell associations delegate opening to STA COM extensions. Balance
+    // both S_OK and S_FALSE on the same ops thread.
+    use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE};
     let result = unsafe {
-        ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), None, None, SW_SHOWNORMAL)
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            .ok().map_err(|_| AppError::Internal("无法初始化系统默认程序服务。".into()))?;
+        let result = ShellExecuteW(None, w!("open"), PCWSTR(wide.as_ptr()), None, None, SW_SHOWNORMAL);
+        CoUninitialize();
+        result
     };
     if result.0 as isize <= 32 {
         return Err(AppError::IO("系统无法打开，请检查文件权限及默认程序关联。".into()));

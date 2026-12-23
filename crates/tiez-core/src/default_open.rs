@@ -25,6 +25,17 @@ fn invalid(message: &str) -> AppError {
 }
 
 impl Core {
+    /// Neither export route may materialize protected content outside the DB.
+    pub fn exportable_entry(&self, id: i64) -> AppResult<crate::domain::models::ClipboardEntry> {
+        let snapshot = self
+            .entry_snapshot(id)
+            .map_err(|_| invalid("无法读取原条目或核对标签，请刷新后重试。"))?;
+        if snapshot.protected() {
+            return Err(invalid("敏感或受保护的条目不能导出。"));
+        }
+        Ok(snapshot.entry)
+    }
+
     pub fn open_with_default(
         &self,
         id: i64,
@@ -32,13 +43,7 @@ impl Core {
     ) -> AppResult<()> {
         // This snapshot checks both tag stores, reads the full payload by signed
         // ID and releases the session/connection guard before any filesystem I/O.
-        let entry = self
-            .entry_snapshot(id)
-            .map_err(|_| invalid("无法读取原条目或核对标签，请刷新后重试。"))?
-            .entry;
-        if database::has_sensitive_tag(&entry.tags) {
-            return Err(invalid("敏感条目不能导出到外部程序。"));
-        }
+        let entry = self.exportable_entry(id)?;
         let content = entry.content.as_str();
         let kind = entry.content_type.as_str();
         let from_sync = is_sync_source(&entry.source_app);
@@ -133,9 +138,8 @@ fn network_url(raw: &str) -> AppResult<String> {
         .iter()
         .any(|prefix| lower.starts_with(prefix))
         || normalized.contains(['\\', '"'])
-        || lower.contains("%00")
-        || lower.contains("%0a")
-        || lower.contains("%0d")
+        || urlencoding::decode(&normalized)
+            .map_or(true, |value| value.chars().any(char::is_control))
     {
         return Err(invalid("只支持安全的 HTTP、HTTPS 或邮件链接。"));
     }

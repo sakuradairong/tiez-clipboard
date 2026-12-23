@@ -34,7 +34,7 @@ pub struct TagRevision {
     version: i64,
     author: String,
     content_hash: i64,
-    encrypted: bool,
+    pub(crate) encrypted: bool,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
