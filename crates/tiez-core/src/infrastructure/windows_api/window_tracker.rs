@@ -11,7 +11,8 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Accessibility::{SetWinEventHook, HWINEVENTHOOK};
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetClassNameW, GetForegroundWindow, GetWindowThreadProcessId, IsIconic,
+    GetAncestor, GetClassNameW, GetForegroundWindow, GetGUIThreadInfo, GetWindowThreadProcessId,
+    GA_ROOT, GUITHREADINFO, IsIconic,
     IsWindowVisible, SendMessageTimeoutW, SetForegroundWindow,
     EVENT_SYSTEM_FOREGROUND, SMTO_ABORTIFHUNG, WINEVENT_OUTOFCONTEXT, WM_NULL,
 };
@@ -49,6 +50,7 @@ impl WindowIdentity {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PasteTarget {
     window: WindowIdentity,
+    native_edit: Option<WindowIdentity>,
 }
 
 /// Return destination for a specific tray interaction.
@@ -102,8 +104,40 @@ static TRACKED_FOREGROUND: Mutex<TrackedForeground> = Mutex::new(TrackedForegrou
 impl PasteTarget {
     pub fn capture() -> Option<Self> {
         let window = WindowIdentity::capture(unsafe { GetForegroundWindow() })?;
-        let target = Self { window };
+        let target = Self { window, native_edit: None };
         target.is_foreground().then_some(target)
+    }
+
+    // Bind only when an action is submitted, after any explicit panel
+    // handoff. Tray tracking and search never freeze a previous edit field.
+    pub(crate) fn at_submission(mut self) -> Self {
+        self.native_edit = self.focused_native_edit();
+        self
+    }
+
+    fn focused_native_edit(self) -> Option<WindowIdentity> {
+        let mut info = GUITHREADINFO {
+            cbSize: std::mem::size_of::<GUITHREADINFO>() as u32,
+            ..Default::default()
+        };
+        unsafe {
+            if GetForegroundWindow() != self.window.handle() { return None; }
+            GetGUIThreadInfo(self.window.thread, &mut info).ok()?;
+            if info.hwndActive != self.window.handle() || info.hwndFocus.0.is_null()
+                || info.hwndFocus == self.window.handle()
+                || GetAncestor(info.hwndFocus, GA_ROOT) != self.window.handle()
+            {
+                return None;
+            }
+        }
+        let control = WindowIdentity::capture(info.hwndFocus)?;
+        if control.pid != self.window.pid { return None; }
+        // Exact native classes only. Chromium renderer HWNDs do not identify
+        // individual DOM fields and can disappear or change between actions.
+        let class = window_class(info.hwndFocus).to_ascii_lowercase();
+        matches!(class.as_str(), "edit" | "richedit" | "richedit20a" | "richedit20w"
+            | "richedit50w" | "richedit60w" | "richeditd2d" | "richeditd2dpt")
+            .then_some(control)
     }
 
     fn is_live(self) -> bool {
@@ -140,6 +174,9 @@ impl PasteTarget {
     pub fn is_foreground(self) -> bool {
         (unsafe { GetForegroundWindow() == self.window.handle() })
             && self.is_live()
+            && self.native_edit.is_none_or(|original| {
+                self.focused_native_edit().is_none_or(|current| current == original)
+            })
             && unsafe { GetForegroundWindow() == self.window.handle() }
     }
 }
@@ -374,7 +411,7 @@ unsafe extern "system" fn event_hook_callback(
         }
         _ if trusted_application(window, &class) => {
             LAST_ACTIVE_HWND.store(window.hwnd, Ordering::SeqCst);
-            TrackedForeground::App(PasteTarget { window })
+            TrackedForeground::App(PasteTarget { window, native_edit: None })
         }
         _ => TrackedForeground::Other,
     };

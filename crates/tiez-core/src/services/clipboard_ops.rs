@@ -162,7 +162,12 @@ impl PanelPaste {
         target: PasteTarget, panel: usize, sequence: u32,
         cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> Self {
-        Self { target, panel, sequence: std::sync::Arc::new(sequence.into()), cancelled }
+        Self {
+            target: target.at_submission(),
+            panel,
+            sequence: std::sync::Arc::new(sequence.into()),
+            cancelled,
+        }
     }
 
     fn validate_target(&self) -> Result<(), String> {
@@ -170,7 +175,7 @@ impl PanelPaste {
             return Err("粘贴已取消。".into());
         }
         if !self.target.is_foreground() {
-            return Err("粘贴开始后，目标窗口已离开前台或关闭。请点回目标窗口，再点击条目。".into());
+            return Err("粘贴目标窗口或输入框已切换，或无法确认窗口身份。请点回目标输入框，再点击条目。".into());
         }
         Ok(())
     }
@@ -1384,7 +1389,7 @@ fn send_paste_keystroke_guarded(
         // foreground process, including changes during a modifier wait.
         let fallback = if destination.is_none() {
             Some(PasteTarget::capture().ok_or_else(|| AppError::Validation(
-                "无法确认前台应用的窗口身份，已取消粘贴。".into()))?)
+                "无法确认前台应用的窗口身份，已取消粘贴。".into()))?.at_submission())
         } else {
             None
         };
