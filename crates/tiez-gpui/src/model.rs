@@ -164,14 +164,20 @@ impl Category {
     }
 }
 
+/// At most one draft. Its lifetime is independent of the overlay, activation,
+/// list refreshes and shutdown attempts. Only discard or successful save clears it.
+pub struct TextDraft {
+    pub expected: Arc<tiez_core::EntrySnapshot>,
+    pub input: Entity<gpui_component::input::TextareaState>,
+    pub request: Option<u64>,
+    pub error: Option<String>,
+}
+
 #[derive(Debug)]
 pub enum Overlay {
     None,
     TextLoading { target: ListTarget, token: u64 },
-    TextEditor {
-        token: u64, expected: Arc<tiez_core::EntrySnapshot>,
-        input: Entity<gpui_component::input::TextareaState>, saving: bool, error: Option<String>,
-    },
+    TextEditor,
     /// Tag editor for one entry: toggled existing tags + a free-input field.
     TagEditorLoading { target: ListTarget, token: u64 },
     TagEditor { entry_id: i64, expected: tiez_core::services::entries::EntryTagRevision, tags: Vec<String>, input: Entity<InputState> },
@@ -323,6 +329,8 @@ pub struct PanelModel {
     pub tools_open: bool,
     pub action_menu: Option<ListTarget>,
     overlay_token: u64,
+    pub text_draft: Option<TextDraft>,
+    save_sequence: u64,
     pub pinned_collapsed: bool,
     pub extensions_from_settings: bool,
     pub(crate) transfer_from_emoji: bool,
@@ -471,7 +479,7 @@ impl PanelModel {
             settings_open: false,
             tools_open: false,
             action_menu: None,
-            overlay_token: 0,
+            overlay_token: 0, text_draft: None, save_sequence: 0,
             pinned_collapsed: false,
             extensions_from_settings: false, transfer_from_emoji: false,
             pin_drag_source: None, pin_drop_target: None,
@@ -525,7 +533,8 @@ impl PanelModel {
                 UiMsg::Win(WinEvent::ReconcileFrame(pending)) => {
                     pending.store(false, std::sync::atomic::Ordering::Release);
                 }
-                UiMsg::Op(reply @ OpReply::PasteDone { .. }) => self.handle_op_reply(reply, window, cx),
+                UiMsg::Op(reply @ (OpReply::PasteDone { .. } | OpReply::TextEditLoaded { .. }
+                    | OpReply::TextEditSaved { .. })) => self.handle_op_reply(reply, window, cx),
                 UiMsg::Op(OpReply::Ext(reply)) => {
                     // Reconcile cloud generations even during exit: dropping
                     // this reply could leave the echo guard set after recovery.
@@ -613,6 +622,7 @@ impl PanelModel {
             WinEvent::MousePress { epoch, x, y } => {
                 if epoch != self.panel_epoch || !self.visible || self.pinned_mode
                     || self.settings_open || self.desktop.open || self.picking_images
+                    || self.input_is_composing(window, cx) || self.input.read(cx).is_composing()
                     || self.pin_drag_source.is_some() || cx.has_active_drag()
                     || !win32::outside::external(win32::HWND(self.shared.hwnd() as *mut _), x, y)
                     || self.desktop.hit_tray(x, y) { return; }
@@ -1269,32 +1279,32 @@ impl PanelModel {
                 let Overlay::TextLoading { target, token: waiting } = self.overlay else { return; };
                 if token != waiting { return; }
                 self.overlay = Overlay::None;
-                if !self.visible || self.desktop.quitting || !self.target_is_current(target) {
-                    cx.notify();
-                    return;
-                }
                 match result {
-                    Ok(snapshot) => {
+                    Ok(snapshot) if snapshot.entry.id == target.id && self.text_draft.is_none() => {
                         let input = cx.new(|cx| gpui_component::input::TextareaState::new(window, cx)
                             .default_value(snapshot.entry.content.clone()));
-                        self.overlay = Overlay::TextEditor {
-                            token, expected: Arc::new(snapshot), input: input.clone(), saving: false, error: None,
-                        };
-                        self.activate_for_input(cx);
-                        input.focus_handle(cx).focus(window, cx);
+                        self.text_draft = Some(TextDraft {
+                            expected: Arc::new(snapshot), input, request: None, error: None,
+                        });
+                        // Do not activate while exiting or if the list changed.
+                        if self.target_is_current(target) { self.resume_text_edit(window, cx); }
                     }
+                    Ok(_) => self.status_hint = Some("正文已变化，请重新选择。".into()),
                     Err(e) => self.status_hint = Some(format!("无法编辑正文：{e}")),
                 }
                 cx.notify();
             }
             OpReply::TextEditSaved { token, result } => {
-                if result.is_ok() { self.request_list(); }
-                if let Overlay::TextEditor { token: active, saving, error, .. } = &mut self.overlay {
-                    if *active == token {
-                        match result {
-                            Ok(()) => self.overlay = Overlay::None,
-                            Err(e) => { *saving = false; *error = Some(e); }
-                        }
+                let Some(draft) = self.text_draft.as_mut().filter(|d| d.request == Some(token)) else { return; };
+                draft.request = None;
+                match result {
+                    Ok(()) => {
+                        self.text_draft = None;
+                        if matches!(self.overlay, Overlay::TextEditor) { self.overlay = Overlay::None; }
+                        if !self.desktop.quitting { self.request_list(); }
+                    }
+                    Err(error) => {
+                        draft.error = Some(format!("保存失败，草稿仍在本次会话中。{error}"));
                     }
                 }
                 cx.notify();
@@ -1314,6 +1324,7 @@ impl PanelModel {
                                     if m.panel_epoch == epoch && m.visible && !m.pinned_mode && !m.pasting
                                         && !m.settings_open && !m.desktop.open && !m.desktop.quitting
                                         && m.extensions.lane.is_none() && m.list_shortcuts_enabled()
+                                        && !m.input.read(cx).is_composing()
                                         && win32::outside::foreground_changed(win32::HWND(m.shared.hwnd() as *mut _)) {
                                         m.hide_without_restore(cx);
                                     }
@@ -1644,8 +1655,8 @@ impl PanelModel {
             return self.settings_page.as_ref()
                 .is_some_and(|page| page.read(cx).input_is_composing(window, cx));
         }
-        if let Overlay::TextEditor { input, .. } = &self.overlay {
-            return input.read(cx).is_composing();
+        if matches!(self.overlay, Overlay::TextEditor) {
+            return self.text_draft.as_ref().is_some_and(|draft| draft.input.read(cx).is_composing());
         }
         let input = match &self.overlay {
             Overlay::TagEditor { input, .. } | Overlay::TagManager { input, .. } => input,
@@ -1748,7 +1759,7 @@ impl PanelModel {
                 self.status_hint = Some("正在清空历史…".into());
                 cx.notify();
             }
-            Overlay::TextEditor { .. } => cx.propagate(),
+            Overlay::TextEditor => cx.propagate(),
             Overlay::TextLoading { .. } | Overlay::TagEditorLoading { .. } => {}
             Overlay::None => self.paste_selected(true, window, cx),
         }
@@ -2239,6 +2250,11 @@ impl PanelModel {
         if !self.take_menu_target(target) || !self.visible || self.desktop.quitting || self.pasting { return; }
         self.hover_preview_ended(cx);
         let request = if edit {
+            if self.text_draft.is_some() {
+                self.status_hint = Some("已保留编辑草稿，请先继续或放弃该草稿。".into());
+                cx.notify();
+                return;
+            }
             self.overlay_token = self.overlay_token.wrapping_add(1);
             let token = self.overlay_token;
             self.overlay = Overlay::TextLoading { target, token };
@@ -2253,15 +2269,28 @@ impl PanelModel {
         cx.notify();
     }
 
+    pub(crate) fn resume_text_edit(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.visible || self.desktop.quitting || self.desktop.open || self.settings_open
+            || self.extensions.lane.is_some() || !self.list_shortcuts_enabled() { return; }
+        let Some(draft) = &self.text_draft else { return; };
+        let input = draft.input.clone();
+        self.overlay = Overlay::TextEditor;
+        self.activate_for_input(cx);
+        input.focus_handle(cx).focus(window, cx);
+        cx.notify();
+    }
+
     pub(crate) fn save_text_edit(&mut self, cx: &mut Context<Self>) {
-        if !self.visible || self.desktop.quitting { return; }
-        let Overlay::TextEditor { input, expected, token, saving, error } = &mut self.overlay else { return; };
-        if *saving || input.read(cx).is_composing() { return; }
-        let text = input.read(cx).value().to_string();
-        *saving = self.ops_tx.send(OpRequest::SaveTextEdit {
-            expected: expected.clone(), text, token: *token,
-        }).is_ok();
-        *error = (!*saving).then(|| "操作线程已停止。".into());
+        if !self.visible || self.desktop.quitting || !matches!(self.overlay, Overlay::TextEditor) { return; }
+        let Some(draft) = self.text_draft.as_mut() else { return; };
+        if draft.request.is_some() || draft.input.read(cx).is_composing() { return; }
+        let text = draft.input.read(cx).value().to_string();
+        self.save_sequence = self.save_sequence.wrapping_add(1);
+        let token = self.save_sequence;
+        draft.request = self.ops_tx.send(OpRequest::SaveTextEdit {
+            expected: draft.expected.clone(), text, token,
+        }).is_ok().then_some(token);
+        draft.error = draft.request.is_none().then(|| "操作线程已停止，正文保存失败。".into());
         cx.notify();
     }
 
@@ -2775,6 +2804,7 @@ impl PanelModel {
             self.thumbnails.cancel_outside(|_| false);
             self.release_gallery(cx);
             self.hover_preview_ended(cx);
+            if matches!(self.overlay, Overlay::TextEditor) { self.overlay = Overlay::None; }
             self.settings_open = false;
             self.tools_open = false;
             self.action_menu = None;
