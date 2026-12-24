@@ -255,9 +255,14 @@ impl Core {
         Ok(())
     }
 
-    pub fn delete_from_sync(&self, kind: &str, hash: i64, deleted_at: i64) -> AppResult<bool> {
+    /// Applies one remote deletion, identified by `(kind, hash, hash_version,
+    /// deleted_at)`. Replaying an applied deletion resumes only its attachment
+    /// cleanup and returns `Ok(false)` without selecting another row.
+    pub fn delete_from_sync(
+        &self, kind: &str, hash: i64, hash_version: i64, deleted_at: i64,
+    ) -> AppResult<bool> {
         let directory = self.data_dir.0.lock().map_err(|err| crate::error::AppError::Internal(err.to_string()))?.clone();
-        let removed = self.db.repo.delete_for_sync(kind, hash, deleted_at, &directory)?;
+        let removed = self.db.repo.delete_for_sync(kind, hash, hash_version, deleted_at, &directory)?;
         let Some((id, cleanup)) = removed else { return Ok(false); };
         crate::services::clipboard::invalidate_capture_dedup();
         self.host.publish(crate::Event::ClipboardRemoved(id));
