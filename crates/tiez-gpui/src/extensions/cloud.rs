@@ -342,7 +342,7 @@ pub(super) fn apply_history_items(
             continue;
         }
         if item.deleted_at > 0 {
-            if core.delete_from_sync(&item.content_type, item.content_hash, item.deleted_at)
+            if core.delete_from_sync(&item.content_type, item.content_hash, item.hash_version, item.deleted_at)
                 .map_err(|err| format!("同步删除失败，当前批次未确认。{err}"))?
             {
                 cloud_protocol::record_digest(core, item);

@@ -122,14 +122,27 @@ fn create(root: &Path, path: &Path, mutable_name: bool) -> io::Result<File> {
     Ok(file)
 }
 
+/// Volume serial number and file index of one open handle. A rename keeps
+/// this identity; a file created under the same name gets another one.
+#[cfg(windows)]
+fn identity_of(info: &windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION) -> u128 {
+    (u128::from(info.dwVolumeSerialNumber) << 64) | (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow)
+}
+
+/// Attributes and identity read from the handle itself, never from the path.
+#[cfg(windows)]
+fn information(file: &File) -> io::Result<windows::Win32::Storage::FileSystem::BY_HANDLE_FILE_INFORMATION> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle}};
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.map_err(io::Error::other)?;
+    Ok(info)
+}
+
 pub(crate) fn identity(file: &File) -> io::Result<u128> {
     #[cfg(windows)]
     {
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{BY_HANDLE_FILE_INFORMATION, GetFileInformationByHandle}};
-        let mut info = BY_HANDLE_FILE_INFORMATION::default();
-        unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }.map_err(io::Error::other)?;
-        Ok((u128::from(info.dwVolumeSerialNumber) << 64) | (u128::from(info.nFileIndexHigh) << 32) | u128::from(info.nFileIndexLow))
+        Ok(identity_of(&information(file)?))
     }
     #[cfg(unix)]
     {
@@ -220,13 +233,7 @@ impl OwnedFile {
     }
 
     pub fn delete(self) -> io::Result<()> {
-        use std::os::windows::io::AsRawHandle;
-        use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{
-            FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
-        }};
-        let info = FILE_DISPOSITION_INFO { DeleteFile: true };
-        unsafe { SetFileInformationByHandle(HANDLE(self.file.as_raw_handle()), FileDispositionInfo,
-            std::ptr::from_ref(&info).cast(), std::mem::size_of_val(&info) as u32) }.map_err(io::Error::other)
+        mark_deletion(&self.file)
     }
 }
 
@@ -235,4 +242,98 @@ pub(crate) fn remove_identical(root: &Path, path: &Path, expected: u128) -> io::
     let owned = OwnedFile::existing(root, path)?;
     if identity(&owned.file)? != expected { return Err(invalid_path()); }
     owned.delete()
+}
+
+#[cfg(windows)]
+fn mark_deletion(file: &File) -> io::Result<()> {
+    use std::os::windows::io::AsRawHandle;
+    use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{
+        FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
+    }};
+    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    unsafe { SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileDispositionInfo,
+        std::ptr::from_ref(&info).cast(), std::mem::size_of_val(&info) as u32) }.map_err(io::Error::other)
+}
+
+/// One handle opened for the verified removal of a managed image attachment.
+/// Write sharing is denied while it lives, so the bytes read through it cannot
+/// change before the delete mark is set through the same handle.
+pub(crate) struct RemovalHandle {
+    file: File,
+    identity: u128,
+    #[cfg(not(windows))]
+    path: PathBuf,
+}
+
+#[cfg(windows)]
+impl RemovalHandle {
+    /// Opens the managed attachment `path`, a direct child of `root`, exactly
+    /// once. std issues `CreateFileW(FILE_READ_DATA | FILE_READ_ATTRIBUTES |
+    /// DELETE, FILE_SHARE_READ | FILE_SHARE_DELETE, OPEN_EXISTING,
+    /// FILE_FLAG_OPEN_REPARSE_POINT)`: `FILE_SHARE_WRITE` is deliberately
+    /// absent. On that handle the file is neither a directory nor a reparse
+    /// point, its final parent is `root`, its real name is the managed image
+    /// name that was requested, and its identity equals `expected` when a
+    /// registered cleanup is retried. Every failed check is `InvalidData`;
+    /// only a failed open can report `NotFound`.
+    pub(crate) fn open(root: &Path, path: &Path, expected: Option<u128>) -> io::Result<Self> {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows::Win32::Storage::FileSystem::{
+            DELETE, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_READ_ATTRIBUTES, FILE_READ_DATA,
+            FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        let name = path.file_name().ok_or_else(invalid_path)?;
+        if !managed_image_name(path) { return Err(invalid_path()); }
+        let root = directory(root)?;
+        if directory(path.parent().ok_or_else(invalid_path)?)? != root { return Err(invalid_path()); }
+        let file = OpenOptions::new()
+            .access_mode(FILE_READ_DATA.0 | FILE_READ_ATTRIBUTES.0 | DELETE.0)
+            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_DELETE.0)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .open(root.join(name))?;
+        let info = information(&file)?;
+        let actual = opened_path(&file)?;
+        if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_DIRECTORY.0) != 0
+            || actual.parent() != Some(root.as_path())
+            || actual.file_name() != Some(name)
+            || expected.is_some_and(|expected| identity_of(&info) != expected)
+        {
+            return Err(invalid_path());
+        }
+        Ok(Self { file, identity: identity_of(&info) })
+    }
+
+    /// Marks deletion through the handle that was verified. The caller has
+    /// read and checked the bytes through [`Self::source`] first.
+    pub(crate) fn delete(self) -> io::Result<()> {
+        mark_deletion(&self.file)
+    }
+}
+
+#[cfg(not(windows))]
+impl RemovalHandle {
+    pub(crate) fn open(root: &Path, path: &Path, expected: Option<u128>) -> io::Result<Self> {
+        if path.file_name().is_none_or(|name| !managed_image_name(Path::new(name))) {
+            return Err(invalid_path());
+        }
+        let file = open_image_source(root, path)?;
+        let identity = identity(&file)?;
+        if expected.is_some_and(|expected| expected != identity) { return Err(invalid_path()); }
+        Ok(Self { file, identity, path: path.to_path_buf() })
+    }
+
+    pub(crate) fn delete(self) -> io::Result<()> {
+        remove(self.path.parent().ok_or_else(invalid_path)?, &self.path)
+    }
+}
+
+impl RemovalHandle {
+    pub(crate) fn identity(&self) -> u128 {
+        self.identity
+    }
+
+    /// The verified handle itself. Reading it never reopens the path.
+    pub(crate) fn source(&self) -> &File {
+        &self.file
+    }
 }

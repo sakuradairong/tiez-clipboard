@@ -2,7 +2,7 @@
 
 use image::ImageFormat;
 use std::fs::File;
-use std::io::Read;
+use std::io::{self, Read};
 use std::path::{Path, PathBuf};
 
 pub struct LocalImageResource {
@@ -51,7 +51,41 @@ pub fn read_managed_image(
         .iter()
         .find(|root| path.parent() == Some(root.as_path()))?;
     let file = crate::managed_file::open_image_source(root, path).ok()?;
-    read_image_handle(file, max_bytes)
+    read_image_handle(&file, max_bytes)
+}
+
+/// An attachment opened once and proven, through that same handle, to be the
+/// image its managed name was derived from. Nothing else can write the file
+/// before [`Self::delete`].
+pub(crate) struct VerifiedAttachment {
+    handle: crate::managed_file::RemovalHandle,
+}
+
+impl VerifiedAttachment {
+    /// `path` is the managed attachment under `root`, and `expected` the
+    /// identity recorded when a registered cleanup was created. A failed open
+    /// is returned as is, so `NotFound` means nothing is left to remove; a
+    /// failed check is `InvalidData` and removes nothing.
+    pub(crate) fn open(root: &Path, path: &Path, expected: Option<u128>) -> io::Result<Self> {
+        let handle = crate::managed_file::RemovalHandle::open(root, path, expected)?;
+        let Some(name) = path.file_name().and_then(|name| name.to_str()) else {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "Unverified managed attachment"));
+        };
+        // Whole file, bounded like every other managed image read, decoded,
+        // and named again from its real format and content hash.
+        read_image_handle(handle.source(), crate::database::MAX_ENCODED_IMAGE_BYTES)
+            .filter(|image| name == content_name("img", image))
+            .map(|_| Self { handle })
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "Unverified managed attachment"))
+    }
+
+    pub(crate) fn identity(&self) -> u128 {
+        self.handle.identity()
+    }
+
+    pub(crate) fn delete(self) -> io::Result<()> {
+        self.handle.delete()
+    }
 }
 
 pub fn read_local_image(
@@ -68,7 +102,8 @@ pub fn read_local_image(
         return None;
     }
 
-    read_image_handle(File::open(&path).ok()?, max_bytes)
+    let file = File::open(&path).ok()?;
+    read_image_handle(&file, max_bytes)
 }
 
 /// An explicit picker/drop grants read access to one source only. Validate the
@@ -77,7 +112,8 @@ pub fn read_selected_image(path: &Path, max_bytes: usize) -> Option<LocalImageRe
     if !path.is_absolute() {
         return None;
     }
-    read_image_handle(File::open(path).ok()?, max_bytes)
+    let file = File::open(path).ok()?;
+    read_image_handle(&file, max_bytes)
 }
 
 pub const FAVORITE_LIMIT: usize = 8 * 1024 * 1024;
@@ -163,7 +199,7 @@ impl FavoriteSource {
     }
 
     fn checked(&self, allow_legacy: bool) -> Option<LocalImageResource> {
-        let image = read_image_handle(self.file.try_clone().ok()?, self.len)?;
+        let image = read_image_handle(&self.file, self.len)?;
         if image.bytes.len() != self.len || image.extension == "bmp" {
             return None;
         }
@@ -216,7 +252,7 @@ impl FavoriteBatch {
             use std::io::Seek;
             let mut file = owned.file.try_clone().map_err(|_| "无法核对本批图片。")?;
             file.rewind().map_err(|_| "无法重新读取本批图片。")?;
-            if read_image_handle(file, FAVORITE_LIMIT).is_none_or(|old| old.bytes != image.bytes) {
+            if read_image_handle(&file, FAVORITE_LIMIT).is_none_or(|old| old.bytes != image.bytes) {
                 return Err("收藏名称冲突，已停止导入。".into());
             }
             return Ok(path);
@@ -302,8 +338,7 @@ impl PendingRemoval {
         };
         if crate::managed_file::identity(&file.file).ok() != Some(id) { return Ok(None); }
         let original = path.file_name().ok_or("收藏名称无效。")?.to_owned();
-        let source = file.file.try_clone().map_err(|_| "无法核对收藏图片。")?;
-        if read_image_handle(source, FAVORITE_LIMIT).is_none_or(|image| !verified(path, &image)) {
+        if read_image_handle(&file.file, FAVORITE_LIMIT).is_none_or(|image| !verified(path, &image)) {
             return Ok(None);
         }
         let staging = format!(".remove-{}.pending", uuid::Uuid::new_v4().simple());
@@ -332,7 +367,9 @@ pub fn favorite_from_data_url(value: &str) -> Option<LocalImageResource> {
     (image.extension != "bmp" && header == format!("data:{};base64", image.mime)).then_some(image)
 }
 
-fn read_image_handle(file: File, max_bytes: usize) -> Option<LocalImageResource> {
+/// Reads through the caller's handle: a cloned or reopened path is never
+/// substituted for the file that was checked.
+fn read_image_handle(file: &File, max_bytes: usize) -> Option<LocalImageResource> {
     let metadata = file.metadata().ok()?;
     if !metadata.is_file() || metadata.len() == 0 || metadata.len() > max_bytes as u64 {
         return None;
