@@ -113,8 +113,6 @@ struct DeviceHead {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq, Default)]
 struct SyncHead {
-    #[serde(skip)]
-    invalid_history: bool,
     #[serde(default)]
     updated_at: i64,
     #[serde(default)]
@@ -442,7 +440,11 @@ async fn sync_webdav(core: &Core, cfg: &Config, force: bool) -> Result<Outcome, 
     let paths = ensure_dirs(&client, cfg).await?;
     let now = cloud::now_ms();
     let mut errors = Vec::new();
-    let mut head = resolve_head(core, &client, cfg, &paths, now, &mut errors).await?;
+    // Created before the first head rebuild: a device whose snapshot is
+    // rejected there is intercepted for the whole round exactly like one a
+    // pull rejects, instead of only marking the history pull incomplete.
+    let mut blocked = HashSet::new();
+    let mut head = resolve_head(core, &client, cfg, &paths, now, &mut errors, &mut blocked).await?;
     let (mut uploaded, mut received, mut excluded) = (0, 0, 0);
     let mut history_complete = false;
     match collect_local(core, cfg) {
@@ -463,13 +465,12 @@ async fn sync_webdav(core: &Core, cfg: &Config, force: bool) -> Result<Outcome, 
         Err(e) => errors.push(format!("历史读取失败，保留原快照和日志：{e}")),
     }
 
-    let mut blocked = HashSet::new();
     let stale = match pull_ops(core, &client, cfg, &paths, &head, &mut errors, &mut blocked).await {
         Ok((count, _, stale)) => { received += count; stale }
         Err(e) => { errors.push(format!("拉取日志失败：{e}")); false }
     };
     if stale {
-        match rebuild_head(&client, cfg, &paths, &head, &mut errors).await {
+        match rebuild_head(&client, cfg, &paths, &head, &mut errors, &mut blocked).await {
             Ok(rebuilt) if rebuilt != head => {
                 head = rebuilt;
                 head.updated_at = cloud::now_ms();
@@ -627,6 +628,9 @@ async fn push_settings(
     Ok(settings.len())
 }
 
+/// `blocked` is this round's interception set. Both rebuild paths add every
+/// device whose history snapshot fails validation, so the rebuild phase and
+/// the actual pulls intercept the same devices.
 async fn resolve_head(
     core: &Core,
     client: &reqwest::Client,
@@ -634,6 +638,7 @@ async fn resolve_head(
     paths: &Paths,
     now: i64,
     notes: &mut Vec<String>,
+    blocked: &mut HashSet<String>,
 ) -> Result<SyncHead, String> {
     let existing = match fetch_doc(client, cfg, &paths.head).await? {
         Doc::Missing => None,
@@ -648,7 +653,7 @@ async fn resolve_head(
     if !rebuild {
         return Ok(existing.unwrap_or_default());
     }
-    match rebuild_head(client, cfg, paths, existing.as_ref().unwrap_or(&SyncHead::default()), notes).await {
+    match rebuild_head(client, cfg, paths, existing.as_ref().unwrap_or(&SyncHead::default()), notes, blocked).await {
         Ok(mut rebuilt) => {
             rebuilt.updated_at = cloud::now_ms();
             if existing.as_ref() != Some(&rebuilt) {
@@ -674,6 +679,7 @@ async fn rebuild_head(
     paths: &Paths,
     previous: &SyncHead,
     notes: &mut Vec<String>,
+    blocked: &mut HashSet<String>,
 ) -> Result<SyncHead, String> {
     let mut head = SyncHead { updated_at: cloud::now_ms(), ..SyncHead::default() };
     for (device_id, seq) in list_ops(client, cfg, &paths.ops).await? {
@@ -693,7 +699,9 @@ async fn rebuild_head(
                     });
                 }
                 Err(err) => {
-                    head.invalid_history = true;
+                    // The pulls consult this same set, which also matches the
+                    // normalized identifier of the registered request name.
+                    blocked.insert(device_id.clone());
                     if let Some(old) = previous.devices.get(&device_id) {
                         bump(&mut head, &device_id, |device| {
                             device.latest_op_seq = device.latest_op_seq.max(old.latest_op_seq).max(old.snapshot_op_seq);
@@ -701,7 +709,7 @@ async fn rebuild_head(
                             device.snapshot_op_seq = old.snapshot_op_seq;
                         });
                     }
-                    notes.push(format!("{err} 重建 head 时保留了该设备原来的快照时间，没有覆盖快照。"));
+                    notes.push(format!("{err} 重建 head 时保留了该设备原来的快照时间，没有覆盖快照，本轮不再拉取该设备。"));
                 }
             },
         }
@@ -835,7 +843,8 @@ async fn pull_snapshots(
     notes: &mut Vec<String>,
     blocked: &mut HashSet<String>,
 ) -> Result<PullProgress, String> {
-    let mut complete = blocked.is_empty() && !head.invalid_history;
+    // A device rejected by a head rebuild is in `blocked` too.
+    let mut complete = blocked.is_empty();
     let mut devices: Vec<(String, i64)> = head
         .devices
         .iter()
@@ -1309,12 +1318,22 @@ async fn put_head(client: &reqwest::Client, cfg: &Config, rel: &str, head: &Sync
     put_guarded(client, cfg, rel, body, Gate::Head, None).await
 }
 
+/// Writes `body` over `rel` only when nothing is there yet or the existing
+/// document passes the check its kind deserves. A device snapshot is held to
+/// the same `checked_snapshot` the pulls apply; it is never simplified away.
 async fn put_guarded(client: &reqwest::Client, cfg: &Config, rel: &str, body: Vec<u8>, gate_kind: Gate, revision: Option<UploadRevision<'_>>) -> Result<(), String> {
     if body.len() > MAX_DOCUMENT { return Err("待发布文档超过接收方的 128 MiB 限额。".into()); }
     match fetch_doc(client, cfg, rel).await? {
         Doc::Missing => {}
         Doc::Value(_) if matches!(gate_kind, Gate::Ops) =>
             return Err("日志序号已被占用，已保留原批次，请刷新远端设备头后重试。".into()),
+        // The device snapshot about to be replaced must be the one this name
+        // denotes: right device identifier, history entries only. A document
+        // placed under the wrong device or carrying other items is kept as is.
+        Doc::Value(existing) if matches!(gate_kind, Gate::Snapshot) => {
+            checked_snapshot(existing, &cfg.device_id, rel)
+                .map_err(|err| format!("{err} 已拒绝覆盖，保留原远端文档和本机操作日志。"))?;
+        }
         Doc::Value(existing) => gate(&existing, gate_kind, rel)?,
     }
     put_bytes(client, cfg, rel, body, "application/json", revision).await
