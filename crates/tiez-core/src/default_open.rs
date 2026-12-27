@@ -25,6 +25,51 @@ fn invalid(message: &str) -> AppError {
 }
 
 impl Core {
+    /// Resolve by signed ID again on the worker. Never select a path from
+    /// a truncated preview, remote text or a temporary editing copy.
+    pub fn reveal_entry(&self, id: i64, select: impl FnOnce(&OsStr) -> AppResult<()>) -> AppResult<()> {
+        let entry = self.exportable_entry(id)?;
+        if !entry.is_external || !matches!(entry.content_type.as_str(), "file" | "folder" | "directory" | "video" | "image") {
+            return Err(invalid("此条目没有可定位的本地文件。"));
+        }
+        let path = self.external_path(&entry)?;
+        if self.exportable_entry(id)? != entry {
+            return Err(invalid("文件条目已改变，请重新选择。"));
+        }
+        select(path.as_os_str())
+    }
+
+    fn external_path(&self, entry: &database::ClipboardEntry) -> AppResult<PathBuf> {
+        let image = entry.content_type == "image";
+        if is_sync_source(&entry.source_app) && !image {
+            return Err(invalid("同步的文件路径不能作为本地文件打开。"));
+        }
+        if image {
+            let root = self.data_dir.0.lock().map_err(|_| invalid("无法读取附件目录。"))?.join("attachments");
+            crate::services::local_image_resource::read_attachment(
+                Path::new(&entry.content), &root, database::MAX_ENCODED_IMAGE_BYTES,
+            ).ok_or_else(|| invalid("图片附件内容与受管文件名不符或无法读取。"))?;
+        }
+        local_path(&entry.content, image)
+    }
+
+    /// The caller only supplies the path of a worker-owned transfer record.
+    pub fn reveal_transfer(&self, target: &Path, select: impl FnOnce(&OsStr) -> AppResult<()>) -> AppResult<()> {
+        let text = target.to_str().filter(|s| !s.chars().any(char::is_control))
+            .ok_or_else(|| invalid("传输记录中的文件名无效。"))?;
+        let path = local_path(text, false)?;
+        if !path.is_file() { return Err(invalid("传输文件已不存在。")); }
+        select(path.as_os_str())
+    }
+
+    pub fn open_local_folder(&self, folder: &Path, open: impl FnOnce(&OsStr) -> AppResult<()>) -> AppResult<()> {
+        let text = folder.to_str().filter(|s| !s.chars().any(char::is_control))
+            .ok_or_else(|| invalid("本地目录无效。"))?;
+        let path = local_path(text, false)?;
+        managed_file::directory(&path).map_err(|_| invalid("该本地目录不可用。"))?;
+        open(path.as_os_str())
+    }
+
     pub fn open_with_default(
         &self,
         id: i64,
@@ -35,7 +80,6 @@ impl Core {
         let entry = self.exportable_entry(id)?;
         let content = entry.content.as_str();
         let kind = entry.content_type.as_str();
-        let from_sync = is_sync_source(&entry.source_app);
         match kind {
             "url" | "link" => launch(OsStr::new(&network_url(content)?))?,
             // Pre-r11 captures classified mail links as plain text. Do not
@@ -46,25 +90,7 @@ impl Core {
                 launch(OsStr::new(&network_url(content)?))?
             }
             "file" | "folder" | "directory" | "video" | "image" if entry.is_external => {
-                let image = kind == "image";
-                if from_sync && !image {
-                    return Err(invalid("同步的文件路径不能作为本地文件打开。"));
-                }
-                if image {
-                    let root = self
-                        .data_dir
-                        .0
-                        .lock()
-                        .map_err(|_| invalid("无法读取附件目录。"))?
-                        .join("attachments");
-                    crate::services::local_image_resource::read_attachment(
-                        Path::new(content),
-                        &root,
-                        database::MAX_ENCODED_IMAGE_BYTES,
-                    )
-                    .ok_or_else(|| invalid("图片附件内容与受管文件名不符或无法读取。"))?;
-                }
-                let path = local_path(content, image)?;
+                let path = self.external_path(&entry)?;
                 launch(path.as_os_str())?;
             }
             "image" => {

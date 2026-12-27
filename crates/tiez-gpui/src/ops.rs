@@ -32,7 +32,7 @@ pub enum OpRequest {
     CopyEntry { id: i64, epoch: u32 },
     LoadTextEdit { id: i64, token: u64 },
     SaveTextEdit { expected: std::sync::Arc<tiez_core::EntrySnapshot>, text: String, token: u64 },
-    OpenDefault { id: i64, epoch: u32, active: bool },
+    OpenDefault { id: i64, epoch: u32, active: bool, reveal: bool },
     Pin { id: i64, pinned: bool },
     LoadTagEdit { id: i64, token: u64 },
     SetTags { token: u64, id: i64, expected: tiez_core::services::entries::EntryTagRevision, tags: Vec<String> },
@@ -340,9 +340,12 @@ fn handle(
         OpRequest::SaveTextEdit { expected, text, token } => OpReply::TextEditSaved {
             token, result: core.save_text_edit(&expected, text).map_err(|e| e.to_string()),
         },
-        OpRequest::OpenDefault { id, epoch, active } => OpReply::Opened {
-            epoch, active, result: core.open_with_default(id, crate::win32::open_default)
-                .map_err(|error| error.to_string()),
+        OpRequest::OpenDefault { id, epoch, active, reveal } => OpReply::Opened {
+            epoch, active, result: if reveal {
+                core.reveal_entry(id, crate::win32::reveal)
+            } else {
+                core.open_with_default(id, crate::win32::open_default)
+            }.map_err(|error| error.to_string()),
         },
         OpRequest::Pin { id, pinned } => match core.pin_with_result(id, pinned) {
             Ok(result) => OpReply::PinDone { old_id: id, new_id: result.id, pinned, session_conflict: result.session_conflict, error: None },

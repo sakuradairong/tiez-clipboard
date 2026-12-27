@@ -397,6 +397,35 @@ pub fn window_dpi_scale(hwnd: HWND) -> f32 {
     (unsafe { GetDpiForWindow(hwnd) }).max(96) as f32 / 96.
 }
 
+/// Open Explorer on a validated file. With zero children the absolute
+/// PIDL denotes the item to select. No command parser or file association.
+pub fn reveal(target: &std::ffi::OsStr) -> tiez_core::error::AppResult<()> {
+    use std::os::windows::ffi::OsStrExt;
+    use tiez_core::error::AppError;
+    use windows::Win32::{
+        System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE},
+        UI::Shell::{ILCreateFromPathW, ILFree, SHOpenFolderAndSelectItems},
+    };
+    let mut wide: Vec<_> = target.encode_wide().collect();
+    if wide.is_empty() || wide.len() >= 32767 || wide.contains(&0) {
+        return Err(AppError::Validation("文件路径无效或过长。".into()));
+    }
+    wide.push(0);
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            .ok().map_err(|_| AppError::Internal("无法初始化文件定位服务。".into()))?;
+        let item = ILCreateFromPathW(PCWSTR(wide.as_ptr()));
+        let success = if item.is_null() { false } else {
+            let opened = SHOpenFolderAndSelectItems(item, None, 0).is_ok();
+            ILFree(Some(item));
+            opened
+        };
+        CoUninitialize();
+        if !success { return Err(AppError::IO("无法在资源管理器中定位文件。".into())); }
+    }
+    Ok(())
+}
+
 /// Shell associations are invoked exclusively by the ops worker.
 pub fn open_default(target: &std::ffi::OsStr) -> tiez_core::error::AppResult<()> {
     use std::os::windows::ffi::OsStrExt;

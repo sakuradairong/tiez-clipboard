@@ -360,6 +360,16 @@ fn import_history(core: &Core, folder: &Folder, name: &str) -> AppResult<String>
     Ok(format!("已导入 {inserted} 条，跳过 {} 条重复记录。", count - inserted))
 }
 
+pub fn open_folder(core: &Core, exchange: bool, open: impl FnOnce(&std::ffi::OsStr) -> AppResult<()>) -> AppResult<()> {
+    if exchange {
+        let folder = Folder::open(core)?;
+        core.open_local_folder(&folder.path, open)
+    } else {
+        let data = core.data_dir.0.lock().map_err(|_| changed())?.clone();
+        core.open_local_folder(&data, open)
+    }
+}
+
 pub fn execute(core: &Core, action: Action, name: String, before: String) -> AppResult<String> {
     let _work = core.begin_capture().ok_or_else(changed)?;
     let stem = name.strip_suffix(".json").unwrap_or(&name);

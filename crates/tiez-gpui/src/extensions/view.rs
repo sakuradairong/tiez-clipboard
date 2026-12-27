@@ -95,13 +95,13 @@ fn render_transfer(model: &mut PanelModel, window: &mut Window, cx: &mut Context
     let ips = model.extensions.transfer.ips.clone();
     let path = model.extensions.transfer.path.clone();
     let error = model.extensions.transfer.error.clone();
-    let messages: Vec<String> = model.extensions.transfer.messages.iter().rev().take(8).map(|msg| {
+    let messages: Vec<_> = model.extensions.transfer.messages.iter().rev().take(8).map(|msg| {
         let body = if msg.content.chars().count() > 80 {
             format!("{}…", msg.content.chars().take(80).collect::<String>())
         } else {
             msg.content.clone()
         };
-        format!("{} {} {}", msg.direction, msg.msg_type, body)
+        (msg.file_path.as_ref().map(|_| msg.id), format!("{} {} {}", msg.direction, msg.msg_type, body))
     }).collect();
     let page = if running && port > 0 {
         format!("http://{ip}:{port}/")
@@ -135,6 +135,9 @@ fn render_transfer(model: &mut PanelModel, window: &mut Window, cx: &mut Context
     body = body.child(field_row(model, Field::TransferPort, cx));
     body = body.child(field_row(model, Field::TransferPath, cx));
     body = body.child(note(&format!("保存目录：{path}")));
+    body = body.child(relay_button("open-transfer", "打开保存文件夹", cx.theme().accent, cx.listener(|m, _, _, _| {
+        m.post_ext(crate::extensions::Request::TransferLocation { id: None });
+    })));
     body = body.child(note(&page));
     if auto_close {
         body = body.child(note("开启后，5 分钟没有活动会自动关闭接收服务。"));
@@ -196,14 +199,16 @@ fn render_transfer(model: &mut PanelModel, window: &mut Window, cx: &mut Context
     );
     body = body.child(field_row(model, Field::RelayKey, cx));
     body = body.child(note("密钥须为 64 位小写十六进制。按 Enter 写入系统密钥库，不写入数据库，界面不回显。便携数据目录会拒绝。"));
-    for (index, line) in messages.iter().enumerate() {
+    for (index, (file, line)) in messages.iter().enumerate() {
         body = body.child(
-            div()
+            h_flex().w_full().gap_1()
                 .id(SharedString::from(format!("xfer-msg-{index}")))
                 .text_size(px(11.))
                 .text_color(theme.muted_foreground)
-                .truncate()
-                .child(SharedString::from(line.clone())),
+                .child(div().flex_1().min_w_0().truncate().child(SharedString::from(line.clone())))
+                .when_some(*file, |row, id| row.child(relay_button("locate-file", "定位", theme.accent, cx.listener(move |m, _, _, _| {
+                    m.post_ext(crate::extensions::Request::TransferLocation { id: Some(id) });
+                })))),
         );
     }
     lane_shell(

@@ -743,11 +743,17 @@ impl Render for SettingsModel {
         }
         if self.section == Some(Section::DefaultApps) {
             root = root.child(section_title("默认打开程序"))
-                .child(div().text_size(px(12.)).child("条目使用系统默认程序打开。原自定义程序映射已保留，暂不调用。临时副本的编辑不会写回历史。"));
+                .child(note("条目使用系统默认程序打开。右键可定位允许打开的本地文件。原自定义程序映射保留，暂不调用。临时副本的编辑不会写回历史，请使用“编辑正文”保存修改。", cx));
         }
         if self.section == Some(Section::Data) {
             root = root.child(section_title("数据位置"))
                 .child(div().text_size(px(11.)).child(SharedString::from(self.data_dir.replace('\\', "\\\u{200b}"))))
+                .child(nav_card("open-data", "打开数据文件夹", "", cx.listener(|m, _, _, cx| {
+                    m.submit(Command::OpenFolder { exchange: false }, cx);
+                }), cx))
+                .child(nav_card("open-exchange", "打开 JSON 交换文件夹", "", cx.listener(|m, _, _, cx| {
+                    m.submit(Command::OpenFolder { exchange: true }, cx);
+                }), cx))
                 .child(section_title("备份与恢复"))
                 .child(div().text_size(px(12.)).child("填写完整备份文件路径。创建备份使用新文件名；恢复会在下次启动替换当前数据，先保留自己的备份。备份可能包含私人记录，请妥善保存。"))
                 .child(div().block_mouse_except_scroll().capture_any_mouse_down(cx.listener(|_, e: &gpui::MouseDownEvent, window, _| {

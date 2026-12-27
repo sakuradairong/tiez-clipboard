@@ -697,8 +697,14 @@ fn register_received(core: &Core, target: &Path, safe_name: &str, sender_id: &st
         }
     }
     if auto_open(core) {
-        if let Some(parent) = target.parent() {
-            let _ = std::process::Command::new("explorer").arg(parent).spawn();
+        if let (Some(parent), Ok(runtime), Some(guard)) = (target.parent(), tokio::runtime::Handle::try_current(),
+            super::shutdown::try_enter(super::shutdown::WriteKind::Transfer)) {
+            let core = core.clone();
+            let folder = parent.to_owned();
+            runtime.spawn_blocking(move || {
+                let _guard = guard;
+                let _ = core.open_local_folder(&folder, crate::win32::open_default);
+            });
         }
     }
 }
@@ -781,6 +787,17 @@ fn push_message(direction: &str, kind: &str, content: String, sender_id: &str, s
 
 fn messages() -> Vec<ChatMessage> {
     server().messages.lock().map(|g| g.clone()).unwrap_or_default()
+}
+
+pub(super) fn locate(core: &Core, id: Option<u64>) -> tiez_core::error::AppResult<()> {
+    let Some(id) = id else {
+        return core.open_local_folder(&transfer_dir(core), crate::win32::open_default);
+    };
+    let path = server().messages.lock().ok().and_then(|list| {
+        list.iter().find(|row| row.id == id && row.msg_type != "text")
+            .and_then(|row| row.file_path.clone())
+    }).ok_or_else(|| tiez_core::error::AppError::Validation("传输文件记录不存在或已过期。".into()))?;
+    core.reveal_transfer(Path::new(&path), crate::win32::reveal)
 }
 
 fn transfer_dir(core: &Core) -> PathBuf {

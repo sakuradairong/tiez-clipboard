@@ -2360,12 +2360,16 @@ impl PanelModel {
     }
 
     pub(crate) fn open_default_for(&mut self, target: ListTarget, cx: &mut Context<Self>) {
+        self.open_file_for(target, false, cx);
+    }
+
+    pub(crate) fn open_file_for(&mut self, target: ListTarget, reveal: bool, cx: &mut Context<Self>) {
         if !self.visible || self.desktop.quitting || self.desktop.open || self.pasting
             || self.pin_drag_source.is_some() || !self.target_is_current(target)
             || self.input.read(cx).value().as_ref() != self.query.as_str() { return; }
         self.hover_preview_ended(cx);
         let active = win32::panel_is_foreground(win32::HWND(self.shared.hwnd() as *mut _));
-        if self.ops_tx.send(OpRequest::OpenDefault { id: target.id, epoch: self.panel_epoch, active }).is_err() {
+        if self.ops_tx.send(OpRequest::OpenDefault { id: target.id, epoch: self.panel_epoch, active, reveal }).is_err() {
             self.status_hint = Some("打开失败，操作线程已停止。".into());
         }
         cx.notify();

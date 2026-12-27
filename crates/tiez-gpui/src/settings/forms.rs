@@ -8,6 +8,7 @@ pub(crate) enum Command {
     Preview(String, String),
     Preference(&'static str, String),
     Exchange(tiez_core::services::exchange::Action, String, String),
+    OpenFolder { exchange: bool },
 }
 
 // Configuration drafts may contain credentials. Don't derive Debug here.
@@ -22,6 +23,10 @@ impl Command {
         match self {
             Self::Hotkeys(draft) => crate::win32::hotkeys::save(core, draft),
             Self::Exchange(action, name, cursor) => tiez_core::services::exchange::execute(core, action, name, cursor),
+            Self::OpenFolder { exchange } => {
+                tiez_core::services::exchange::open_folder(core, exchange, crate::win32::open_default)?;
+                Ok("已打开目录。".into())
+            }
             Self::Preview(rules, sample) => {
                 tiez_core::services::clipboard::validate_rules(&rules, Some(&sample))
             }

@@ -116,6 +116,7 @@ pub enum Request {
     CloudNow,
     TransferToggle { enabled: bool, port: u16 },
     TransferIp { ip: String },
+    TransferLocation { id: Option<u64> },
     TransferSend { text: String },
     TransferShare { path: String },
     EmojiRefresh,
@@ -476,6 +477,10 @@ pub fn perform(
             transfer::set_display_ip(ip);
             reply.transfer = Some(transfer::snapshot(core));
         }
+        Request::TransferLocation { id } => {
+            reply.refresh_settings = false;
+            if let Err(error) = transfer::locate(core, id) { reply.hint = Some(format!("定位失败：{error}")); }
+        }
         Request::TransferSend { text } => {
             let _ = transfer::send_text(text);
             reply.transfer = Some(transfer::snapshot(core));
@@ -568,6 +573,7 @@ fn write_kind(request: &Request) -> shutdown::WriteKind {
         Request::Boot
         | Request::TransferToggle { .. }
         | Request::TransferIp { .. }
+        | Request::TransferLocation { .. }
         | Request::TransferSend { .. }
         | Request::TransferShare { .. } => shutdown::WriteKind::Transfer,
         Request::Save { key, .. } if key.starts_with("file_") => shutdown::WriteKind::Transfer,

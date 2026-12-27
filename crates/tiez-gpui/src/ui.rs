@@ -542,6 +542,12 @@ fn render_menu(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEleme
         menu = menu.child(menu_item("menu-open", "使用默认程序打开    Alt+D", theme.accent, cx.listener(move |m, _, _, cx| {
                 if m.take_menu_target(target) { m.open_default_for(target, cx); } cx.notify();
             })))
+            .when(model.entries.iter().any(|e| e.id == target.id && e.is_external && matches!(
+                e.content_type.as_str(), "file" | "folder" | "directory" | "video" | "image"
+            )), |menu| menu.child(menu_item("menu-reveal", "在文件夹中定位首个文件", theme.accent, cx.listener(move |m, _, _, cx| {
+                if m.take_menu_target(target) { m.open_file_for(target, true, cx); }
+                cx.notify();
+            }))))
             .child(menu_item("menu-copy", "复制到剪贴板", theme.accent, cx.listener(move |m, _, _, cx| m.copy_or_edit(target, false, cx))))
             .when(model.entries.iter().any(|e| e.id == target.id && matches!(e.content_type.as_str(), "text" | "code")), |menu| {
                 menu.child(menu_item("menu-edit", "编辑正文", theme.accent, cx.listener(move |m, _, _, cx| m.copy_or_edit(target, true, cx))))
