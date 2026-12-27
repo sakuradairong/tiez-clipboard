@@ -228,7 +228,7 @@ fn validate_preset_profile(value: &serde_json::Value) -> AppResult<()> {
     )
 }
 
-fn validate_appearance_value(key: &str, value: &str) -> AppResult<()> {
+pub(super) fn validate_appearance_value(key: &str, value: &str) -> AppResult<()> {
     match key {
         "app.theme" if validate_appearance_theme(value) => Ok(()),
         "app.color_mode" if matches!(value, "system" | "light" | "dark") => Ok(()),

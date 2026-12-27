@@ -558,6 +558,7 @@ impl SettingsModel {
     pub fn go_back(&mut self, cx: &mut Context<Self>) -> bool {
         if self.confirm_reset { self.confirm_reset = false; cx.notify(); return true; }
         if self.restore_candidate.take().is_some() { cx.notify(); return true; }
+        if self.form.import.take().is_some() { cx.notify(); return true; }
         if self.form.busy { return true; }
         if self.section.take().is_some() {
             self.form = forms::Draft::default();
@@ -768,7 +769,7 @@ impl Render for SettingsModel {
                     let path = m.backup_input.read(cx).value().trim().to_string(); m.post_backup(path, BackupAction::Inspect, cx);
                 }), cx));
             }
-            root = root.child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).child("数据目录迁移、JSON 导入导出和旧版完整数据工具尚未迁移。"));
+            root = root.child(self.exchange(window, cx));
         }
         if self.section == Some(Section::Advanced) {
             root = root.child(section_title("高级设置"))

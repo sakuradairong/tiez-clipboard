@@ -7,6 +7,52 @@ const KINDS: &str = "app.privacy_protection_kinds";
 const LIMIT: &str = "app.persistent_limit";
 
 impl SettingsModel {
+    pub(super) fn exchange(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use tiez_core::services::exchange::Action;
+        let mut group = v_flex().flex_none().w_full().gap_2()
+            .child(section_title("本地 JSON 交换"))
+            .child(note("仅使用上方数据目录的 exchange 子目录。文件是明文，请妥善保管。每页至多 512 条公开文本、代码或链接（4 MiB）。偏好仅含界面和常用操作（32 KiB），不含凭据、背景文件、同步或隐私配置。", cx));
+        if let Some((action, name)) = self.form.import.clone() {
+            let warning = match action {
+                Action::ImportHistory => "将添加为普通历史，启用云同步时记录也会参与同步。不会替换同类重复条目。",
+                _ => "将覆盖文件中指定的界面和操作偏好，其余配置保持不变。",
+            };
+            group = group.child(note(format!("准备从 exchange/{name} 导入。{warning}"), cx))
+                .child(nav_card("cancel-import", "取消", "", cx.listener(|m, _, _, cx| {
+                    m.form.import = None;
+                    cx.notify();
+                }), cx))
+                .child(nav_card("confirm-import", "确认导入", "", cx.listener(move |m, _, _, cx| {
+                    m.form.import = None;
+                    m.submit(Command::Exchange(action, name.clone(), String::new()), cx);
+                }), cx));
+        } else {
+            group = group.child(self.field("json", "文件名，如 history-1.json（导出不会覆盖）", String::new(), false, window, cx))
+                .child(self.field("before", "历史导出起点（首页留空）", String::new(), false, window, cx));
+            for (id, label, action) in [
+                ("export-history", "导出公开历史", Action::ExportHistory),
+                ("import-history", "导入公开历史", Action::ImportHistory),
+                ("export-settings", "导出偏好", Action::ExportSettings),
+                ("import-settings", "导入偏好", Action::ImportSettings),
+            ] {
+                group = group.child(nav_card(id, label, "", cx.listener(move |m, _, _, cx| {
+                    if m.form.busy { return; }
+                    let name = m.value("json", cx).trim().to_owned();
+                    if name.is_empty() || name.len() > 69 {
+                        m.hint = Some("请填写有效文件名。".into());
+                    } else if matches!(action, Action::ImportHistory | Action::ImportSettings) {
+                        m.form.import = Some((action, name));
+                        m.hint = None;
+                    } else {
+                        m.submit(Command::Exchange(action, name, m.value("before", cx)), cx);
+                    }
+                    cx.notify();
+                }), cx));
+            }
+        }
+        group.when_some(self.hint.clone(), |group, hint| group.child(note(hint, cx))).into_any_element()
+    }
+
     pub(super) fn clipboard_options(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let mut group = v_flex().flex_none().w_full().gap_2()
             .child(section_title("容量与粘贴"))

@@ -7,6 +7,7 @@ pub(crate) enum Command {
     Hotkeys(HashMap<String, String>),
     Preview(String, String),
     Preference(&'static str, String),
+    Exchange(tiez_core::services::exchange::Action, String, String),
 }
 
 // Configuration drafts may contain credentials. Don't derive Debug here.
@@ -20,6 +21,7 @@ impl Command {
     pub(crate) fn execute(self, core: &tiez_core::Core) -> AppResult<String> {
         match self {
             Self::Hotkeys(draft) => crate::win32::hotkeys::save(core, draft),
+            Self::Exchange(action, name, cursor) => tiez_core::services::exchange::execute(core, action, name, cursor),
             Self::Preview(rules, sample) => {
                 tiez_core::services::clipboard::validate_rules(&rules, Some(&sample))
             }
@@ -35,6 +37,7 @@ impl Command {
 pub(super) struct Draft {
     pub fields: HashMap<&'static str, Entity<InputState>>,
     pub areas: HashMap<&'static str, Entity<TextareaState>>,
+    pub import: Option<(tiez_core::services::exchange::Action, String)>,
     pub busy: bool,
 }
 

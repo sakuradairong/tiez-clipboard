@@ -331,6 +331,7 @@ pub fn create_backup(
     for protected in [
         data_dir.join(DATABASE_NAME),
         data_dir.join(crate::infrastructure::repository::search_index::DIRECTORY),
+        data_dir.join("exchange"),
         data_dir.join("attachments"),
         data_dir.join("emoji_favorites"),
     ] {
