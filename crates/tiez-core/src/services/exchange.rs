@@ -11,14 +11,10 @@ use crate::{managed_file, Core, Event};
 use rusqlite::params;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
-use std::fs::{self, File, OpenOptions};
+use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::os::windows::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use windows::Win32::Storage::FileSystem::{
-    FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, FILE_SHARE_WRITE,
-};
 use super::clipboard;
 
 const HISTORY_LIMIT: usize = 512;
@@ -37,6 +33,26 @@ pub struct AssistantText {
 
 impl std::fmt::Debug for AssistantText {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("AssistantText") }
+}
+
+/// Match the drive-qualified process paths recorded by the Windows tracker.
+/// This is provenance from the capture, never an instruction to open the path.
+fn local_process(entry: &ClipboardEntry) -> bool {
+    use std::path::{Component, Prefix};
+    let Some(raw) = entry.source_app_path.as_deref() else { return false; };
+    let path = Path::new(raw);
+    let name = entry.source_app.as_str();
+    raw.len() <= 4096 && name.len() <= 1024 && name.trim() == name
+        && !name.eq_ignore_ascii_case("unknown.exe")
+        && !managed_file::ambiguous_component(path)
+        && matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+        && path.is_absolute() && !raw[2..].contains([':', '/', '*', '?', '"', '<', '>', '|'])
+        && !path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir))
+        && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
+        && database::is_text_type(&entry.content_type)
+        && crate::domain::models::sync_html_matches(&entry.content_type, entry.html_content.as_deref())
+        && export_origin(name, Some(raw), &entry.content_type, entry.is_external, &entry.content,
+                         &entry.preview, entry.html_content.as_deref()) == ExportOrigin::Local
 }
 
 impl AssistantText {
@@ -69,9 +85,7 @@ impl AssistantText {
                 }, Some(r.get(8)?)))
             }).map_err(|_| denied())?
         };
-        if !database::is_text_type(&row.content_type) || row.is_external || row.content.chars().nth(10000).is_some()
-            || export_origin(&row.source_app, row.source_app_path.as_deref(), &row.content_type,
-                row.is_external, &row.content, &row.preview, row.html_content.as_deref()) != ExportOrigin::Local
+        if !local_process(&row) || row.content.chars().nth(10000).is_some()
             || !policy.allows(&row.content)
             || [&row.preview[..], row.html_content.as_deref().unwrap_or_default()].into_iter()
                 .any(|v| !v.is_empty() && !policy.allows(v))
@@ -212,6 +226,7 @@ fn import_theme(core: &Core, folder: &Folder, name: &str) -> AppResult<String> {
 // operation. A root or leaf junction must never redirect the staged rename.
 struct Folder {
     path: PathBuf,
+    _root: File,
     _lease: File,
 }
 
@@ -219,6 +234,7 @@ impl Folder {
     fn open(core: &Core) -> AppResult<Self> {
         let data = core.data_dir.0.lock().map_err(|_| changed())?.clone();
         let root = managed_file::directory(&data).map_err(io)?;
+        let keep_root = managed_file::lease_directory(&root).map_err(io)?;
         let path = root.join("exchange");
         match fs::create_dir(&path) {
             Ok(()) => (),
@@ -226,13 +242,8 @@ impl Folder {
             Err(e) => return Err(io(e)),
         }
         if managed_file::directory(&path).map_err(io)? != path { return Err(invalid()); }
-        let lease = OpenOptions::new().read(true)
-            .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
-            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
-            .open(&path).map_err(io)?;
-        if managed_file::is_reparse(&lease.metadata().map_err(io)?)
-            || managed_file::opened_path(&lease).map_err(io)? != path { return Err(invalid()); }
-        Ok(Self { path, _lease: lease })
+        let lease = managed_file::lease_directory(&path).map_err(io)?;
+        Ok(Self { path, _root: keep_root, _lease: lease })
     }
 
     fn read(&self, name: &str, max: usize) -> AppResult<Vec<u8>> {
@@ -278,15 +289,21 @@ impl DisclosurePolicy {
             // after a failed read. Require the original settings here.
             let conn = core.db.conn.lock().map_err(|_| changed())?;
             let read = |key| SqliteSettingsRepository::get_raw(&conn, key)?.ok_or_else(changed);
+            if !matches!(read("app.privacy_protection")?.as_str(), "true" | "false") { return Err(changed()); }
             let kinds = read("app.privacy_protection_kinds")?;
             let rules = read("app.privacy_protection_custom_rules")?;
             (core.settings.capture_notice_generation.load(Ordering::Acquire), kinds, rules)
         };
-        if rules.len() > 65536 || kinds.len() > 1024 { return Err(changed()); }
-        let mut kinds = kinds.split(',').map(str::trim).map(String::from).collect::<Vec<_>>();
-        kinds.extend(["phone", "idcard", "email", "secret"].map(String::from));
+        if rules.len() > 16384 || kinds.len() > 1024 { return Err(changed()); }
+        let mut kinds = kinds.split(',').map(str::trim).filter(|k| !k.is_empty()).map(String::from).collect::<Vec<_>>();
+        if kinds.len() > 6 || kinds.iter().any(|k| !matches!(k.as_str(),
+            "phone" | "idcard" | "email" | "secret" | "password" | "url"))
+        {
+            return Err(changed());
+        }
+        kinds.extend(["phone", "idcard", "email", "secret", "password"].map(String::from));
         let rules = rules.lines().map(str::trim).filter(|s| !s.is_empty()).collect::<Vec<_>>();
-        if rules.len() > 64 { return Err(changed()); }
+        if rules.len() > 32 || rules.iter().any(|p| p.len() > 512) { return Err(changed()); }
         let custom = rules.iter().map(|raw| regex::RegexBuilder::new(raw)
             .size_limit(512 * 1024).build().map_err(|_| changed())).collect::<AppResult<_>>()?;
         Ok(Self { generation, kinds, custom })

@@ -1,6 +1,7 @@
 use crate::app_state::AppDataDir;
 use crate::database::DbState;
 use crate::error::{AppError, AppResult};
+use crate::managed_file;
 use rusqlite::Connection;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -68,8 +69,19 @@ fn normalize_archive_path(path: &Path) -> String {
         .join("/")
 }
 
+// The allowlist must also hold after name resolution. A junction below
+// attachments, or a hard link to the active search cache, is not an asset.
+fn backup_source(path: &Path) -> AppResult<File> {
+    let parent = path.parent().ok_or_else(|| AppError::Validation("无效的备份来源。".into()))?;
+    let file = managed_file::open_image_source(parent, path)
+        .map_err(|err| io_error("无法安全读取备份来源", err))?;
+    managed_file::require_single_link(&file)
+        .map_err(|_| AppError::Validation("备份来源包含多重链接，已停止备份。".into()))?;
+    Ok(file)
+}
+
 fn hash_file(path: &Path) -> AppResult<(u64, String)> {
-    let mut file = File::open(path).map_err(|err| io_error("无法读取备份文件", err))?;
+    let mut file = backup_source(path)?;
     let mut hasher = Sha256::new();
     let mut size = 0_u64;
     let mut buffer = [0_u8; 64 * 1024];
@@ -92,19 +104,26 @@ fn collect_directory_files(
     output: &mut Vec<(PathBuf, String)>,
 ) -> AppResult<()> {
     let directory = root.join(relative);
-    if !directory.is_dir() {
-        return Ok(());
+    match fs::symlink_metadata(&directory) {
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Ok(m) if m.is_dir() && !managed_file::is_reparse(&m) => {}
+        _ => return Err(AppError::Validation("备份来源目录无法确认，已停止备份。".into())),
     }
+    let directory = managed_file::directory(&directory).map_err(|err| io_error("无法核对备份来源目录", err))?;
     for entry in fs::read_dir(&directory).map_err(|err| io_error("无法读取数据目录", err))?
     {
         let entry = entry.map_err(|err| io_error("无法读取数据目录项", err))?;
         let relative_path = relative.join(entry.file_name());
-        let file_type = entry
-            .file_type()
-            .map_err(|err| io_error("无法读取数据文件类型", err))?;
-        if file_type.is_dir() {
+        let metadata = fs::symlink_metadata(entry.path()).map_err(|err| io_error("无法读取数据文件类型", err))?;
+        if managed_file::is_reparse(&metadata) {
+            return Err(AppError::Validation("备份来源包含重定向，请先核对附件或收藏目录。".into()));
+        }
+        if metadata.is_dir() {
+            if entry.file_name().eq_ignore_ascii_case(crate::infrastructure::repository::search_index::DIRECTORY) {
+                return Err(AppError::Validation("备份来源中嵌套了搜索缓存目录，请检查数据目录。".into()));
+            }
             collect_directory_files(root, &relative_path, output)?;
-        } else if file_type.is_file() {
+        } else if metadata.is_file() {
             output.push((entry.path(), normalize_archive_path(&relative_path)));
         }
     }
@@ -391,7 +410,7 @@ pub fn create_backup(
     for (source, archive_path) in &sources {
         zip.start_file(archive_path, options)
             .map_err(|err| io_error("无法写入备份条目", err))?;
-        let mut reader = File::open(source).map_err(|err| io_error("无法读取待备份文件", err))?;
+        let mut reader = backup_source(source)?;
         std::io::copy(&mut reader, &mut zip).map_err(|err| io_error("无法写入备份内容", err))?;
     }
     zip.start_file(MANIFEST_NAME, options)
