@@ -1,9 +1,12 @@
 use super::*;
+use gpui_component::input::{Textarea, TextareaState};
 use tiez_core::error::AppResult;
 
 #[derive(Clone)]
 pub(crate) enum Command {
     Hotkeys(HashMap<String, String>),
+    Preview(String, String),
+    Preference(&'static str, String),
 }
 
 // Configuration drafts may contain credentials. Don't derive Debug here.
@@ -17,6 +20,13 @@ impl Command {
     pub(crate) fn execute(self, core: &tiez_core::Core) -> AppResult<String> {
         match self {
             Self::Hotkeys(draft) => crate::win32::hotkeys::save(core, draft),
+            Self::Preview(rules, sample) => {
+                tiez_core::services::clipboard::validate_rules(&rules, Some(&sample))
+            }
+            Self::Preference(key, value) => {
+                core.save_setting(key.to_owned(), value)?;
+                Ok("设置已保存。".into())
+            }
         }
     }
 }
@@ -24,6 +34,7 @@ impl Command {
 #[derive(Default)]
 pub(super) struct Draft {
     pub fields: HashMap<&'static str, Entity<InputState>>,
+    pub areas: HashMap<&'static str, Entity<TextareaState>>,
     pub busy: bool,
 }
 
@@ -48,8 +59,29 @@ impl SettingsModel {
             .into_any_element()
     }
 
+    pub(super) fn area(
+        &mut self, key: &'static str, label: &'static str, default: String,
+        height: f32, window: &mut Window, cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let area = self.form.areas.entry(key).or_insert_with(|| {
+            cx.new(|cx| TextareaState::new(window, cx).default_value(default))
+        });
+        v_flex().flex_none().w_full().gap_1()
+            .child(note(label, cx))
+            .child(input_frame(cx).child(Textarea::new(area).h(px(height)).small().disabled(self.form.busy)))
+            .into_any_element()
+    }
+
+    pub(super) fn save_field(&self, key: &'static str, label: &'static str, cx: &Context<Self>) -> AnyElement {
+        nav_card(key, label, "", cx.listener(move |m, _, _, cx| {
+            m.submit(Command::Preference(key, m.value(key, cx)), cx);
+        }), cx)
+    }
+
     pub(super) fn value(&self, key: &str, cx: &gpui::App) -> String {
-        self.form.fields.get(key).map(|f| f.read(cx).value().to_string()).unwrap_or_default()
+        self.form.fields.get(key).map(|f| f.read(cx).value().to_string())
+            .or_else(|| self.form.areas.get(key).map(|f| f.read(cx).value().to_string()))
+            .unwrap_or_default()
     }
 
     pub(super) fn hotkeys(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

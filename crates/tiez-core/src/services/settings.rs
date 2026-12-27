@@ -35,6 +35,14 @@ pub fn save_setting(
         ));
     }
     match key.as_str() {
+        "app.persistent_limit" => {
+            let limit = value.trim().parse::<u32>().ok().filter(|n| (1..=10_000_000).contains(n))
+                .ok_or_else(|| AppError::Validation("留存上限应为 1 到 10000000 的整数。".into()))?;
+            value = limit.to_string();
+        }
+        "app.paste_method" if !matches!(value.as_str(), "shift_insert" | "ctrl_v" | "game_mode") => {
+            return Err(AppError::Validation("不支持该粘贴方式。".into()));
+        }
         "app.arrow_key_selection" => {
             settings_state
                 .arrow_key_selection
@@ -432,6 +440,10 @@ pub fn set_privacy_protection_kinds(
     db_state: &DbState,
     kinds: Vec<String>,
 ) -> AppResult<()> {
+    if kinds.len() > 6 || kinds.iter().any(|kind| !matches!(kind.as_str(),
+        "phone" | "idcard" | "email" | "secret" | "password" | "url")) {
+        return Err(AppError::Validation("隐私识别类型无效，已保留原配置。".into()));
+    }
     let serialized = kinds.join(",");
     save_capture_policy(state, db_state, "app.privacy_protection_kinds", &serialized, || {
         *state.privacy_protection_kinds.lock().unwrap() = kinds;
@@ -448,7 +460,9 @@ pub fn set_privacy_protection_custom_rules(
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>();
-    if list.iter().any(|pattern| regex::Regex::new(pattern).is_err()) {
+    if rules.len() > 16384 || list.len() > 32 || list.iter().any(|pattern| {
+        pattern.len() > 512 || regex::RegexBuilder::new(pattern).size_limit(512 * 1024).build().is_err()
+    }) {
         return Err(AppError::Validation("隐私规则包含无效正则，已保留上一次设置。".into()));
     }
     let serialized = rules.clone();
@@ -462,6 +476,7 @@ pub fn set_cleanup_rules(
     db_state: &DbState,
     rules: String,
 ) -> AppResult<()> {
+    super::clipboard::validate_rules(&rules, None)?;
     let serialized = rules.clone();
     save_capture_policy(state, db_state, "app.cleanup_rules", &serialized, || {
         *state.cleanup_rules.lock().unwrap() = rules;
@@ -473,6 +488,27 @@ pub fn set_app_cleanup_policies(
     db_state: &DbState,
     policies: String,
 ) -> AppResult<()> {
+    let invalid = || AppError::Validation("应用策略格式无效或超出限制，已保留原配置。".into());
+    if policies.len() > 256 * 1024 { return Err(invalid()); }
+    let parsed: Vec<super::clipboard::AppCleanupPolicy> =
+        serde_json::from_str(&policies).map_err(|_| invalid())?;
+    if parsed.len() > 128 { return Err(invalid()); }
+    for policy in parsed {
+        if (policy.app_name.trim().is_empty() && policy.app_path.trim().is_empty())
+            || !matches!(policy.action.as_str(), "clean" | "ignore")
+            || policy.content_types.len() > 16 || policy.content_types.iter().any(|kind| !matches!(
+                kind.as_str(), "text" | "code" | "url" | "rich_text" | "image" | "file" | "video"
+            )) { return Err(invalid()); }
+        for name in [&policy.app_name, &policy.app_path] {
+            if name.len() > 1024 || name.chars().any(char::is_control) { return Err(invalid()); }
+            if let Some(pattern) = name.strip_prefix('/').and_then(|s| s.strip_suffix('/')) {
+                if pattern.is_empty() || regex::RegexBuilder::new(pattern).size_limit(512 * 1024).build().is_err() {
+                    return Err(invalid());
+                }
+            }
+        }
+        super::clipboard::validate_rules(&policy.cleanup_rules, None)?;
+    }
     let serialized = policies.clone();
     save_capture_policy(state, db_state, "app.app_cleanup_policies", &serialized, || {
         *state.app_cleanup_policies.lock().unwrap() = policies;

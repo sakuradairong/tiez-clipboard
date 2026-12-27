@@ -1969,11 +1969,66 @@ pub fn parse_cleanup_rules(raw_rules: &str) -> Vec<(Regex, String)> {
 }
 
 pub fn apply_cleanup_rules(text: &str, rules: &[(Regex, String)]) -> String {
-    rules
-        .iter()
-        .fold(text.to_string(), |acc, (regex, replacement)| {
-            regex.replace_all(&acc, replacement.as_str()).into_owned()
-        })
+    // Empty means "do not capture". Never fall back to the uncleaned input
+    // after crossing the expansion budget.
+    bounded_cleanup(text, rules, 8 * 1024 * 1024).unwrap_or_default()
+}
+
+fn bounded_cleanup(text: &str, rules: &[(Regex, String)], limit: usize) -> Option<String> {
+    if text.len() > limit { return None; }
+    let mut input = text.to_owned();
+    for (pattern, replacement) in rules {
+        let mut result = String::new();
+        let mut offset = 0;
+        let references = replacement.matches('$').count();
+        for (n, captures) in pattern.captures_iter(&input).enumerate() {
+            if replacement == "__IGNORE_CAPTURE__" { return Some(replacement.clone()); }
+            let matched = captures.get(0)?;
+            let rest = &input[offset..matched.start()];
+            if n >= 65536 || result.len().saturating_add(rest.len())
+                .saturating_add(replacement.len())
+                .saturating_add(references.saturating_mul(matched.len())) > limit
+            { return None; }
+            result.push_str(rest);
+            captures.expand(replacement, &mut result);
+            offset = matched.end();
+        }
+        if result.len().saturating_add(input.len() - offset) > limit { return None; }
+        result.push_str(&input[offset..]);
+        input = result;
+    }
+    Some(input)
+}
+
+pub fn validate_rules(raw: &str, sample: Option<&str>) -> crate::error::AppResult<String> {
+    use crate::error::AppError;
+    let invalid = |msg: &str| AppError::Validation(msg.into());
+    if raw.len() > 32768 || raw.contains('\0') || raw.lines().count() > 256 {
+        return Err(invalid("清洗配置限 32 KiB、256 行，不能含空字符。"));
+    }
+    let mut count = 0;
+    for (index, line) in raw.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') { continue; }
+        count += 1;
+        let valid = line.split_once("=>").is_some_and(|(pattern, replace)| {
+            let pattern = pattern.trim();
+            !pattern.is_empty() && pattern.len() <= 512 && replace.len() <= 1024
+                && regex::RegexBuilder::new(pattern).size_limit(512 * 1024).build().is_ok()
+        });
+        if !valid || count > 64 {
+            return Err(invalid(&format!("第 {} 行规则无效。每行使用 正则 => 替换内容，最多 64 条。", index + 1)));
+        }
+    }
+    let Some(sample) = sample else { return Ok(format!("已保存 {count} 条规则。")); };
+    if sample.len() > 8192 { return Err(invalid("预览样本限 8 KiB。")); }
+    let output = bounded_cleanup(&sample.replace("\r\n", "\n").replace('\r', "\n"),
+        &parse_cleanup_rules(raw), 32768).ok_or_else(|| invalid("替换结果过大，已停止预览。"))?;
+    if output.trim().is_empty() || output == "__IGNORE_CAPTURE__" {
+        return Ok("当前规则会忽略此样本。".into());
+    }
+    Ok(format!("规则预览（未保存）\n{}{}", output.chars().take(512).collect::<String>(),
+        if output.chars().nth(512).is_some() { "…" } else { "" }))
 }
 
 #[derive(Debug, Clone, Deserialize)]

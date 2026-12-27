@@ -117,7 +117,7 @@ pub enum OpReply {
     Injected { kind: &'static str, error: Option<String> },
     PasteDone { result: Result<String, String> },
     TagManaged { token: u64, session_conflict: bool, error: Option<String> },
-    Configured { result: Result<String, String> },
+    Configured { result: Result<String, String>, settings: Option<HashMap<String, String>> },
     PreferencesReset { error: Option<String> },
     BackupDone { action: BackupAction, result: Result<tiez_core::services::backup::BackupInfo, String> },
     Ext(crate::extensions::Reply),
@@ -208,6 +208,7 @@ fn handle(
     match req {
         OpRequest::Configure(command) => OpReply::Configured {
             result: command.execute(core).map_err(|e| e.to_string()),
+            settings: tiez_core::services::settings::get_settings(&core.db).ok(),
         },
         OpRequest::PasteShortcut { action, destination } => {
             use crate::win32::hotkeys::Action;

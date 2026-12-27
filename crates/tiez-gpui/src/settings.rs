@@ -7,6 +7,7 @@
 //! moves or activates another HWND; writes retain the existing ops bridge.
 
 mod forms;
+mod advanced;
 pub(crate) use forms::Command;
 use forms::note;
 use std::collections::HashMap;
@@ -234,6 +235,9 @@ impl SettingsModel {
             .chain(self.form.fields.values()).any(|input| {
             let input = input.read(cx);
             input.focus_handle(cx).is_focused(window) && input.is_composing()
+        }) || self.form.areas.values().any(|area| {
+            let area = area.read(cx);
+            area.focus_handle(cx).is_focused(window) && area.is_composing()
         })
     }
 
@@ -297,7 +301,7 @@ impl SettingsModel {
     /// Persist one value. Optimistic: `vals` updates now, the core confirms
     /// via `SettingsChanged` → panel `GetSettings` → forwarded snapshot.
     pub fn set_key(&mut self, key: &str, value: String, cx: &mut Context<Self>) {
-        if self.reset_pending || !self.writes_enabled.load(Ordering::SeqCst) { return; }
+        if self.form.busy || self.reset_pending || !self.writes_enabled.load(Ordering::SeqCst) { return; }
         if self.vals.get(key).is_some_and(|v| v == &value) {
             return;
         }
@@ -499,10 +503,10 @@ impl SettingsModel {
 
     pub fn on_op_reply(&mut self, reply: &OpReply, cx: &mut Context<Self>) {
         match reply {
-            OpReply::Configured { result } => {
+            OpReply::Configured { result, settings } => {
+                if let Some(values) = settings { self.vals = values.clone(); }
                 self.form.busy = false;
                 self.hint = Some(match result { Ok(message) | Err(message) => message.clone() });
-                let _ = self.ops_tx.send(OpRequest::GetSettings);
                 cx.notify();
             }
             OpReply::PreferencesReset { error } => {
@@ -529,9 +533,7 @@ impl SettingsModel {
             }
             OpReply::SettingSaved { key, value, error } => {
                 if let Some(e) = error {
-                    log::warn!("save setting {key} failed: {e}");
-                    // Optimistic write stays visible but flagged; the next
-                    // Settings snapshot restores the persisted truth.
+                    let _ = self.ops_tx.send(OpRequest::GetSettings);
                     self.hint = Some(format!("保存设置失败（保留原值待刷新）: {e}"));
                 } else {
                     self.vals.insert(key.clone(), value.clone());
@@ -617,7 +619,7 @@ impl Render for SettingsModel {
             for (id, title, detail, section) in [
                 ("nav-apps", "默认打开程序", "", Section::DefaultApps),
                 ("nav-data", "数据管理", "", Section::Data),
-                ("nav-advanced", "高级设置", "应用策略、技术信息记录、正则替换清洗的迁移情况", Section::Advanced),
+                ("nav-advanced", "高级设置", "应用策略、隐私规则、正则清洗与预览", Section::Advanced),
             ] {
                 root = root.child(nav_card(id, title, detail, cx.listener(move |m, _, _, cx| { m.section = Some(section); m.hint = None; cx.notify(); }), cx));
             }
@@ -723,6 +725,9 @@ impl Render for SettingsModel {
                 let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenDesktopSettings));
             }), cx));
         }
+        if self.section == Some(Section::Clipboard) {
+            root = root.child(self.clipboard_options(window, cx));
+        }
         if self.section == Some(Section::Mqtt) {
             root = root.child(section_title("验证码同步（MQTT）"))
                 .child(div().text_size(px(12.)).child("此 GPUI 版本尚未迁移 MQTT 连接、订阅和验证码通知。原连接配置已保留；这里不提供无法生效的开关。"));
@@ -768,7 +773,7 @@ impl Render for SettingsModel {
         if self.section == Some(Section::Advanced) {
             root = root.child(section_title("高级设置"))
                 .child(self.render_toggle_row("app.privacy_protection", "采集时保护敏感内容，超出检查范围的文本仅保留在本次会话", self.val_bool("app.privacy_protection"), cx))
-                .child(div().text_size(px(12.)).child("沿用 Core 已有隐私采集规则；不会改写已保存的历史。应用独立策略、技术信息记录、自定义正则清洗编辑器尚未迁移，原设置保留。"))
+                .child(self.advanced(window, cx))
                 .child(self.render_toggle_row("app.emoji_panel_enabled", "启用表情与收藏", self.val_bool("app.emoji_panel_enabled"), cx))
                 .when(self.val_bool("app.emoji_panel_enabled"), |root| root.child(self.lane_card("advanced-emoji", "表情与收藏", crate::extensions::Lane::Emoji, cx)))
                 .child(nav_card("advanced-desktop", "桌面与更新", "", cx.listener(|m, _, _, _| { let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenDesktopSettings)); }), cx))

@@ -1,0 +1,91 @@
+use super::*;
+
+const RULES: &str = "app.cleanup_rules";
+const POLICIES: &str = "app.app_cleanup_policies";
+const CUSTOM: &str = "app.privacy_protection_custom_rules";
+const KINDS: &str = "app.privacy_protection_kinds";
+const LIMIT: &str = "app.persistent_limit";
+
+impl SettingsModel {
+    pub(super) fn clipboard_options(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let mut group = v_flex().flex_none().w_full().gap_2()
+            .child(section_title("容量与粘贴"))
+            .child(self.field(LIMIT, "保留的普通历史条数", self.val(LIMIT), false, window, cx))
+            .child(note("降低上限或启用限制后，下次保存时可能永久删除最旧的普通条目。请先备份。", cx))
+            .child(self.save_field(LIMIT, "保存留存上限", cx))
+            .child(self.render_toggle_row("app.persistent_limit_enabled", "限制普通历史数量", self.val_bool("app.persistent_limit_enabled"), cx));
+        let method = self.val("app.paste_method");
+        for (key, title) in [("shift_insert", "Shift + Insert"), ("ctrl_v", "Ctrl + V"), ("game_mode", "游戏模式")] {
+            let selected = method == key || (method.is_empty() && key == "shift_insert");
+            group = group.child(nav_card(key, title, if selected { "当前粘贴方式" } else { "" },
+                cx.listener(move |m, _, _, cx| m.set_key("app.paste_method", key.into(), cx)), cx));
+        }
+        group.into_any_element()
+    }
+
+    pub(super) fn advanced(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        let mut root = v_flex().flex_none().w_full().gap_2()
+            .child(note("隐私检查在清洗前后各执行一次。规则影响后续采集和公开搜索资格，不会改写旧条目标签。", cx))
+            .child(section_title("敏感信息识别"));
+        for (key, name) in [("phone", "电话"), ("idcard", "身份证"), ("email", "电子邮箱"),
+            ("secret", "令牌与密钥"), ("password", "密码"), ("url", "链接")] {
+            let on = self.val(KINDS).split(',').any(|v| v.trim() == key);
+            root = root.child(h_flex().id(key).w_full().flex_none().p_2().rounded_md()
+                .bg(cx.theme().secondary).justify_between().cursor_pointer().block_mouse_except_scroll()
+                .child(name).child(if on { "已选 ✓" } else { "未选" })
+                .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |m, _, _, cx| {
+                    if m.form.busy { return; }
+                    let raw = m.val(KINDS);
+                    let mut list = raw.split(',').map(str::trim).filter(|s| !s.is_empty() && *s != key).collect::<Vec<_>>();
+                    if !on { list.push(key); }
+                    m.submit(Command::Preference(KINDS, list.join(",")), cx);
+                })));
+        }
+        let policies = self.val(POLICIES);
+        root.child(self.area(CUSTOM, "额外隐私正则，每行一条", self.val(CUSTOM), 84., window, cx))
+            .child(self.save_field(CUSTOM, "保存隐私正则", cx))
+            .child(section_title("正则清洗"))
+            .child(note("每行一条，格式为 正则 => 替换内容。支持 $1 捕获组，# 开头为注释。替换为 __IGNORE_CAPTURE__ 会忽略整条。删除对应行即可移除规则。", cx))
+            .child(self.area(RULES, "全局规则", self.val(RULES), 120., window, cx))
+            .child(self.area("sample", "预览样本，仅在本机处理，不会保存", String::new(), 80., window, cx))
+            .child(nav_card("preview-rules", "预览全局清洗结果", "", cx.listener(|m, _, _, cx| {
+                m.submit(Command::Preview(m.value(RULES, cx), m.value("sample", cx)), cx);
+            }), cx))
+            .child(self.save_field(RULES, "保存全局规则", cx))
+            .child(section_title("按来源应用处理"))
+            .child(note("输入程序名，例如 editor.exe。可追加忽略策略，或复制上方全局规则草稿作为该程序的独立规则。可直接编辑下方列表，删除对应对象即移除。", cx))
+            .child(self.field("process", "应用名或 /正则/", String::new(), false, window, cx))
+            .child(nav_card("ignore-process", "添加忽略策略", "", cx.listener(|m, _, w, cx| m.add_policy(true, w, cx)), cx))
+            .child(nav_card("clean-process", "添加独立清洗策略", "", cx.listener(|m, _, w, cx| m.add_policy(false, w, cx)), cx))
+            .child(self.area(POLICIES, "应用策略列表（JSON）", if policies.trim().is_empty() { "[]".into() } else { policies }, 162., window, cx))
+            .child(self.save_field(POLICIES, "保存应用策略", cx))
+            .when_some(self.hint.clone(), |root, hint| root.child(note(hint, cx)))
+            .into_any_element()
+    }
+
+    fn add_policy(&mut self, ignore: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.form.busy { return; }
+        let app = self.value("process", cx);
+        let rules = if ignore { String::new() } else { self.value(RULES, cx) };
+        let raw = self.value(POLICIES, cx);
+        self.hint = Some(if raw.len() > 262144 || rules.len() > 32768 || app.len() > 1024 {
+            "应用名称、规则或应用列表过大，已停止追加。".into()
+        } else if app.trim().is_empty() || (!ignore && rules.trim().is_empty()) {
+            "请先填写应用名，清洗策略还需填写规则。".into()
+        } else if let Ok(mut list) = serde_json::from_str::<Vec<serde_json::Value>>(&raw) {
+            list.push(serde_json::json!({
+                "id": format!("local-{}", std::time::UNIX_EPOCH.elapsed().unwrap_or_default().as_nanos()),
+                "enabled": true, "appName": app.trim(), "appPath": "",
+                "action": if ignore { "ignore" } else { "clean" },
+                "contentTypes": ["text", "code", "url", "rich_text", "image", "file", "video"],
+                "cleanupRules": rules,
+            }));
+            let value = serde_json::to_string_pretty(&list).unwrap_or(raw);
+            if list.len() <= 128 && value.len() <= 262144 {
+                self.form.areas[POLICIES].update(cx, |a, cx| a.set_value(value, window, cx));
+                "已加入草稿，请确认并保存应用策略。".into()
+            } else { "策略超过 128 条或 256 KiB。".into() }
+        } else { "请先修正策略列表格式。".into() });
+        cx.notify();
+    }
+}
