@@ -74,8 +74,8 @@ pub enum OpRequest {
     Ext(crate::extensions::Request),
 }
 
-#[derive(Debug, Clone, Copy)]
-pub enum BackupAction { Create, Inspect, Restore }
+#[derive(Debug, Clone)]
+pub enum BackupAction { Create, Inspect, Restore(tiez_core::services::backup::BackupInfo) }
 
 #[derive(Debug)]
 pub enum OpReply {
@@ -283,11 +283,10 @@ fn handle(
         }
         OpRequest::Backup { path, action } => {
             use tiez_core::services::backup;
-            let result = match action {
-                BackupAction::Create if std::path::Path::new(&path).exists() => Err("目标已存在，请使用新的文件名，避免覆盖原备份".into()),
+            let result = match &action {
                 BackupAction::Create => backup::create_backup(&core.db, &core.data_dir, path, env!("CARGO_PKG_VERSION")).map_err(|e| e.to_string()),
                 BackupAction::Inspect => backup::inspect_backup(path).map_err(|e| e.to_string()),
-                BackupAction::Restore => backup::schedule_backup_restore(&core.data_dir, path).map_err(|e| e.to_string()),
+                BackupAction::Restore(info) => backup::schedule_backup_restore(&core.data_dir, info).map_err(|e| e.to_string()),
             };
             OpReply::BackupDone { action, result }
         }

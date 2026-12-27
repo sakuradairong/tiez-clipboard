@@ -235,6 +235,15 @@ pub(crate) struct Index {
 }
 
 impl Index {
+    /// The main database is opened read-only and checked against its original
+    /// file identity. A backup must never monopolize the capture connection.
+    pub(crate) fn backup_reader(&self) -> Option<Connection> {
+        let reader = self.history.get()?.reader()?;
+        // VACUUM INTO writes to the destination, not to the read-only main.
+        reader.pragma_update(None, "query_only", false).ok()?;
+        Some(reader)
+    }
+
     /// Keep the public, tag, analysis and protected queries on one WAL
     /// snapshot when the accelerator cannot safely provide a candidate set.
     pub(super) fn fallback_reader(&self) -> Option<Connection> {

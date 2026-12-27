@@ -7,7 +7,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::collections::HashSet;
 use std::fs::{self, File};
-use std::io::{Read, Write};
+use std::io::{Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use zip::write::SimpleFileOptions;
@@ -20,7 +20,7 @@ pub(crate) const PENDING_BACKUP_NAME: &str = ".tiez-restore-pending.tiez-backup"
 const MAX_RESTORE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 10 * 1024 * 1024;
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BackupFileEntry {
     path: String,
@@ -28,7 +28,7 @@ struct BackupFileEntry {
     sha256: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 struct BackupManifest {
     format_version: u32,
@@ -49,6 +49,19 @@ pub struct BackupInfo {
     pub file_count: usize,
     pub total_bytes: u64,
     pub path: String,
+    #[serde(skip)]
+    approval: Option<std::sync::Arc<Approval>>,
+}
+
+struct Approval {
+    file_id: u128,
+    manifest: BackupManifest,
+}
+
+impl std::fmt::Debug for Approval {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("Approval")
+    }
 }
 
 fn now_ms() -> i64 {
@@ -72,6 +85,11 @@ fn normalize_archive_path(path: &Path) -> String {
 // The allowlist must also hold after name resolution. A junction below
 // attachments, or a hard link to the active search cache, is not an asset.
 fn backup_source(path: &Path) -> AppResult<File> {
+    if managed_file::ambiguous_component(path)
+        || path.file_name().is_none_or(|name| name.to_string_lossy().contains(':'))
+    {
+        return Err(AppError::Validation("备份来源路径不明确。".into()));
+    }
     let parent = path.parent().ok_or_else(|| AppError::Validation("无效的备份来源。".into()))?;
     let file = managed_file::open_image_source(parent, path)
         .map_err(|err| io_error("无法安全读取备份来源", err))?;
@@ -80,8 +98,13 @@ fn backup_source(path: &Path) -> AppResult<File> {
     Ok(file)
 }
 
+#[cfg(test)]
 fn hash_file(path: &Path) -> AppResult<(u64, String)> {
     let mut file = backup_source(path)?;
+    hash_reader(&mut file)
+}
+
+fn hash_reader(file: &mut File) -> AppResult<(u64, String)> {
     let mut hasher = Sha256::new();
     let mut size = 0_u64;
     let mut buffer = [0_u8; 64 * 1024];
@@ -103,6 +126,9 @@ fn collect_directory_files(
     relative: &Path,
     output: &mut Vec<(PathBuf, String)>,
 ) -> AppResult<()> {
+    if relative.components().count() > 64 {
+        return Err(AppError::Validation("备份来源目录嵌套过深。".into()));
+    }
     let directory = root.join(relative);
     match fs::symlink_metadata(&directory) {
         Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
@@ -124,6 +150,9 @@ fn collect_directory_files(
             }
             collect_directory_files(root, &relative_path, output)?;
         } else if metadata.is_file() {
+            if output.len() >= 100_000 {
+                return Err(AppError::Validation("备份文件过多，无法生成受限清单。".into()));
+            }
             output.push((entry.path(), normalize_archive_path(&relative_path)));
         }
     }
@@ -139,6 +168,7 @@ fn info_from_manifest(manifest: &BackupManifest, path: &Path) -> BackupInfo {
         file_count: manifest.files.len(),
         total_bytes: manifest.files.iter().map(|file| file.size).sum(),
         path: path.to_string_lossy().to_string(),
+        approval: None,
     }
 }
 
@@ -157,6 +187,7 @@ fn validated_backup_path(raw: &str) -> AppResult<PathBuf> {
     }
     for part in &parts {
         if part.is_empty()
+            || part.eq_ignore_ascii_case(crate::infrastructure::repository::search_index::DIRECTORY)
             || matches!(*part, "." | "..")
             || part.ends_with('.')
             || part.ends_with(' ')
@@ -199,8 +230,16 @@ fn validated_backup_path(raw: &str) -> AppResult<PathBuf> {
     Ok(path)
 }
 
+#[cfg(test)]
 fn read_and_validate_manifest(path: &Path, verify_hashes: bool) -> AppResult<BackupManifest> {
-    let file = File::open(path).map_err(|err| io_error("无法打开备份", err))?;
+    manifest_from(&mut backup_source(path)?, verify_hashes)
+}
+
+fn manifest_from(file: &mut File, verify_hashes: bool) -> AppResult<BackupManifest> {
+    if file.metadata()?.len() > MAX_RESTORE_BYTES + 128 * 1024 * 1024 {
+        return Err(AppError::Validation("备份压缩包超过安全限制。".into()));
+    }
+    file.rewind().map_err(|e| io_error("无法定位备份文件", e))?;
     let mut archive = ZipArchive::new(file)
         .map_err(|err| AppError::Validation(format!("备份文件格式无效: {err}")))?;
     let manifest: BackupManifest = {
@@ -211,9 +250,10 @@ fn read_and_validate_manifest(path: &Path, verify_hashes: bool) -> AppResult<Bac
             return Err(AppError::Validation("备份清单超过安全限制".to_string()));
         }
         let mut json = String::new();
-        entry
+        entry.by_ref().take(MAX_MANIFEST_BYTES + 1)
             .read_to_string(&mut json)
             .map_err(|err| io_error("无法读取备份清单", err))?;
+        if json.len() as u64 != entry.size() { return Err(AppError::Validation("备份清单大小不匹配。".into())); }
         serde_json::from_str(&json)
             .map_err(|err| AppError::Validation(format!("备份清单无效: {err}")))?
     };
@@ -226,6 +266,9 @@ fn read_and_validate_manifest(path: &Path, verify_hashes: bool) -> AppResult<Bac
     }
     if !manifest.files.iter().any(|file| file.path == DATABASE_NAME) {
         return Err(AppError::Validation("备份缺少剪贴板数据库".to_string()));
+    }
+    if manifest.files.len() + 1 != archive.len() {
+        return Err(AppError::Validation("备份中存在未列入清单的文件或路径重复。".into()));
     }
     let total_bytes = manifest.files.iter().try_fold(0_u64, |total, entry| {
         total
@@ -255,8 +298,9 @@ fn read_and_validate_manifest(path: &Path, verify_hashes: bool) -> AppResult<Bac
         }
         if verify_hashes {
             let mut hasher = Sha256::new();
-            std::io::copy(&mut entry, &mut hasher)
+            let bytes = std::io::copy(&mut entry.by_ref().take(expected.size + 1), &mut hasher)
                 .map_err(|err| io_error("无法校验备份内容", err))?;
+            if bytes != expected.size { return Err(AppError::Validation("备份文件大小不匹配。".into())); }
             let actual = format!("{:x}", hasher.finalize());
             if actual != expected.sha256 {
                 return Err(AppError::Validation(format!(
@@ -274,6 +318,10 @@ fn validate_database(path: &Path) -> AppResult<()> {
 }
 
 fn validate_committed_database(path: &Path) -> AppResult<()> {
+    validate_open_database(immutable_database(path)?)
+}
+
+fn immutable_database(path: &Path) -> AppResult<Connection> {
     let raw = path.to_str().ok_or_else(|| AppError::Validation("恢复数据库路径无效".into()))?;
     #[cfg(windows)]
     let raw = if let Some(p) = raw.strip_prefix(r"\\?\UNC\") { format!(r"\\{p}") }
@@ -286,7 +334,7 @@ fn validate_committed_database(path: &Path) -> AppResult<()> {
     let escaped = urlencoding::encode(&raw).replace("%2F", "/").replace("%3A", ":");
     uri.push_str(&escaped);
     uri.push_str("?mode=ro&immutable=1");
-    validate_open_database(Connection::open_with_flags(uri,
+    Ok(Connection::open_with_flags(uri,
         rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_URI)?)
 }
 
@@ -308,14 +356,19 @@ fn validate_open_database(conn: Connection) -> AppResult<()> {
     Ok(())
 }
 
+#[cfg(test)]
 fn extract_backup(path: &Path, destination: &Path, manifest: &BackupManifest) -> AppResult<()> {
+    extract_from(&mut backup_source(path)?, destination, manifest)
+}
+
+fn extract_from(file: &mut File, destination: &Path, manifest: &BackupManifest) -> AppResult<()> {
     let safe_paths = manifest
         .files
         .iter()
         .map(|entry| validated_backup_path(&entry.path))
         .collect::<AppResult<Vec<_>>>()?;
     fs::create_dir_all(destination).map_err(|err| io_error("无法创建恢复暂存目录", err))?;
-    let file = File::open(path).map_err(|err| io_error("无法打开待恢复备份", err))?;
+    file.rewind().map_err(|e| io_error("无法定位待恢复备份", e))?;
     let mut archive = ZipArchive::new(file)
         .map_err(|err| AppError::Validation(format!("备份文件格式无效: {err}")))?;
     for (expected, relative) in manifest.files.iter().zip(safe_paths) {
@@ -326,10 +379,58 @@ fn extract_backup(path: &Path, destination: &Path, manifest: &BackupManifest) ->
         if let Some(parent) = output.parent() {
             fs::create_dir_all(parent).map_err(|err| io_error("无法创建恢复目录", err))?;
         }
-        let mut writer = File::create(&output).map_err(|err| io_error("无法写入恢复文件", err))?;
-        std::io::copy(&mut entry, &mut writer).map_err(|err| io_error("无法解压恢复文件", err))?;
+        let parent = output.parent().ok_or_else(|| AppError::Validation("恢复路径无效。".into()))?;
+        let mut writer = managed_file::create_new(parent, &output).map_err(|err| io_error("无法写入恢复文件", err))?;
+        let bytes = std::io::copy(&mut entry.by_ref().take(expected.size + 1), &mut writer)
+            .map_err(|err| io_error("无法解压恢复文件", err))?;
+        if bytes != expected.size { return Err(AppError::Validation("恢复文件大小不匹配。".into())); }
     }
     validate_database(&destination.join(DATABASE_NAME))
+}
+
+/// Publish only a new leaf. A concurrent export, an existing pending restore
+/// or even a dangling link at the requested name must win over this write.
+fn publish_archive<T>(
+    destination: &Path, write: impl FnOnce(&mut File) -> AppResult<T>,
+) -> AppResult<T> {
+    let invalid = || AppError::Validation("备份路径无效，或目标已有文件、链接或待恢复备份。".into());
+    let name = destination.file_name().ok_or_else(invalid)?;
+    if name.to_string_lossy().contains(':') || managed_file::ambiguous_component(destination) {
+        return Err(invalid());
+    }
+    let root = managed_file::directory(destination.parent().ok_or_else(invalid)?).map_err(|_| invalid())?;
+    #[cfg(windows)]
+    let _lease = managed_file::lease_directory(&root).map_err(|_| invalid())?;
+    if !matches!(fs::symlink_metadata(root.join(name)), Err(e) if e.kind() == std::io::ErrorKind::NotFound) {
+        return Err(invalid());
+    }
+    let path = root.join(format!(".tiez-backup-{}.tmp", uuid::Uuid::new_v4()));
+    #[cfg(windows)]
+    {
+        let mut stage = managed_file::OwnedFile::create(&root, &path)
+            .map_err(|e| io_error("无法创建备份暂存文件", e))?;
+        let result = (|| {
+            let result = write(&mut stage.file)?;
+            stage.file.sync_all().map_err(|e| io_error("暂存备份未能落盘", e))?;
+            managed_file::require_single_link(&stage.file).map_err(|_| invalid())?;
+            stage.rename(name).map_err(|_| invalid())?;
+            Ok(result)
+        })();
+        if result.is_err() { stage.delete().map_err(|e| io_error("无法清理备份暂存文件", e))?; }
+        result
+    }
+    #[cfg(not(windows))]
+    {
+        let mut file = managed_file::create_new(&root, &path).map_err(|_| invalid())?;
+        let result = write(&mut file).and_then(|value| {
+            file.sync_all().map_err(|_| invalid())?;
+            fs::hard_link(&path, root.join(name)).map_err(|_| invalid())?;
+            Ok(value)
+        });
+        drop(file);
+        managed_file::remove(&root, &path).map_err(|_| invalid())?;
+        result
+    }
 }
 
 pub fn create_backup(
@@ -347,112 +448,137 @@ pub fn create_backup(
         .lock()
         .map_err(|err| AppError::Internal(err.to_string()))?
         .clone();
-    for protected in [
-        data_dir.join(DATABASE_NAME),
-        data_dir.join(crate::infrastructure::repository::search_index::DIRECTORY),
-        data_dir.join("exchange"),
-        data_dir.join("attachments"),
-        data_dir.join("emoji_favorites"),
-    ] {
-        if destination == protected || destination.starts_with(&protected) {
-            return Err(AppError::Validation(
-                "备份文件不能保存在 TieZ 管理的数据目录内".to_string(),
-            ));
+    let parent = destination.parent().ok_or_else(|| AppError::Validation("备份保存路径无效。".into()))?;
+    let parent = managed_file::directory(parent)
+        .map_err(|_| AppError::Validation("请选择已存在的本机备份目录，不能使用重定向路径。".into()))?;
+    let data_root = managed_file::directory(&data_dir).map_err(|_| AppError::Validation("数据目录无法确认。".into()))?;
+    let normalized = |p: &Path| PathBuf::from(p.to_string_lossy().to_lowercase());
+    let root_key = normalized(&data_root);
+    let parent_key = normalized(&parent);
+    if [crate::infrastructure::repository::search_index::DIRECTORY, "exchange", "attachments", "emoji_favorites"]
+        .iter().any(|child| parent_key.starts_with(root_key.join(child)))
+        || destination.file_name().is_some_and(|n| n.eq_ignore_ascii_case(PENDING_BACKUP_NAME)) {
+        return Err(AppError::Validation("备份文件不能保存在 TieZ 管理的缓存、交换或附件目录内。".into()));
+    }
+
+    let temp_root = managed_file::directory(&std::env::temp_dir()).map_err(|_| AppError::IO("临时目录无法确认。".into()))?
+        .join(format!("tiez-backup-{}", uuid::Uuid::new_v4()));
+    fs::create_dir(&temp_root).map_err(|err| io_error("无法创建备份暂存目录", err))?;
+    #[cfg(windows)]
+    let temp_lease = managed_file::lease_directory(&temp_root).map_err(|_| AppError::IO("无法固定备份暂存目录。".into()))?;
+    let snapshot = temp_root.join(DATABASE_NAME);
+    let initial = managed_file::create_new(&temp_root, &snapshot)?;
+    let identity = managed_file::identity(&initial)?;
+    let result = (|| {
+        let mut opts = fs::OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+            opts.share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0);
+        }
+        let pinned = managed_file::open(&temp_root, &snapshot, &mut opts)?;
+        drop(initial);
+        if managed_file::identity(&pinned)? != identity {
+            return Err(AppError::IO("无法确认临时快照。".into()));
+        }
+        let reader = state.repo.index.backup_reader()
+            .ok_or_else(|| AppError::Database("无法获取当前历史的只读快照，请稍后重试。".into()))?;
+        reader.execute("VACUUM INTO ?1", [snapshot.to_string_lossy().as_ref()])?;
+        drop(reader);
+        let _stable = backup_source(&snapshot)?;
+        let entry_count = immutable_database(&snapshot)?.query_row(
+            "SELECT COUNT(*) FROM clipboard_history", [], |row| row.get(0),
+        )?;
+        publish_archive(&destination, |archive_file| {
+            let mut sources = vec![(snapshot.clone(), DATABASE_NAME.to_string())];
+            collect_directory_files(&data_dir, Path::new("attachments"), &mut sources)?;
+            collect_directory_files(&data_dir, Path::new("emoji_favorites"), &mut sources)?;
+            let mut files = Vec::with_capacity(sources.len());
+            let mut total = 0u64;
+            let mut zip = ZipWriter::new(archive_file);
+            let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            for (source, path) in sources {
+                validated_backup_path(&path)?;
+                let mut reader = backup_source(&source)?;
+                let (size, sha256) = hash_reader(&mut reader)?;
+                total = total.saturating_add(size);
+                if total > MAX_RESTORE_BYTES { return Err(AppError::Validation("备份过大，无法安全还原。".into())); }
+                reader.rewind().map_err(|e| io_error("无法重新定位备份来源", e))?;
+                zip.start_file(&path, options.large_file(size > u32::MAX as u64))
+                    .map_err(|e| io_error("无法写入备份条目", e))?;
+                if std::io::copy(&mut reader, &mut zip).map_err(|e| io_error("无法写入备份内容", e))? != size {
+                    return Err(AppError::IO("备份期间来源大小发生变化。".into()));
+                }
+                files.push(BackupFileEntry { path, size, sha256 });
+            }
+            let manifest = BackupManifest {
+                format_version: BACKUP_FORMAT_VERSION, app_version: app_version.to_string(), created_at: now_ms(),
+                source_data_path: data_dir.to_string_lossy().to_string(), entry_count, files,
+            };
+            let json = serde_json::to_vec_pretty(&manifest)
+                .map_err(|_| AppError::Internal("无法生成备份清单。".into()))?;
+            if json.len() as u64 > MAX_MANIFEST_BYTES { return Err(AppError::Validation("备份清单过大。".into())); }
+            zip.start_file(MANIFEST_NAME, options).map_err(|e| io_error("无法写入备份清单", e))?;
+            zip.write_all(&json).map_err(|e| io_error("无法写入备份清单", e))?;
+            zip.finish().map_err(|e| io_error("无法完成备份", e))?;
+            Ok(info_from_manifest(&manifest, &destination))
+        })
+    })();
+    #[cfg(windows)]
+    {
+        let cleanup = managed_file::remove_identical(&temp_root, &snapshot, identity);
+        drop(temp_lease);
+        if cleanup.is_err() {
+            return Err(AppError::IO(if result.is_ok() {
+                "备份已写入，但无法安全移除临时数据库快照，请检查临时目录中的 tiez-backup 文件夹。"
+            } else {
+                "备份失败，临时数据库快照可能仍在临时目录中的 tiez-backup 文件夹。"
+            }.into()));
         }
     }
-    if let Some(parent) = destination.parent() {
-        fs::create_dir_all(parent).map_err(|err| io_error("无法创建备份目录", err))?;
+    #[cfg(not(windows))]
+    if backup_source(&snapshot).is_ok_and(|f| managed_file::identity(&f).ok() == Some(identity)) {
+        let _ = managed_file::remove(&temp_root, &snapshot);
     }
-
-    let temp_root = std::env::temp_dir().join(format!("tiez-backup-{}", uuid::Uuid::new_v4()));
-    fs::create_dir_all(&temp_root).map_err(|err| io_error("无法创建备份暂存目录", err))?;
-    let snapshot = temp_root.join(DATABASE_NAME);
-    let entry_count = {
-        let conn = state
-            .conn
-            .lock()
-            .map_err(|err| AppError::Database(err.to_string()))?;
-        conn.execute("VACUUM INTO ?1", [snapshot.to_string_lossy().as_ref()])?;
-        conn.query_row("SELECT COUNT(*) FROM clipboard_history", [], |row| {
-            row.get(0)
-        })?
-    };
-
-    let mut sources = vec![(snapshot.clone(), DATABASE_NAME.to_string())];
-    collect_directory_files(&data_dir, Path::new("attachments"), &mut sources)?;
-    collect_directory_files(&data_dir, Path::new("emoji_favorites"), &mut sources)?;
-    let mut manifest_files = Vec::with_capacity(sources.len());
-    for (source, archive_path) in &sources {
-        let (size, sha256) = hash_file(source)?;
-        manifest_files.push(BackupFileEntry {
-            path: archive_path.clone(),
-            size,
-            sha256,
-        });
-    }
-    let manifest = BackupManifest {
-        format_version: BACKUP_FORMAT_VERSION,
-        app_version: app_version.to_string(),
-        created_at: now_ms(),
-        source_data_path: data_dir.to_string_lossy().to_string(),
-        entry_count,
-        files: manifest_files,
-    };
-
-    let temp_archive = destination.with_extension("tiez-backup.tmp");
-    if temp_archive.exists() {
-        fs::remove_file(&temp_archive).map_err(|err| io_error("无法清理旧备份临时文件", err))?;
-    }
-    let archive_file =
-        File::create(&temp_archive).map_err(|err| io_error("无法创建备份文件", err))?;
-    let mut zip = ZipWriter::new(archive_file);
-    let options = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
-    for (source, archive_path) in &sources {
-        zip.start_file(archive_path, options)
-            .map_err(|err| io_error("无法写入备份条目", err))?;
-        let mut reader = backup_source(source)?;
-        std::io::copy(&mut reader, &mut zip).map_err(|err| io_error("无法写入备份内容", err))?;
-    }
-    zip.start_file(MANIFEST_NAME, options)
-        .map_err(|err| io_error("无法写入备份清单", err))?;
-    let manifest_json = serde_json::to_vec_pretty(&manifest)
-        .map_err(|err| AppError::Internal(format!("无法生成备份清单: {err}")))?;
-    zip.write_all(&manifest_json)
-        .map_err(|err| io_error("无法写入备份清单", err))?;
-    zip.finish().map_err(|err| io_error("无法完成备份", err))?;
-
-    if destination.exists() {
-        fs::remove_file(&destination).map_err(|err| io_error("无法覆盖旧备份", err))?;
-    }
-    fs::rename(&temp_archive, &destination).map_err(|err| io_error("无法保存备份", err))?;
-    let _ = fs::remove_dir_all(&temp_root);
-    Ok(info_from_manifest(&manifest, &destination))
+    let _ = fs::remove_dir(&temp_root);
+    result
 }
 
 pub fn inspect_backup(path: String) -> AppResult<BackupInfo> {
     let path = PathBuf::from(path.trim());
-    let manifest = read_and_validate_manifest(&path, true)?;
-    Ok(info_from_manifest(&manifest, &path))
+    let mut file = backup_source(&path)?;
+    let manifest = manifest_from(&mut file, true)?;
+    let mut info = info_from_manifest(&manifest, &path);
+    info.approval = Some(std::sync::Arc::new(Approval {
+        file_id: managed_file::identity(&file)?, manifest,
+    }));
+    Ok(info)
 }
 
 pub fn schedule_backup_restore(
     app_data: &AppDataDir,
-    path: String,
+    approved: &BackupInfo,
 ) -> AppResult<BackupInfo> {
-    let source = PathBuf::from(path.trim());
-    let manifest = read_and_validate_manifest(&source, true)?;
+    let source = PathBuf::from(&approved.path);
+    let mut checked = backup_source(&source)?;
+    let manifest = manifest_from(&mut checked, true)?;
+    let file_id = managed_file::identity(&checked)?;
+    if !approved.approval.as_ref().is_some_and(|a| a.file_id == file_id && a.manifest == manifest) {
+        return Err(AppError::Validation("备份文件在确认期间已变化，请重新读取并核对。".into()));
+    }
     let data_dir = app_data
         .0
         .lock()
         .map_err(|err| AppError::Internal(err.to_string()))?
         .clone();
     let pending = data_dir.join(PENDING_BACKUP_NAME);
-    let temporary = data_dir.join(format!("{PENDING_BACKUP_NAME}.tmp"));
-    fs::copy(&source, &temporary).map_err(|err| io_error("无法暂存待恢复备份", err))?;
-    if pending.exists() {
-        fs::remove_file(&pending).map_err(|err| io_error("无法替换待恢复备份", err))?;
-    }
-    fs::rename(&temporary, &pending).map_err(|err| io_error("无法安排恢复", err))?;
+    checked.rewind().map_err(|e| io_error("无法重新定位备份来源", e))?;
+    publish_archive(&pending, |stage| {
+        std::io::copy(&mut checked, stage).map_err(|e| io_error("无法暂存待恢复备份", e))?;
+        Ok(())
+    })?;
     Ok(info_from_manifest(&manifest, &source))
 }
 
@@ -646,9 +772,11 @@ pub fn apply_pending_restore(data_dir: &Path) -> Result<(), Box<dyn std::error::
     let mut plan = RestorePlan { id: id.clone(), old_present: [false; RESTORE_ITEMS.len()], new_present: [false; INSTALL_ITEMS.len()] };
     let staging = plan.staging(&root);
     let prepare = (|| -> AppResult<()> {
-        let manifest = read_and_validate_manifest(&pending, true)?;
+        let mut source = backup_source(&pending)?;
+        let manifest = manifest_from(&mut source, true)?;
         fs::create_dir(&staging).map_err(|err| io_error("Cannot create restore staging directory", err))?;
-        extract_backup(&pending, &staging, &manifest)?;
+        extract_from(&mut source, &staging, &manifest)?;
+        drop(source);
         let staged_db = staging.join(DATABASE_NAME);
         let old_base = PathBuf::from(&manifest.source_data_path);
         crate::relocate::rewrite_attachment_paths_in_db(&staged_db, &old_base, data_dir)?;

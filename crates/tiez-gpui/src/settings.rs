@@ -550,7 +550,7 @@ impl SettingsModel {
                     Ok(info) => match action {
                         BackupAction::Inspect => { self.restore_candidate = Some(info.clone()); self.hint = None; }
                         BackupAction::Create => self.hint = Some(format!("备份已保存：{}（{} 条记录）", info.path, info.entry_count)),
-                        BackupAction::Restore => { self.restore_candidate = None; self.hint = Some("已安排恢复。请从托盘正常退出，下次打开当前数据目录时会替换其中的数据并保留回滚副本。".into()); }
+                        BackupAction::Restore(_) => { self.restore_candidate = None; self.hint = Some("已安排恢复。请从托盘正常退出，下次打开当前数据目录时会替换其中的数据并保留回滚副本。".into()); }
                     },
                     Err(e) => { self.restore_candidate = None; self.hint = Some(format!("备份操作失败：{e}")); }
                 }
@@ -805,7 +805,7 @@ impl Render for SettingsModel {
                 root = root.child(div().text_size(px(12.)).child(SharedString::from(format!("待恢复：{}\n{} 条记录，{} 个文件，{} 字节。此操作替换下次启动时的当前数据，不能与恢复初始设置混淆。", info.path, info.entry_count, info.file_count, info.total_bytes))))
                     .child(nav_card("restore-cancel", "取消恢复", "", cx.listener(|m, _, _, cx| { m.restore_candidate = None; cx.notify(); }), cx))
                     .child(nav_card("restore-confirm", "确认安排恢复", "", cx.listener(|m, _, _, cx| {
-                        if let Some(info) = m.restore_candidate.take() { m.post_backup(info.path, BackupAction::Restore, cx); }
+                        if let Some(info) = m.restore_candidate.take() { m.post_backup(info.path.clone(), BackupAction::Restore(info), cx); }
                     }), cx));
             } else {
                 root = root.child(nav_card("backup-create", "创建备份", "", cx.listener(|m, _, _, cx| {
