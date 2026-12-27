@@ -57,6 +57,10 @@ fn local_process(entry: &ClipboardEntry) -> bool {
 
 impl AssistantText {
     pub fn load(core: &Core, id: i64) -> AppResult<Self> {
+        Self::load_bounded(core, id, 10000)
+    }
+
+    fn load_bounded(core: &Core, id: i64, max_chars: usize) -> AppResult<Self> {
         let denied = || AppError::Validation(
             "仅允许发送可核实本机来源的公开文本。敏感、加密、待核对、来源不明或超过检查上限的条目已拦截。".into(),
         );
@@ -85,7 +89,7 @@ impl AssistantText {
                 }, Some(r.get(8)?)))
             }).map_err(|_| denied())?
         };
-        if !local_process(&row) || row.content.chars().nth(10000).is_some()
+        if !local_process(&row) || row.content.chars().nth(max_chars).is_some()
             || !policy.allows(&row.content)
             || [&row.preview[..], row.html_content.as_deref().unwrap_or_default()].into_iter()
                 .any(|v| !v.is_empty() && !policy.allows(v))
@@ -98,6 +102,61 @@ impl AssistantText {
 
     pub fn validate(&self, core: &Core) -> AppResult<()> {
         if Self::load(core, self.id())? != *self { return Err(changed()); }
+        Ok(())
+    }
+}
+
+/// A relay shortcut may send only the current plain text. Use local history
+/// to prove capture provenance, never to supply an alternative clipboard item.
+pub struct RelayText {
+    entry: AssistantText,
+    sequence: u32,
+}
+
+impl RelayText {
+    pub fn current(core: &Core, sequence: u32) -> AppResult<Self> {
+        use crate::infrastructure::windows_api::{win_clipboard, window_tracker};
+        let denied = || AppError::Validation(
+            "只允许接力刚复制、与已采集公开文本一致的内容（上限 32 KiB）。请确认来源或重新复制。".into(),
+        );
+        if sequence == 0 || sequence != win_clipboard::get_clipboard_sequence_number() { return Err(denied()); }
+        let owner = window_tracker::get_clipboard_source_app_info();
+        let Some(path) = owner.process_path else { return Err(denied()); };
+        let Ok(Some(win_clipboard::DecodedText::Unicode(text))) = win_clipboard::read_bounded_text() else {
+            return Err(denied());
+        };
+        if text.is_empty() || text.len() > 32768 || sequence != win_clipboard::get_clipboard_sequence_number() {
+            return Err(denied());
+        }
+        // Don't search for an older public duplicate if the latest copy is
+        // protected, an ignored app, a file path or unfinished capture.
+        let live = {
+            let session = core.session.0.lock().map_err(|_| denied())?;
+            session.iter().max_by_key(|e| (e.timestamp, std::cmp::Reverse(e.id))).map(|e| (e.timestamp, e.id))
+        };
+        let persisted = {
+            use rusqlite::OptionalExtension;
+            let conn = core.db.conn.lock().map_err(|_| denied())?;
+            conn.query_row("SELECT timestamp,id FROM clipboard_history ORDER BY timestamp DESC,id DESC LIMIT 1",
+                [], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?))).optional()?
+        };
+        let id = match (live, persisted) {
+            (Some(a), Some(b)) if a.0 == b.0 => return Err(denied()),
+            (a, b) => a.max(b).ok_or_else(denied)?.1,
+        };
+        let entry = AssistantText::load_bounded(core, id, 32768)?;
+        if entry.text() != text || entry.snapshot.source_app_path.as_deref() != Some(path.as_str())
+            || entry.snapshot.source_app != owner.app_name || std::path::Path::new(&text).is_absolute()
+        {
+            return Err(denied());
+        }
+        Ok(Self { entry, sequence })
+    }
+
+    pub fn text(&self) -> &str { self.entry.text() }
+
+    pub fn validate(&self, core: &Core) -> AppResult<()> {
+        if Self::current(core, self.sequence)?.entry != self.entry { return Err(changed()); }
         Ok(())
     }
 }

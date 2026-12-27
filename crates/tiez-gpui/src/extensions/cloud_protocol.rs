@@ -1661,7 +1661,7 @@ fn collection_url(cfg: &Config, rel: &str) -> String {
     join_url(&cfg.url, rel, true)
 }
 
-fn join_url(base: &str, rel: &str, collection: bool) -> String {
+pub(super) fn join_url(base: &str, rel: &str, collection: bool) -> String {
     let base = base.trim().trim_end_matches('/');
     let path = rel.split('/').filter(|s| !s.is_empty()).map(|s| urlencoding::encode(s).into_owned()).collect::<Vec<_>>().join("/");
     if collection { format!("{base}/{path}/") } else { format!("{base}/{path}") }

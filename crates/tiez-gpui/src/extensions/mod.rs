@@ -11,6 +11,7 @@ mod emoji;
 mod emoji_view;
 mod ocr;
 mod relay;
+pub(crate) mod relay_protocol;
 pub mod shutdown;
 mod transfer;
 mod view;

@@ -297,6 +297,19 @@ impl ClipboardWrite for ExplicitCopy {
 /// Never re-resolve a changed row or enter the focus/keystroke paste path.
 impl crate::Core {
     #[cfg(windows)]
+    pub async fn copy_relay_text(&self, content: &str, sequence: u32) -> AppResult<()> {
+        if content.is_empty() || content.len() > 65536 || content.contains('\0') {
+            return Err(AppError::Validation("接力文本无效或超限。".into()));
+        }
+        let owner = ExplicitCopy {
+            panel: self.host.panel_hwnd().filter(|h| *h != 0)
+                .ok_or_else(|| AppError::Validation("复制窗口已关闭。".into()))?,
+            sequence: sequence.into(),
+        };
+        prepare_saved_with_guard(self, content, "text", None, false, Some(&owner)).await
+    }
+
+    #[cfg(windows)]
     pub async fn copy_assistant_result(
         &self, origin: &super::exchange::AssistantText, text: &str, sequence: u32,
     ) -> AppResult<()> {

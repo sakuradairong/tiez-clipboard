@@ -65,6 +65,7 @@ pub enum UiMsg {
 pub enum WinEvent {
     HotkeyToggle,
     HotkeySearch,
+    HotkeyRelay { send: bool, sequence: u32, at: std::time::Instant },
     HotkeyConflict(String),
     HotkeyPaste {
         action: win32::hotkeys::Action,

@@ -15,6 +15,8 @@ tiez-core = { path = "../tiez-core" }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "io-util", "sync", "macros"] }
 base64 = "0.22"
 bytes = "1"
+chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }
+uuid = { version = "1", features = ["v4"] }
 http-body = "1"
 gpui = "0.3"
 gpui_platform = "0.3"

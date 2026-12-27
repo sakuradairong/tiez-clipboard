@@ -67,6 +67,7 @@ pub enum OpRequest {
     DeleteTag { token: u64, expected: tiez_core::services::history::GlobalTagEdit },
     PasteShortcut { action: crate::win32::hotkeys::Action, destination: tiez_core::services::clipboard_ops::PanelPaste },
     Configure(crate::settings::Command),
+    Relay { send: bool, sequence: u32, at: std::time::Instant },
     ResetPreferences,
     Backup { path: String, action: BackupAction },
     /// Stage 3C extension work. UI requests still serialize on this thread.
@@ -101,6 +102,7 @@ pub enum OpReply {
     Copied { epoch: u32, result: Result<(), String> },
     Assistant(crate::assistant::Response),
     Mqtt { generation: u64, text: String, notify: bool },
+    Relay(String),
     TextEditLoaded { token: u64, result: Result<tiez_core::EntrySnapshot, String> },
     TextEditSaved { token: u64, result: Result<(), String> },
     Opened { epoch: u32, active: bool, result: Result<(), String> },
@@ -188,6 +190,10 @@ fn worker_loop(
     runtime: &'static tokio::runtime::Runtime,
 ) {
     while let Ok(req) = rx.recv() {
+        if let OpRequest::Relay { send, sequence, at } = req {
+            crate::extensions::relay_protocol::start(core.clone(), runtime, send, sequence, at, ui_tx.clone());
+            continue;
+        }
         if let OpRequest::CheckModel(profile, cancel) = req {
             crate::assistant::check_model(core.clone(), runtime, profile, cancel, ui_tx.clone());
             continue;
@@ -220,7 +226,7 @@ fn handle(
     requeue: &Sender<OpRequest>,
 ) -> OpReply {
     match req {
-        OpRequest::Assistant(_) | OpRequest::CheckModel(..) => unreachable!("handled in the worker loop"),
+        OpRequest::Assistant(_) | OpRequest::CheckModel(..) | OpRequest::Relay { .. } => unreachable!("handled in the worker loop"),
         OpRequest::CopyAnswer { output, epoch, sequence } => OpReply::Copied {
             epoch, result: runtime.block_on(core.copy_assistant_result(&output.origin, &output.text, sequence))
                 .map_err(|e| e.to_string()),

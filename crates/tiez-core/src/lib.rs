@@ -12,6 +12,7 @@ mod managed_file;
 mod default_open;
 mod panel;
 pub use panel::EntrySnapshot;
+pub const PORTABLE_BUILD: bool = cfg!(feature = "portable");
 mod shutdown;
 pub mod relocate;
 pub mod services;

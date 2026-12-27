@@ -17,21 +17,25 @@ use windows::Win32::{
     },
 };
 
-pub const FIELDS: [(&str, &str); 5] = [
+pub const FIELDS: [(&str, &str); 7] = [
     ("app.hotkey", "呼出或收起"),
     ("app.search_hotkey", "显示搜索框"),
     ("app.rich_paste_hotkey", "粘贴首条，保留格式"),
     ("app.plain_paste_hotkey", "粘贴首条纯文本"),
     ("app.sequential_hotkey", "按采集顺序粘贴"),
+    ("app.relay_send_hotkey", "加密发送当前剪贴板文本"),
+    ("app.relay_fetch_hotkey", "从接力取回到剪贴板"),
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action { Toggle, Search, Rich, Plain, Next }
+pub enum Action { Toggle, Search, Rich, Plain, Next, RelaySend, RelayFetch }
 
 type Map = Vec<(HotkeyCombo, Action)>;
-const ACTIONS: [Action; 5] = [Action::Toggle, Action::Search, Action::Rich, Action::Plain, Action::Next];
+const ACTIONS: [Action; 7] = [Action::Toggle, Action::Search, Action::Rich, Action::Plain,
+    Action::Next, Action::RelaySend, Action::RelayFetch];
 const WAKE: u32 = WM_APP + 116;
 const ENABLED: &str = "app.gpui_shortcuts_configured";
+pub const RELAY: &str = "app.gpui_relay_shortcuts";
 type Values = HashMap<String, String>;
 
 fn invalid(text: impl Into<String>) -> AppError { AppError::Validation(text.into()) }
@@ -41,6 +45,10 @@ fn bindings(values: &Values, main: Option<HotkeyCombo>) -> AppResult<Map> {
     for ((key, label), action) in FIELDS.into_iter().zip(ACTIONS) {
         let raw = values.get(key).map(|v| v.trim()).unwrap_or_default();
         if raw.is_empty() && action != Action::Toggle { continue; }
+        if matches!(action, Action::RelaySend | Action::RelayFetch) && main.is_some()
+            && (tiez_core::PORTABLE_BUILD || values.get(RELAY).is_none_or(|v| v != "true")) {
+            continue;
+        }
         let combo = if let (Action::Toggle, Some(combo)) = (action, main) {
             combo
         } else {
@@ -59,8 +67,7 @@ fn bindings(values: &Values, main: Option<HotkeyCombo>) -> AppResult<Map> {
         };
         if result.iter().any(|(existing, _)| *existing == combo)
             || conflicts_with_quick(combo, values.get("app.quick_paste_modifier").map(String::as_str))
-            || ["app.relay_send_hotkey", "app.relay_fetch_hotkey"].iter()
-                .any(|k| values.get(*k).and_then(|v| parse_hotkey(v)) == Some(combo)) {
+        {
             return Err(invalid(format!("{label}与另一项热键冲突。")));
         }
         result.push((combo, action));
@@ -75,6 +82,9 @@ fn conflicts_with_quick(combo: HotkeyCombo, key: Option<&str>) -> bool {
 
 pub fn save_quick(core: &tiez_core::Core, modifier: String) -> AppResult<String> {
     for (key, _) in FIELDS {
+        if key.starts_with("app.relay_") && core.db.settings_repo.get(RELAY)?.as_deref() != Some("true") {
+            continue;
+        }
         if let Some(combo) = core.db.settings_repo.get(key)?.and_then(|raw| parse_hotkey(&raw)) {
             if conflicts_with_quick(combo, Some(&modifier)) {
                 return Err(invalid("数字快贴与已有热键冲突，请更换修饰键。"));
@@ -119,16 +129,29 @@ pub fn save(core: &tiez_core::Core, mut draft: Values) -> AppResult<String> {
     if draft.len() != FIELDS.len() || FIELDS.iter().any(|(key, _)| !draft.contains_key(*key)) {
         return Err(invalid("缺少热键设置，请重新打开设置页。"));
     }
-    for key in ["app.relay_send_hotkey", "app.relay_fetch_hotkey", "app.quick_paste_modifier"] {
-        if let Some(value) = core.db.settings_repo.get(key)? { draft.insert(key.into(), value); }
+    if let Some(value) = core.db.settings_repo.get("app.quick_paste_modifier")? {
+        draft.insert("app.quick_paste_modifier".into(), value);
     }
     let map = bindings(&draft, None)?;
     let mut values = Values::new();
+    let had_relay = core.db.settings_repo.get(RELAY)?.as_deref() == Some("true");
+    let relay = map.iter().any(|(_, a)| matches!(a, Action::RelaySend | Action::RelayFetch));
     for ((key, _), action) in FIELDS.into_iter().zip(ACTIONS) {
+        // Preserve legacy-only bindings when editing unrelated GPUI shortcuts.
+        if !had_relay && !relay && key.starts_with("app.relay_") { continue; }
         let value = map.iter().find(|(_, a)| *a == action).map(|(c, _)| hotkey_label(*c)).unwrap_or_default();
         values.insert(key.into(), value);
     }
     let sequential = map.iter().any(|(_, a)| *a == Action::Next);
+    if relay {
+        if tiez_core::PORTABLE_BUILD { return Err(invalid("便携模式不支持接力，请清空两项接力热键。")); }
+        let mut id = [0u8; 4];
+        if core.db.settings_repo.get("app.gpui_relay_id")?.is_none() {
+            getrandom::getrandom(&mut id).map_err(|_| invalid("无法初始化接力设备编号。"))?;
+            values.insert("app.gpui_relay_id".into(), format!("{:08x}", u32::from_le_bytes(id)));
+        }
+    }
+    values.insert(RELAY.into(), relay.to_string());
     values.insert("app.sequential_mode".into(), sequential.to_string());
     values.insert(ENABLED.into(), "true".into());
     let (prepared, ready) = mpsc::sync_channel(1);
@@ -251,6 +274,11 @@ impl Pump {
         let event = match key.action {
             Action::Toggle => WinEvent::HotkeyToggle,
             Action::Search => WinEvent::HotkeySearch,
+            Action::RelaySend | Action::RelayFetch => WinEvent::HotkeyRelay {
+                send: key.action == Action::RelaySend,
+                sequence: win_clipboard::get_clipboard_sequence_number(),
+                at: std::time::Instant::now(),
+            },
             action => {
                 let Some(target) = PasteTarget::capture_for_action() else { return; };
                 WinEvent::HotkeyPaste { action, target, sequence: win_clipboard::get_clipboard_sequence_number() }

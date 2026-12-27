@@ -176,6 +176,7 @@ fn render_transfer(model: &mut PanelModel, window: &mut Window, cx: &mut Context
     body = body.child(field_row(model, Field::TransferChat, cx));
     body = body.child(field_row(model, Field::TransferFile, cx));
     body = body.child(note("把文件拖到路径行只填入路径，按 Enter 才会读取或发送。不打开系统文件框。"));
+    body = body.child(note("剪贴板接力 · 在常规设置指定收发热键，在云同步填写 HTTPS WebDAV 地址和账户。两端应手动导入相同的共享密钥。"));
     body = body.child(note(&model.extensions.relay_status));
     let theme_accent = cx.theme().accent;
     body = body.child(

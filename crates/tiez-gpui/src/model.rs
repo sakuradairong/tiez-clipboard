@@ -664,6 +664,17 @@ impl PanelModel {
                 self.input.update(cx, |input, cx| input.focus(window, cx));
                 cx.notify();
             }
+            WinEvent::HotkeyRelay { send, sequence, at } => {
+                if self.desktop.quitting || crate::extensions::shutdown::requested() || self.pasting
+                    || self.settings_open || self.desktop.open || self.editing_panel || self.picking_images
+                    || self.input_is_composing(window, cx) || !matches!(self.overlay, Overlay::None)
+                { return; }
+                let request = OpRequest::Relay { send, sequence, at };
+                self.status_hint = Some(if self.ops_tx.send(request).is_ok() {
+                    "正在处理剪贴板接力…".into()
+                } else { "无法启动接力，工作线程不可用。".into() });
+                cx.notify();
+            }
             WinEvent::HotkeyPaste { action, target, sequence } => {
                 if self.settings_open || self.desktop.open || self.extensions.lane.is_some()
                     || self.picking_images || self.pin_drag_source.is_some() || self.editing_panel
@@ -1317,6 +1328,12 @@ impl PanelModel {
                 self.apply_entries(entries, keep, cx);
             }
             OpReply::ContentDone { .. } => {}
+            OpReply::Relay(text) => {
+                if !self.visible { self.desktop.notify("TieZ 剪贴板接力", &text); }
+                self.extensions.relay_status = text.clone();
+                self.status_hint = Some(text);
+                cx.notify();
+            }
             OpReply::Mqtt { generation, notify, .. } => {
                 if notify && crate::mqtt::current(generation) && !self.desktop.quitting {
                     self.desktop.notify("TieZ 验证码", "已收到验证码，五分钟内可在面板点击粘贴。");

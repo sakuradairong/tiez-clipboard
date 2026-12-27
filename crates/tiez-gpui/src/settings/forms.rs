@@ -151,7 +151,11 @@ impl SettingsModel {
             .child(section_title("全局快捷键"))
             .child(note("输入组合，如 Ctrl+Shift+Space。除呼出键外可留空停用。填写顺序键会开启队列，清空会关闭队列。保存后立即生效。", cx));
         for (key, label) in FIELDS {
-            let default = if key == "app.sequential_hotkey" && !self.val_bool("app.sequential_mode") {
+            if key == "app.relay_send_hotkey" {
+                root = root.child(note("接力热键默认留空。设置后按键会直接向所配 HTTPS WebDAV 发送当前公开文本（32 KiB 以内），或将最新接力复制到剪贴板。请先在「文件传输」配置共享密钥。便携模式不支持。", cx));
+            }
+            let default = if (key == "app.sequential_hotkey" && !self.val_bool("app.sequential_mode"))
+                || (key.starts_with("app.relay_") && !self.val_bool(crate::win32::hotkeys::RELAY)) {
                 String::new()
             } else { self.val(key) };
             root = root.child(self.field(key, label, default, false, window, cx));

@@ -1,7 +1,12 @@
 //! Clipboard relay shared key. The secret stays in the Windows credential
 //! store and is never written to SQLite, logs, or the cloud snapshot.
 
-use tiez_core::Core;
+use tiez_core::{Core, error::AppError};
+use rusqlite::OptionalExtension;
+
+fn unavailable() -> String {
+    AppError::Encryption("无法访问系统密钥库，请检查本机凭据管理器。".into()).to_string()
+}
 
 const SERVICE: &str = "com.tiez.clipboard-relay";
 const ACCOUNT: &str = "shared-key-v1";
@@ -22,8 +27,8 @@ pub fn generate(core: &Core) -> String {
         return message.into();
     }
     let mut bytes = [0u8; 32];
-    if let Err(err) = getrandom::getrandom(&mut bytes) {
-        return format!("系统安全密钥库不可用：{err}");
+    if getrandom::getrandom(&mut bytes).is_err() {
+        return unavailable();
     }
     match write_key(&hex_encode(&bytes)) {
         Ok(()) => "已生成并写入系统密钥库。界面不显示密钥，也没有写入数据库。".into(),
@@ -51,7 +56,7 @@ pub fn clear(core: &Core) -> String {
     };
     match entry.delete_credential() {
         Ok(()) | Err(keyring::Error::NoEntry) => "已清除系统密钥库中的接力密钥。".into(),
-        Err(err) => format!("系统安全密钥库不可用：{err}"),
+        Err(_) => unavailable(),
     }
 }
 
@@ -59,25 +64,37 @@ pub fn migrate(core: &Core) -> String {
     if let Some(message) = reject_portable(core) {
         return message.into();
     }
-    let raw = tiez_core::services::settings::get_settings(&core.db)
-        .ok()
-        .and_then(|map| map.get("clipboard_relay_shared_key").cloned())
-        .unwrap_or_default();
-    if raw.trim().is_empty() {
-        return "设置里没有旧的接力密钥。".into();
-    }
-    let outcome = match configured() {
-        Ok(true) => "系统密钥库里已有接力密钥，没有用设置中的值覆盖。".to_string(),
-        Ok(false) => match write_key(&raw) {
-            Ok(()) => "已把旧接力密钥迁入系统密钥库。界面不显示密钥。".into(),
-            Err(err) => return err,
-        },
-        Err(err) => return err,
+    // Never expose this entry in the ordinary, filtered settings map. Take
+    // just the legacy value, releasing the DB before accessing Credential Manager.
+    let read = || -> rusqlite::Result<Option<String>> {
+        let conn = core.db.conn.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        conn.query_row(
+            "SELECT CASE WHEN length(CAST(value AS BLOB))<=256 THEN value END
+             FROM settings WHERE key='clipboard_relay_shared_key'", [], |r| r.get(0),
+        ).optional()
     };
-    if let Ok(conn) = core.db.conn.lock() {
-        let _ = conn.execute("DELETE FROM settings WHERE key = 'clipboard_relay_shared_key'", []);
+    let raw = match read() {
+        Ok(Some(v)) if !v.trim().is_empty() => v,
+        Ok(_) => return "设置里没有旧的接力密钥。".into(),
+        Err(_) => return AppError::Database("读取旧接力密钥失败，已保留原设置。".into()).to_string(),
+    };
+    let expected = match validate(&raw) { Ok(v) => v, Err(e) => return e };
+    let entry = match entry() { Ok(v) => v, Err(e) => return e };
+    match entry.get_password() {
+        Ok(value) if value == expected => {}
+        Ok(_) => return AppError::Validation("系统密钥库已有不同的接力密钥，两份均已保留。".into()).to_string(),
+        Err(keyring::Error::NoEntry) => {
+            if let Err(e) = write_key(&expected) { return e; }
+        }
+        Err(_) => return unavailable(),
     }
-    outcome
+    let removed = core.db.conn.lock().ok().and_then(|conn| conn.execute(
+        "DELETE FROM settings WHERE key='clipboard_relay_shared_key' AND value=?1", [&raw],
+    ).ok());
+    if removed != Some(1) {
+        return AppError::Database("已写入密钥库，但未能清除旧设置，请稍后重试迁入。".into()).to_string();
+    }
+    "已把旧接力密钥迁入系统密钥库。界面不显示密钥。".into()
 }
 
 fn configured() -> Result<bool, String> {
@@ -85,17 +102,17 @@ fn configured() -> Result<bool, String> {
     match entry.get_password() {
         Ok(value) => validate(&value).map(|_| true),
         Err(keyring::Error::NoEntry) => Ok(false),
-        Err(err) => Err(format!("系统安全密钥库不可用：{err}")),
+        Err(_) => Err(unavailable()),
     }
 }
 
 fn write_key(raw: &str) -> Result<(), String> {
     let value = validate(raw)?;
     let entry = entry()?;
-    entry.set_password(&value).map_err(|err| format!("系统安全密钥库不可用：{err}"))?;
-    let stored = entry.get_password().map_err(|err| format!("系统安全密钥库不可用：{err}"))?;
+    entry.set_password(&value).map_err(|_| unavailable())?;
+    let stored = entry.get_password().map_err(|_| unavailable())?;
     if stored != value {
-        return Err("系统安全密钥库不可用：写入后校验失败".into());
+        return Err(AppError::Encryption("系统密钥库写入后校验失败。".into()).to_string());
     }
     Ok(())
 }
@@ -105,22 +122,39 @@ fn validate(raw: &str) -> Result<String, String> {
     if value.len() == 64 && value.bytes().all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte)) {
         Ok(value.to_string())
     } else {
-        Err("接力共享密钥必须是 64 位小写十六进制字符串".into())
+        Err(AppError::Validation("接力共享密钥必须是 64 位小写十六进制字符串。".into()).to_string())
     }
 }
 
 fn entry() -> Result<keyring::Entry, String> {
-    keyring::Entry::new(SERVICE, ACCOUNT).map_err(|err| format!("系统安全密钥库不可用：{err}"))
+    keyring::Entry::new(SERVICE, ACCOUNT).map_err(|_| unavailable())
 }
 
 fn reject_portable(core: &Core) -> Option<&'static str> {
-    let data_dir = crate::extensions::emoji::data_dir(core);
-    let Ok(executable) = std::env::current_exe() else { return None };
-    if executable.parent().is_some_and(|parent| parent.join("data") == data_dir) {
-        Some("便携数据目录不支持剪贴板接力安全密钥")
-    } else {
-        None
+    const ERROR: &str = "便携模式或无法确认数据位置时不支持剪贴板接力。";
+    if tiez_core::PORTABLE_BUILD { return Some(ERROR); }
+    let Ok(data_dir) = core.data_dir.0.lock().map(|d| d.clone()) else { return Some(ERROR); };
+    let Ok(data_dir) = data_dir.canonicalize() else { return Some(ERROR); };
+    let Ok(executable) = std::env::current_exe().and_then(|p| p.canonicalize()) else { return Some(ERROR); };
+    let Some(parent) = executable.parent() else { return Some(ERROR); };
+    match parent.join("data").canonicalize() {
+        Ok(path) if path == data_dir => Some(ERROR),
+        Err(e) if e.kind() != std::io::ErrorKind::NotFound => Some(ERROR),
+        _ => None,
     }
+}
+
+pub(super) fn load(core: &Core) -> tiez_core::error::AppResult<[u8; 32]> {
+    use tiez_core::error::AppError;
+    if let Some(message) = reject_portable(core) { return Err(AppError::Validation(message.into())); }
+    let unavailable = || AppError::Encryption("请在文件传输中设置相同的接力密钥。".into());
+    let raw = entry().map_err(|_| unavailable())?.get_password().map_err(|_| unavailable())?;
+    let raw = validate(&raw).map_err(|_| unavailable())?;
+    let mut key = [0u8; 32];
+    for (i, byte) in key.iter_mut().enumerate() {
+        *byte = u8::from_str_radix(&raw[i*2..i*2+2], 16).map_err(|_| unavailable())?;
+    }
+    Ok(key)
 }
 
 fn hex_encode(bytes: &[u8]) -> String {
