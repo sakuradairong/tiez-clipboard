@@ -104,6 +104,52 @@ impl AssistantText {
         if Self::load(core, self.id())? != *self { return Err(changed()); }
         Ok(())
     }
+
+    /// Runs on a blocking worker. A completed check can wait in a Tokio
+    /// queue for an arbitrary time, so a bool alone cannot authorize upload.
+    pub fn confirm_upload(
+        self, core: Core, confirm_settings: impl FnOnce(&Core) -> AppResult<()>,
+    ) -> AppResult<UploadPermit> {
+        let changes = {
+            let conn = core.db.conn.lock().map_err(|_| changed())?;
+            write_count(&conn)
+        };
+        confirm_settings(&core)?;
+        self.validate(&core)?;
+        Ok(UploadPermit { core, snapshot: self, changes })
+    }
+}
+
+fn write_count(conn: &rusqlite::Connection) -> i64 {
+    // SAFETY: the caller holds the sole writer's mutex. This is only a
+    // counter read; no SQL, file access or callbacks. No handle escapes.
+    unsafe { rusqlite::ffi::sqlite3_total_changes64(conn.handle()) }
+}
+
+pub struct UploadPermit {
+    core: Core,
+    snapshot: AssistantText,
+    changes: i64,
+}
+
+impl UploadPermit {
+    /// Called at body handoff, not during socket I/O. Grant only a single
+    /// atomic transition. Do not block the transport or carry out any I/O
+    /// while a write is in progress. Unrelated edits can conservatively
+    /// require another confirmation, including edits in temp tables.
+    pub fn release(self, state: &std::sync::atomic::AtomicU8, pending: u8, sent: u8) -> bool {
+        let Ok(conn) = self.core.db.conn.try_lock() else { return false; };
+        if !conn.is_autocommit() || write_count(&conn) != self.changes
+            || self.core.settings.capture_notice_generation.load(Ordering::Acquire) != self.snapshot.generation {
+            return false;
+        }
+        let grant = || state.compare_exchange(pending, sent, Ordering::AcqRel, Ordering::Acquire).is_ok();
+        if self.snapshot.id() > 0 { return grant(); }
+        let Ok(items) = self.core.session.0.try_lock() else { return false; };
+        !items.is_privacy_pending(self.snapshot.id())
+            && items.iter().any(|entry| entry.id == self.snapshot.id() && entry == self.snapshot.snapshot.as_ref())
+            && grant()
+    }
 }
 
 /// A relay shortcut may send only the current plain text. Use local history

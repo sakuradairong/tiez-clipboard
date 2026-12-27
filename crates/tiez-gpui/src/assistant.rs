@@ -11,7 +11,7 @@ use std::time::Duration;
 use tiez_core::Core;
 use tiez_core::error::{AppError, AppResult};
 use tiez_core::infrastructure::repository::settings_repo::SettingsRepository;
-use tiez_core::services::exchange::AssistantText;
+use tiez_core::services::exchange::{AssistantText, UploadPermit};
 
 const PROFILES: &str = "ai_profiles";
 const LIMIT: usize = 16;
@@ -205,6 +205,12 @@ pub struct Choice {
     pub language: String,
     budget: u32,
 }
+impl Choice {
+    fn matches(&self, other: &Self) -> bool {
+        self.task.key() == other.task.key() && self.profile == other.profile
+            && self.language == other.language && self.budget == other.budget
+    }
+}
 #[derive(Clone)]
 pub struct Output {
     pub origin: AssistantText,
@@ -290,8 +296,8 @@ const CLOSED: u8 = 3;
 /// leave an independent task with a copy of the outgoing bytes.
 struct ConfirmedBody {
     bytes: Option<bytes::Bytes>,
-    authorize: Option<(Core, AssistantText)>,
-    checking: Option<tokio::task::JoinHandle<bool>>,
+    authorize: Option<(Core, AssistantText, Choice, reqwest::header::HeaderValue)>,
+    checking: Option<tokio::task::JoinHandle<Option<UploadPermit>>>,
     cancelled: Arc<AtomicBool>,
     state: Arc<AtomicU8>,
     expires: std::time::Instant,
@@ -312,20 +318,28 @@ impl http_body::Body for ConfirmedBody {
     ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
         use std::{future::Future, pin::Pin, task::Poll};
         if self.bytes.is_none() { return Poll::Ready(None); }
-        if let Some((core, origin)) = self.authorize.take() {
+        if let Some((core, origin, selected, auth)) = self.authorize.take() {
             if let Some(guard) = shutdown::try_enter(shutdown::WriteKind::Other) {
                 self.checking = Some(tokio::task::spawn_blocking(move || {
                     let _guard = guard;
-                    require_enabled(&core).is_ok() && origin.validate(&core).is_ok()
+                    origin.confirm_upload(core, |core| {
+                        require_enabled(core)?;
+                        let profiles = library(core)?;
+                        if !choose(core, &profiles)?.iter().any(|c| c.matches(&selected))
+                            || authorization(&profiles, &selected.profile)?.1 != auth {
+                            return Err(invalid("模型配置已更改，请重新确认。"));
+                        }
+                        Ok(())
+                    }).ok()
                 }));
             }
         }
         if let Some(task) = &mut self.checking {
-            let valid = std::task::ready!(Pin::new(task).poll(cx)).unwrap_or(false);
+            let permit = std::task::ready!(Pin::new(task).poll(cx)).ok().flatten();
             self.checking = None;
-            if valid && !shutdown::requested() && !self.cancelled.load(Ordering::Acquire)
+            if !shutdown::requested() && !self.cancelled.load(Ordering::Acquire)
                 && std::time::Instant::now() < self.expires
-                && self.state.compare_exchange(WAITING, RELEASED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+                && permit.is_some_and(|p| p.release(&self.state, WAITING, RELEASED))
             {
                 return Poll::Ready(self.bytes.take().map(|b| Ok(http_body::Frame::data(b))));
             }
@@ -361,8 +375,7 @@ fn process(core: &Core, runtime: &tokio::runtime::Runtime, job: &Job) -> AppResu
     let Some((origin, selected)) = &job.send else {
         return Ok(Stage::Prepared { origin: AssistantText::load(core, job.id)?, choices });
     };
-    let chosen = choices.into_iter().find(|c| c.task.key() == selected.task.key()
-        && c.profile == selected.profile && c.language == selected.language && c.budget == selected.budget)
+    let chosen = choices.into_iter().find(|c| c.matches(selected))
         .ok_or_else(|| invalid("模型配置已更改，请重新确认。"))?;
     let (key, auth) = authorization(&profiles, &chosen.profile)?;
     let client = client(45)?;
@@ -380,7 +393,7 @@ fn process(core: &Core, runtime: &tokio::runtime::Runtime, job: &Job) -> AppResu
     let state = Arc::new(AtomicU8::new(WAITING));
     let confirmed = ConfirmedBody {
         bytes: Some(serde_json::to_vec(&body).map_err(|_| invalid("无法生成 AI 请求。"))?.into()),
-        authorize: Some((core.clone(), origin.clone())), checking: None,
+        authorize: Some((core.clone(), origin.clone(), chosen.clone(), auth.clone())), checking: None,
         cancelled: job.cancelled.clone(), state: state.clone(),
         expires: std::time::Instant::now() + Duration::from_secs(45),
     };
