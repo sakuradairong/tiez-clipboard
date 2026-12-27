@@ -26,6 +26,68 @@ const MAX_BYTES: usize = 4 * 1024 * 1024;
 const PREF_BYTES: usize = 32 * 1024;
 const IMPORT_SOURCE: &str = "本地 JSON 导入";
 
+/// A local text snapshot approved for the assistant. The UI can show the
+/// exact text but cannot replace it, forge a revision, or promote an image.
+#[derive(Clone, PartialEq, Eq)]
+pub struct AssistantText {
+    snapshot: std::sync::Arc<ClipboardEntry>,
+    revision: Option<i64>,
+    generation: u64,
+}
+
+impl std::fmt::Debug for AssistantText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("AssistantText") }
+}
+
+impl AssistantText {
+    pub fn load(core: &Core, id: i64) -> AppResult<Self> {
+        let denied = || AppError::Validation(
+            "仅允许发送可核实本机来源的公开文本。敏感、加密、待核对、来源不明或超过检查上限的条目已拦截。".into(),
+        );
+        if id == 0 { return Err(denied()); }
+        let policy = DisclosurePolicy::read(core)?;
+        let (row, revision) = if id < 0 {
+            (core.public_snapshot(id).map_err(|_| denied())?.entry, None)
+        } else {
+            // Gate against both tag stores and the *stored* encrypted fields
+            // before any content fetch. Never decrypt a protected row for AI.
+            let conn = core.db.conn.lock().map_err(|_| denied())?;
+            let sql = format!("SELECT content_type,content,preview,html_content,source_app,source_app_path,timestamp,
+                tags,sync_updated_at FROM clipboard_history ch
+                WHERE id=?1 AND ch.is_external=0 AND ch.content_type IN ('text','code','url','rich_text')
+                AND length(CAST(ch.content AS BLOB))<=32768 AND length(CAST(ch.preview AS BLOB))<=32768
+                AND COALESCE(length(CAST(ch.html_content AS BLOB)),0)<=32768
+                AND length(CAST(ch.source_app AS BLOB))<=2048 AND length(CAST(ch.source_app_path AS BLOB))<=4096
+                AND length(CAST(ch.tags AS BLOB))<=32768 AND {}", database::public_history_payload_sql());
+            conn.query_row(&sql, [id], |r| {
+                let tags: String = r.get(7)?;
+                Ok((ClipboardEntry {
+                    id, content_type: r.get(0)?, content: r.get(1)?, preview: r.get(2)?, html_content: r.get(3)?,
+                    source_app: r.get(4)?, source_app_path: r.get(5)?, timestamp: r.get(6)?,
+                    tags: serde_json::from_str(&tags).map_err(|_| rusqlite::Error::InvalidQuery)?,
+                    is_pinned: false, pinned_order: 0, use_count: 0, is_external: false, file_preview_exists: false,
+                }, Some(r.get(8)?)))
+            }).map_err(|_| denied())?
+        };
+        if !database::is_text_type(&row.content_type) || row.is_external || row.content.chars().nth(10000).is_some()
+            || export_origin(&row.source_app, row.source_app_path.as_deref(), &row.content_type,
+                row.is_external, &row.content, &row.preview, row.html_content.as_deref()) != ExportOrigin::Local
+            || !policy.allows(&row.content)
+            || [&row.preview[..], row.html_content.as_deref().unwrap_or_default()].into_iter()
+                .any(|v| !v.is_empty() && !policy.allows(v))
+            || !policy.current(core) { return Err(denied()); }
+        Ok(Self { snapshot: std::sync::Arc::new(row), revision, generation: policy.generation })
+    }
+
+    pub fn text(&self) -> &str { &self.snapshot.content }
+    pub fn id(&self) -> i64 { self.snapshot.id }
+
+    pub fn validate(&self, core: &Core) -> AppResult<()> {
+        if Self::load(core, self.id())? != *self { return Err(changed()); }
+        Ok(())
+    }
+}
+
 fn invalid() -> AppError {
     AppError::Validation("交换文件格式、版本、字段或大小不符合要求。".into())
 }

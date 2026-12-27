@@ -297,6 +297,28 @@ impl ClipboardWrite for ExplicitCopy {
 /// Never re-resolve a changed row or enter the focus/keystroke paste path.
 impl crate::Core {
     #[cfg(windows)]
+    pub async fn copy_assistant_result(
+        &self, origin: &super::exchange::AssistantText, text: &str, sequence: u32,
+    ) -> AppResult<()> {
+        origin.validate(self)?;
+        let owner = ExplicitCopy {
+            panel: self.host.panel_hwnd().filter(|h| *h != 0)
+                .ok_or_else(|| AppError::Validation("复制窗口已关闭。".into()))?,
+            sequence: sequence.into(),
+        };
+        prepare_saved_with_guard(self, text, "text", None, false, Some(&owner)).await
+    }
+
+    #[cfg(windows)]
+    pub async fn paste_assistant_result(
+        &self, origin: &super::exchange::AssistantText, text: String, destination: PanelPaste,
+    ) -> AppResult<()> {
+        origin.validate(self)?;
+        destination.check().map_err(AppError::Validation)?;
+        paste_content_transiently(self, &self.db, &self.session, text, "text".into(), 0, Some(false), destination).await
+    }
+
+    #[cfg(windows)]
     pub async fn copy_public_entry(&self, id: i64) -> AppResult<()> {
         let owner = ExplicitCopy {
             panel: self.host.panel_hwnd().filter(|h| *h != 0)

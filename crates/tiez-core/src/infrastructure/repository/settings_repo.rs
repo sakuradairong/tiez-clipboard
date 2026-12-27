@@ -157,12 +157,42 @@ impl SqliteSettingsRepository {
         }
         value.to_string()
     }
+
+    /// Read protected connection options without treating corrupt ciphertext
+    /// as an empty secret. Never call Windows credential APIs under SQLite.
+    pub fn protected(&self, key: &str) -> Result<Option<String>> {
+        if !is_sensitive_key(key) { return Err(rusqlite::Error::InvalidQuery); }
+        let value = self.read_stored(key)?;
+        value.map(|s| {
+            if Self::should_try_decrypt(key, &s) {
+                Self::try_decrypt_legacy_or_sensitive(key, &s).ok_or(rusqlite::Error::InvalidQuery)
+            } else { Ok(Self::strip_plain_prefixes(&s).to_owned()) }
+        }).transpose()
+    }
+
+    fn read_stored(&self, key: &str) -> Result<Option<String>> {
+        use rusqlite::OptionalExtension;
+        let conn = self.conn.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+        conn.query_row("SELECT value FROM settings WHERE key=?1", [key], |row| row.get(0)).optional()
+    }
+
+    fn decode(&self, key: &str, stored: String) -> Result<String> {
+        let value = self.maybe_decrypt(key, &stored);
+        // A concurrent save always wins against the migration.
+        if is_sensitive_key(key) && Self::encrypted_payload(&stored).is_none() {
+            let encrypted = self.maybe_encrypt(key, &value)?;
+            self.conn.lock().map_err(|_| rusqlite::Error::InvalidQuery)?.execute(
+                "UPDATE settings SET value=?1 WHERE key=?2 AND value=?3", params![encrypted, key, stored],
+            )?;
+        }
+        Ok(value)
+    }
 }
 
 impl SettingsRepository for SqliteSettingsRepository {
     fn set(&self, key: &str, value: &str) -> Result<()> {
-        let conn = self.conn.lock().unwrap();
         let final_value = self.maybe_encrypt(key, value)?;
+        let conn = self.conn.lock().unwrap();
 
         conn.execute(
             "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
@@ -174,14 +204,15 @@ impl SettingsRepository for SqliteSettingsRepository {
     }
 
     fn set_many(&self, settings: &HashMap<String, String>) -> Result<()> {
+        let mut entries = settings.iter().map(|(k,v)| self.maybe_encrypt(k, v).map(|s| (k,s)))
+            .collect::<Result<Vec<_>>>()?;
+        entries.sort_by(|(left, _), (right, _)| left.cmp(right));
         let mut conn = self.conn.lock().unwrap();
         let transaction = conn.transaction()?;
-        let mut entries: Vec<_> = settings.iter().collect();
-        entries.sort_by(|(left, _), (right, _)| left.cmp(right));
         for (key, value) in entries {
             transaction.execute(
                 "INSERT OR REPLACE INTO settings (key, value) VALUES (?, ?)",
-                params![key, self.maybe_encrypt(key, value)?],
+                params![key, value],
             )?;
         }
         transaction.commit()?;
@@ -191,24 +222,7 @@ impl SettingsRepository for SqliteSettingsRepository {
     }
 
     fn get(&self, key: &str) -> Result<Option<String>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT value FROM settings WHERE key = ?")?;
-        let mut rows = stmt.query(params![key])?;
-
-        if let Some(row) = rows.next()? {
-            let value: String = row.get(0)?;
-            let decrypted = self.maybe_decrypt(key, &value);
-
-            // Never use failed decryption as input to a migration write.
-            if is_sensitive_key(key) && Self::encrypted_payload(&value).is_none() {
-                let encrypted = self.maybe_encrypt(key, &decrypted)?;
-                conn.execute("UPDATE settings SET value = ?1 WHERE key = ?2", params![encrypted, key])?;
-            }
-
-            Ok(Some(decrypted))
-        } else {
-            Ok(None)
-        }
+        self.read_stored(key)?.map(|stored| self.decode(key, stored)).transpose()
     }
 
     fn get_all(&self) -> Result<HashMap<String, String>> {
@@ -218,20 +232,10 @@ impl SettingsRepository for SqliteSettingsRepository {
             Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
         })?;
 
-        let mut settings = HashMap::new();
-        for row in rows {
-            let (key, value) = row?;
-            let decrypted = self.maybe_decrypt(&key, &value);
-
-            // Never use failed decryption as input to a migration write.
-            if is_sensitive_key(&key) && Self::encrypted_payload(&value).is_none() {
-                let encrypted = self.maybe_encrypt(&key, &decrypted)?;
-                conn.execute("UPDATE settings SET value = ?1 WHERE key = ?2", params![encrypted, &key])?;
-            }
-
-            settings.insert(key, decrypted);
-        }
-        Ok(settings)
+        let raw = rows.collect::<Result<Vec<_>>>()?;
+        drop(stmt);
+        drop(conn);
+        raw.into_iter().map(|(key, value)| self.decode(&key, value).map(|s| (key, s))).collect()
     }
 
     fn clear(&self) -> Result<()> {

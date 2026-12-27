@@ -30,6 +30,9 @@ pub enum OpRequest {
     TagItems { tag: String, epoch: u64 },
     Content { id: i64 },
     CopyEntry { id: i64, epoch: u32 },
+    Assistant(crate::assistant::Job),
+    CopyAnswer { output: crate::assistant::Output, epoch: u32, sequence: u32 },
+    PasteAnswer { output: crate::assistant::Output, destination: tiez_core::services::clipboard_ops::PanelPaste },
     LoadTextEdit { id: i64, token: u64 },
     SaveTextEdit { expected: std::sync::Arc<tiez_core::EntrySnapshot>, text: String, token: u64 },
     OpenDefault { id: i64, epoch: u32, active: bool, reveal: bool },
@@ -95,6 +98,7 @@ pub enum OpReply {
     TagItemsDone { tag: String, entries: Vec<ClipboardEntry>, epoch: u64, error: Option<String> },
     ContentDone { id: i64, text: String, error: Option<String> },
     Copied { epoch: u32, result: Result<(), String> },
+    Assistant(crate::assistant::Response),
     TextEditLoaded { token: u64, result: Result<tiez_core::EntrySnapshot, String> },
     TextEditSaved { token: u64, result: Result<(), String> },
     Opened { epoch: u32, active: bool, result: Result<(), String> },
@@ -182,6 +186,10 @@ fn worker_loop(
     runtime: &'static tokio::runtime::Runtime,
 ) {
     while let Ok(req) = rx.recv() {
+        if let OpRequest::Assistant(job) = req {
+            crate::assistant::start(core.clone(), runtime, job, ui_tx.clone());
+            continue;
+        }
         if let OpRequest::CardThumbnail(request) = req {
             request.run(&core);
             continue;
@@ -206,9 +214,19 @@ fn handle(
     requeue: &Sender<OpRequest>,
 ) -> OpReply {
     match req {
+        OpRequest::Assistant(_) => unreachable!("handled in the worker loop"),
+        OpRequest::CopyAnswer { output, epoch, sequence } => OpReply::Copied {
+            epoch, result: runtime.block_on(core.copy_assistant_result(&output.origin, &output.text, sequence))
+                .map_err(|e| e.to_string()),
+        },
+        OpRequest::PasteAnswer { output, destination } => {
+            let result = runtime.block_on(core.paste_assistant_result(&output.origin, output.text, destination))
+                .map(|()| "AI 结果已发送粘贴按键。".into()).map_err(|e| e.to_string());
+            OpReply::PasteDone { result }
+        }
         OpRequest::Configure(command) => OpReply::Configured {
             result: command.execute(core).map_err(|e| e.to_string()),
-            settings: tiez_core::services::settings::get_settings(&core.db).ok(),
+            settings: crate::assistant::ui_settings(core).ok(),
         },
         OpRequest::PasteShortcut { action, destination } => {
             use crate::win32::hotkeys::Action;
@@ -384,7 +402,7 @@ fn handle(
             Err(e) => OpReply::SettingSaved { key, value, error: Some(e) },
         },
         OpRequest::GetSettings => {
-            OpReply::Settings(tiez_core::services::settings::get_settings(&core.db).unwrap_or_default())
+            OpReply::Settings(crate::assistant::ui_settings(core).unwrap_or_default())
         }
         OpRequest::SaveAppearance { settings } => {
             // No Tauri asset scope in this host: the GPUI panel reads the

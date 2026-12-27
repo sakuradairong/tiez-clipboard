@@ -20,6 +20,7 @@
 
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod assistant;
 mod card_layout;
 mod extensions;
 mod host;
@@ -189,7 +190,7 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
     );
 
     // Settings snapshot before the window exists (sync DB read at boot).
-    let settings = tiez_core::services::settings::get_settings(&core.db).unwrap_or_default();
+    let settings = assistant::ui_settings(&core).unwrap_or_default();
     let color_mode = settings.get("app.color_mode").cloned().unwrap_or_else(|| "system".into());
     let start_light = match color_mode.as_str() {
         "light" => true,

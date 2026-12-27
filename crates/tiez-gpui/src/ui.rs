@@ -549,6 +549,12 @@ fn render_menu(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEleme
                 cx.notify();
             }))))
             .child(menu_item("menu-copy", "复制到剪贴板", theme.accent, cx.listener(move |m, _, _, cx| m.copy_or_edit(target, false, cx))))
+            .when(model.ai_enabled && model.entries.iter().any(|e| e.id == target.id
+                && tiez_core::database::is_text_type(&e.content_type)
+                && !tiez_core::database::has_sensitive_tag(&e.tags)), |menu| {
+                menu.child(menu_item("menu-ai", "AI 助手 · 确认发送内容…", theme.accent,
+                    cx.listener(move |m, _, _, cx| m.open_assistant(target, cx))))
+            })
             .when(model.entries.iter().any(|e| e.id == target.id && matches!(e.content_type.as_str(), "text" | "code")), |menu| {
                 menu.child(menu_item("menu-edit", "编辑正文", theme.accent, cx.listener(move |m, _, _, cx| m.copy_or_edit(target, true, cx))))
             })
@@ -623,6 +629,7 @@ fn render_footer(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
 fn render_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElement {
     match &model.overlay {
         Overlay::None => div().into_any_element(),
+        Overlay::Assistant(view) => render_assistant(view, cx),
         Overlay::TextLoading { .. } => overlay_backdrop(cx).p_3().child("正在读取正文…").into_any_element(),
         Overlay::TextEditor => {
             let Some(draft) = &model.text_draft else { return div().into_any_element(); };
@@ -656,6 +663,49 @@ fn render_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEl
         Overlay::ConfirmDelete { .. } => render_confirm_delete(model, cx),
         Overlay::TagManager { .. } => render_tag_manager(model, cx),
     }
+}
+
+fn render_assistant(view: &crate::assistant::View, cx: &mut Context<PanelModel>) -> AnyElement {
+    use crate::assistant::Stage;
+    let token = view.token;
+    let accent = cx.theme().accent;
+    let mut body = v_flex().id("assistant-body").overflow_y_scroll().flex_1().min_h_0().gap_2().text_size(px(12.));
+    match &view.stage {
+        None => body = body.child("正在处理…关闭可取消等待，已发出的内容无法撤回。"),
+        Some(Err(message)) => body = body.child(SharedString::from(message.clone())),
+        Some(Ok(Stage::Prepared { origin, choices })) => {
+            body = body.child("点选任务即向对应服务发送下方正文。请先核对内容和地址。");
+            for (index, choice) in choices.iter().enumerate() {
+                let lang = if matches!(choice.task, crate::assistant::Task::Translate) {
+                    format!(" · {}", choice.language)
+                } else { String::new() };
+                body = body.child(v_flex().flex_none().w_full().gap_1()
+                    .child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground)
+                        .child(SharedString::from(format!("{}{}\n{}", choice.profile.model, lang, choice.profile.base_url))))
+                    .child(menu_item(choice.task.key(), choice.task.title(), accent, cx.listener(move |m, _, _, cx| {
+                        m.send_assistant(token, index, cx);
+                    }))));
+            }
+            body = body.child(div().flex_none().p_2().rounded_md().bg(cx.theme().secondary)
+                .child(SharedString::from(origin.text().to_owned())));
+        }
+        Some(Ok(Stage::Finished(output))) => {
+            body = body.child(menu_item("copy-answer", "复制结果", accent, cx.listener(move |m, _, _, cx| m.use_answer(token, false, cx))))
+                .child(menu_item("paste-answer", "粘贴到目标窗口", accent, cx.listener(move |m, _, _, cx| m.use_answer(token, true, cx))))
+                .child(div().flex_none().p_2().rounded_md().bg(cx.theme().secondary)
+                    .child(SharedString::from(output.text.clone())));
+        }
+    }
+    overlay_backdrop(cx).p_3().gap_2()
+        .child(div().text_size(px(14.)).child(SharedString::from(format!("AI 助手 · #{}", view.id))))
+        .child(body)
+        .child(menu_item("ai-close", if view.stage.is_none() { "取消 · Esc" } else { "关闭 · Esc" }, accent,
+            cx.listener(move |m, _, _, cx| {
+                if matches!(&m.overlay, Overlay::Assistant(v) if v.token == token) {
+                    m.overlay = Overlay::None;
+                    cx.notify();
+                }
+            }))).into_any_element()
 }
 
 fn overlay_backdrop(cx: &Context<PanelModel>) -> Div {

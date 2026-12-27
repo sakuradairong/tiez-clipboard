@@ -176,6 +176,7 @@ pub struct TextDraft {
 #[derive(Debug)]
 pub enum Overlay {
     None,
+    Assistant(crate::assistant::View),
     TextLoading { target: ListTarget, token: u64 },
     TextEditor,
     /// Tag editor for one entry: toggled existing tags + a free-input field.
@@ -326,6 +327,7 @@ pub struct PanelModel {
     /// Settings-center window (opened on demand, hidden instead of closed).
     pub settings_page: Option<Entity<settings::SettingsModel>>,
     pub options: crate::panel_options::Options,
+    pub ai_enabled: bool,
     pub settings_open: bool,
     pub tools_open: bool,
     pub action_menu: Option<ListTarget>,
@@ -478,6 +480,7 @@ impl PanelModel {
             bg_decoding: false,
             settings_page: None,
             options: Default::default(),
+            ai_enabled: false,
             settings_open: false,
             tools_open: false,
             action_menu: None,
@@ -572,6 +575,7 @@ impl PanelModel {
             }
             E::ClipboardChanged => {
                 self.counters.clipboard_changed += 1;
+                if matches!(&self.overlay, Overlay::Assistant(_)) { self.overlay = Overlay::None; }
                 // Broader change (dedup, pin reorder, sync): refresh view.
                 self.thumbnails.clear(cx);
                 self.hover_preview_ended(cx);
@@ -702,6 +706,7 @@ impl PanelModel {
                 }
             }
             WinEvent::PanelHidden => {
+                if matches!(&self.overlay, Overlay::Assistant(_)) { self.overlay = Overlay::None; }
                 self.invalidate_list_actions();
                 // Core-initiated hide (paste flow): mirror the state so the
                 // next hotkey toggle shows instead of hides.
@@ -849,6 +854,9 @@ impl PanelModel {
     }
 
     fn invalidate_changed_target(&mut self, id: i64) {
+        if matches!(&self.overlay, Overlay::Assistant(view) if view.id == id) {
+            self.overlay = Overlay::None;
+        }
         if self.action_menu.is_some_and(|target| target.id == id)
             || matches!(self.overlay, Overlay::ConfirmDelete { target, .. } if target.id == id)
         {
@@ -1298,6 +1306,13 @@ impl PanelModel {
                 self.apply_entries(entries, keep, cx);
             }
             OpReply::ContentDone { .. } => {}
+            OpReply::Assistant(response) => {
+                let Overlay::Assistant(view) = &mut self.overlay else { return; };
+                if response.token == view.token && view.stage.is_none() {
+                    view.stage = Some(response.result);
+                    cx.notify();
+                }
+            }
             OpReply::Copied { epoch, result } => {
                 if self.visible && self.panel_epoch == epoch {
                     self.status_hint = Some(match result {
@@ -1572,7 +1587,10 @@ impl PanelModel {
                         }
                         self.paste_status = Some(message);
                     }
-                    Err(e) => { self.status_hint = Some(format!("粘贴失败: {e}")); self.paste_status = self.status_hint.clone(); }
+                    Err(e) => {
+                        if matches!(self.overlay, Overlay::Assistant(_)) { self.overlay = Overlay::None; }
+                        self.status_hint = Some(format!("粘贴失败: {e}")); self.paste_status = self.status_hint.clone();
+                    }
                 }
                 cx.notify();
             }
@@ -1590,6 +1608,8 @@ impl PanelModel {
         cx: &mut Context<Self>,
     ) {
         self.options.apply(map);
+        self.ai_enabled = map.get("ai_enabled").is_some_and(|v| v == "true");
+        if !self.ai_enabled && matches!(&self.overlay, Overlay::Assistant(_)) { self.overlay = Overlay::None; }
         let old_theme = (self.theme_id.clone(), self.light, self.customization.clone());
         let old_fonts = (self.item_font_size, self.tag_font_size);
         let old_opacity = self.custom_background_opacity;
@@ -1800,7 +1820,7 @@ impl PanelModel {
                 cx.notify();
             }
             Overlay::TextEditor => cx.propagate(),
-            Overlay::TextLoading { .. } | Overlay::TagEditorLoading { .. } => {}
+            Overlay::TextLoading { .. } | Overlay::TagEditorLoading { .. } | Overlay::Assistant(_) => {}
             Overlay::None => self.paste_selected(true, window, cx),
         }
     }
@@ -2350,6 +2370,57 @@ impl PanelModel {
             expected: draft.expected.clone(), text, token,
         }).is_ok().then_some(token);
         draft.error = draft.request.is_none().then(|| "操作线程已停止，正文保存失败。".into());
+        cx.notify();
+    }
+
+    pub(crate) fn open_assistant(&mut self, target: ListTarget, cx: &mut Context<Self>) {
+        if !self.visible || self.desktop.quitting || self.pasting || !self.ai_enabled
+            || !self.take_menu_target(target) { return; }
+        self.hover_preview_ended(cx);
+        self.overlay_token = self.overlay_token.wrapping_add(1);
+        let token = self.overlay_token;
+        let id = target.id;
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let job = crate::assistant::Job { token, id, cancelled: cancelled.clone(), send: None };
+        let stage = self.ops_tx.send(OpRequest::Assistant(job)).err()
+            .map(|_| Err("无法读取原条目，后台服务已停止。".into()));
+        self.overlay = Overlay::Assistant(crate::assistant::View { token, id, cancelled, stage });
+        cx.notify();
+    }
+
+    pub(crate) fn send_assistant(&mut self, shown: u64, index: usize, cx: &mut Context<Self>) {
+        if !self.visible || self.desktop.quitting || !self.ai_enabled { return; }
+        let Overlay::Assistant(view) = &mut self.overlay else { return; };
+        if view.token != shown { return; }
+        let Some(Ok(crate::assistant::Stage::Prepared { origin, choices })) = &view.stage else { return; };
+        let Some(choice) = choices.get(index) else { return; };
+        self.overlay_token = self.overlay_token.wrapping_add(1);
+        view.token = self.overlay_token;
+        let job = crate::assistant::Job {
+            token: view.token, id: view.id, cancelled: view.cancelled.clone(),
+            send: Some((origin.clone(), choice.clone())),
+        };
+        view.stage = self.ops_tx.send(OpRequest::Assistant(job)).err()
+            .map(|_| Err("AI 后台服务已停止。".into()));
+        cx.notify();
+    }
+
+    pub(crate) fn use_answer(&mut self, token: u64, paste: bool, cx: &mut Context<Self>) {
+        if !self.visible || self.desktop.quitting || self.pasting { return; }
+        let Overlay::Assistant(view) = &self.overlay else { return; };
+        if view.token != token { return; }
+        let Some(Ok(crate::assistant::Stage::Finished(output))) = &view.stage else { return; };
+        let output = output.clone();
+        if paste {
+            self.submit_paste(cx, None, |destination| OpRequest::PasteAnswer { output, destination });
+            if !self.pasting { self.overlay = Overlay::None; }
+        } else {
+            let sequence = tiez_core::infrastructure::windows_api::win_clipboard::get_clipboard_sequence_number();
+            self.overlay = Overlay::None;
+            if self.ops_tx.send(OpRequest::CopyAnswer { output, epoch: self.panel_epoch, sequence }).is_err() {
+                self.status_hint = Some("复制失败，后台服务已停止。".into());
+            }
+        }
         cx.notify();
     }
 

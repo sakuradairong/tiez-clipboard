@@ -9,6 +9,7 @@ pub(crate) enum Command {
     Preference(&'static str, String),
     Exchange(tiez_core::services::exchange::Action, String, String),
     OpenFolder { exchange: bool },
+    Ai(crate::assistant::Change),
 }
 
 // Configuration drafts may contain credentials. Don't derive Debug here.
@@ -22,6 +23,7 @@ impl Command {
     pub(crate) fn execute(self, core: &tiez_core::Core) -> AppResult<String> {
         match self {
             Self::Hotkeys(draft) => crate::win32::hotkeys::save(core, draft),
+            Self::Ai(change) => crate::assistant::save(core, change),
             Self::Exchange(action, name, cursor) => tiez_core::services::exchange::execute(core, action, name, cursor),
             Self::OpenFolder { exchange } => {
                 tiez_core::services::exchange::open_folder(core, exchange, crate::win32::open_default)?;
@@ -44,12 +46,18 @@ pub(super) struct Draft {
     pub fields: HashMap<&'static str, Entity<InputState>>,
     pub areas: HashMap<&'static str, Entity<TextareaState>>,
     pub import: Option<(tiez_core::services::exchange::Action, String)>,
+    pub ai_edit: Option<String>,
+    pub ai_delete: Option<String>,
+    pub ai_thinking: bool,
+    pub ai_saved: bool,
     pub busy: bool,
 }
 
 impl SettingsModel {
     pub(super) fn submit(&mut self, command: Command, cx: &mut Context<Self>) {
         if self.form.busy || self.reset_pending || !self.writes_enabled.load(Ordering::SeqCst) { return; }
+        self.form.ai_saved = matches!(&command, Command::Ai(crate::assistant::Change::Save { .. } | crate::assistant::Change::Delete(_)));
+        if self.form.ai_saved { self.form.fields.remove("ai-key"); }
         self.form.busy = self.ops_tx.send(OpRequest::Configure(command)).is_ok();
         self.hint = Some(if self.form.busy { "正在处理…".into() } else { "设置工作线程不可用。".into() });
         cx.notify();
