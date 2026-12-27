@@ -28,7 +28,7 @@ pub const FIELDS: [(&str, &str); 7] = [
 ];
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Action { Toggle, Search, Rich, Plain, Next, RelaySend, RelayFetch }
+pub enum Action { Toggle, Search, Rich, Plain, Next, RelaySend, RelayFetch, Edge { ticket: u64, row: usize } }
 
 type Map = Vec<(HotkeyCombo, Action)>;
 const ACTIONS: [Action; 7] = [Action::Toggle, Action::Search, Action::Rich, Action::Plain,
@@ -105,7 +105,19 @@ pub fn startup(values: &Values, combo: HotkeyCombo, disabled: bool) -> Map {
 struct Control {
     id: u32,
     tx: mpsc::Sender<Proposal>,
+    edge: mpsc::Sender<EdgeKeys>,
     forced: bool,
+}
+
+#[derive(Clone, Copy)]
+struct EdgeKeys { ticket: u64, modifiers: u32, rows: u16 }
+
+/// Temporary registrations exist only for this explicitly opted-in parked
+/// list. No key hook, keyboard polling or permanent digit shortcuts.
+pub fn edge_keys(ticket: u64, modifier: &str, rows: u16) {
+    let Some(control) = CONTROL.get() else { return; };
+    let modifiers = match modifier { "ctrl" => 2, "alt" => 1, _ => 0 };
+    if control.edge.send(EdgeKeys { ticket, modifiers, rows }).is_ok() { wake(control); }
 }
 
 struct Proposal {
@@ -184,6 +196,8 @@ pub(super) struct Pump {
     tx: smol::channel::Sender<UiMsg>,
     rx: mpsc::Receiver<Proposal>,
     active: Vec<Registration>,
+    edge: Vec<Registration>,
+    edge_rx: mpsc::Receiver<EdgeKeys>,
     pending: Option<Pending>,
     next: i32,
 }
@@ -199,8 +213,9 @@ fn release(registrations: &[Registration], keep: &[Registration]) {
 impl Pump {
     pub fn new(map: Map, fallback: HotkeyCombo, forced: bool, ui: smol::channel::Sender<UiMsg>) -> Self {
         let (tx, rx) = mpsc::channel();
-        let _ = CONTROL.set(Control { tx, forced, id: unsafe { GetCurrentThreadId() } });
-        let mut pump = Self { tx: ui, rx, active: Vec::new(), pending: None, next: 1 };
+        let (edge, edge_rx) = mpsc::channel();
+        let _ = CONTROL.set(Control { tx, edge, forced, id: unsafe { GetCurrentThreadId() } });
+        let mut pump = Self { tx: ui, rx, active: Vec::new(), edge: Vec::new(), edge_rx, pending: None, next: 1 };
         let mut conflicts = Vec::new();
         for (key, action) in map {
             if pump.active.iter().any(|r| r.combo == key) {
@@ -231,7 +246,7 @@ impl Pump {
         if let Some(old) = self.active.iter().find(|r| r.combo == combo) {
             return Some(Registration { action, ..*old });
         }
-        if self.next >= 0xbfff { return None; }
+        if self.next >= 0x8000 { return None; }
         let id = self.next;
         self.next += 1;
         unsafe { RegisterHotKey(None, id, HOT_KEY_MODIFIERS(combo.modifiers | MOD_NOREPEAT.0), combo.key) }.ok()?;
@@ -239,6 +254,24 @@ impl Pump {
     }
 
     pub fn reconcile(&mut self) {
+        if let Some(request) = self.edge_rx.try_iter().last() {
+            release(&self.edge, &[]);
+            self.edge.clear();
+            if self.pending.is_none() && request.modifiers != 0 {
+                for row in 0..9 {
+                    if request.rows & (1 << row) == 0 { continue; }
+                    let combo = HotkeyCombo { modifiers: request.modifiers, key: 0x31 + row as u32 };
+                    let id = 0x8000 + ((request.ticket % 1024) as i32) * 10 + row as i32;
+                    if unsafe { RegisterHotKey(None, id, HOT_KEY_MODIFIERS(combo.modifiers | MOD_NOREPEAT.0), combo.key) }.is_err() {
+                        release(&self.edge, &[]);
+                        self.edge.clear();
+                        let _ = self.tx.try_send(UiMsg::Win(WinEvent::HotkeyConflict(hotkey_label(combo))));
+                        break;
+                    }
+                    self.edge.push(Registration { id, combo, action: Action::Edge { ticket: request.ticket, row } });
+                }
+            }
+        }
         if let Some(pending) = self.pending.take() {
             match pending.request.finish.try_recv() {
                 Err(mpsc::TryRecvError::Empty) => { self.pending = Some(pending); return; }
@@ -269,7 +302,7 @@ impl Pump {
     }
 
     pub fn press(&self, id: i32) {
-        let Some(key) = self.active.iter().find(|r| r.id == id) else { return; };
+        let Some(key) = self.active.iter().chain(&self.edge).find(|r| r.id == id) else { return; };
         if self.pending.is_some() && key.action != Action::Toggle { return; }
         let event = match key.action {
             Action::Toggle => WinEvent::HotkeyToggle,
@@ -290,6 +323,7 @@ impl Pump {
 
 impl Drop for Pump {
     fn drop(&mut self) {
+        release(&self.edge, &[]);
         if let Some(pending) = &self.pending { release(&pending.fresh, &self.active); }
         release(&self.active, &[]);
         let _ = self.tx.try_send(UiMsg::Win(WinEvent::HotkeyReady { ok: false, label: String::new() }));

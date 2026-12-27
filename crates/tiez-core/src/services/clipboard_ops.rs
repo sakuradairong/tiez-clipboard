@@ -361,11 +361,46 @@ impl crate::Core {
     }
 }
 
+/// A hidden numeric shortcut may only refer to complete, visible text.
+/// Keep the payload out of diagnostic output. A truncated preview, protected
+/// item, verification code or other non-text card cannot authorize a paste.
+#[cfg(windows)]
+#[derive(Clone, PartialEq, Eq)]
+pub struct ParkedText {
+    id: i64,
+    at: i64,
+    kind: String,
+    content: String,
+    app: String,
+}
+
+#[cfg(windows)]
+impl std::fmt::Debug for ParkedText {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("ParkedText") }
+}
+
+#[cfg(windows)]
+impl ParkedText {
+    pub fn from_panel(row: &crate::database::ClipboardEntry) -> Option<Self> {
+        if !matches!(row.content_type.as_str(), "text" | "code" | "url")
+            || row.id == 0 || row.is_external || row.content.trim().is_empty()
+            || row.content.len() > 8192 || row.content.chars().nth(2000).is_some()
+            || row.source_app.len() > 1024 || row.html_content.is_some() || row.is_code_placeholder()
+            || crate::database::has_sensitive_tag(&row.tags)
+            || crate::domain::models::reserved_payload(&row.content, &row.preview, None)
+        { return None; }
+        Some(Self {
+            id: row.id, at: row.timestamp, kind: row.content_type.clone(),
+            content: row.content.clone(), app: row.source_app.clone(),
+        })
+    }
+}
+
 /// A global hotkey has no card to confirm private content. Bind exactly
 /// the public snapshot that was checked, never a replacement row.
 #[cfg(windows)]
 pub async fn paste_shortcut(
-    core: &crate::Core, sequential: bool, rich: bool, destination: PanelPaste,
+    core: &crate::Core, sequential: bool, rich: bool, parked: Option<ParkedText>, destination: PanelPaste,
 ) -> AppResult<()> {
     use super::paste_queue::revision;
     destination.validate_target().map_err(AppError::Validation)?;
@@ -378,7 +413,8 @@ pub async fn paste_shortcut(
     } else {
         None
     };
-    let id = if let Some((id, _, _)) = head { id } else {
+    let id = if let Some(item) = &parked { item.id }
+    else if let Some((id, _, _)) = head { id } else {
         super::history::get_clipboard_history(&core.db, &core.session, 1, 0, None, None)?
             .first().map(|entry| entry.id).ok_or_else(|| AppError::Validation("暂无可粘贴的历史。".into()))?
     };
@@ -391,6 +427,11 @@ pub async fn paste_shortcut(
         }
     }
     let entry = snapshot?.entry;
+    if let Some(expected) = parked {
+        if sequential || ParkedText::from_panel(&entry).as_ref() != Some(&expected) {
+            return Err(AppError::Validation("贴边收起后条目有变化，请展开面板再选择。".into()));
+        }
+    }
     if !rich && !is_text_type(&entry.content_type) {
         return Err(AppError::Validation("首条记录没有可粘贴的纯文本。".into()));
     }

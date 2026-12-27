@@ -65,7 +65,11 @@ pub enum OpRequest {
     LoadGlobalTagEdit { name: String, deleting: bool, token: u64 },
     ManageTag { token: u64, expected: Option<tiez_core::services::history::GlobalTagEdit>, name: String },
     DeleteTag { token: u64, expected: tiez_core::services::history::GlobalTagEdit },
-    PasteShortcut { action: crate::win32::hotkeys::Action, destination: tiez_core::services::clipboard_ops::PanelPaste },
+    PasteShortcut {
+        action: crate::win32::hotkeys::Action,
+        parked: Option<tiez_core::services::clipboard_ops::ParkedText>,
+        destination: tiez_core::services::clipboard_ops::PanelPaste,
+    },
     Configure(crate::settings::Command),
     Relay { send: bool, sequence: u32, at: std::time::Instant },
     ResetPreferences,
@@ -244,10 +248,10 @@ fn handle(
                 settings: if preview { None } else { crate::assistant::ui_settings(core).ok() },
             }
         }
-        OpRequest::PasteShortcut { action, destination } => {
+        OpRequest::PasteShortcut { action, parked, destination } => {
             use crate::win32::hotkeys::Action;
             let result = runtime.block_on(tiez_core::services::clipboard_ops::paste_shortcut(
-                core, action == Action::Next, action != Action::Plain, destination,
+                core, action == Action::Next, action != Action::Plain, parked, destination,
             ));
             OpReply::PasteDone { result: result.map(|_| "已发送粘贴按键".to_owned()).map_err(|e| e.to_string()) }
         }

@@ -90,7 +90,16 @@ impl SettingsModel {
                     m.submit(Command::Preference("app.quick_paste_modifier", key.into()), cx);
                 })).child(label));
         }
-        group.child(choices).into_any_element()
+        group = group.child(choices)
+            .child(section_title("贴边收起"))
+            .child(self.render_toggle_row("app.edge_docking", "钉住后移到屏幕顶部、左侧或右侧自动收起", self.val_bool("app.edge_docking"), cx))
+            .child(note("从面板内移出鼠标会收起，移回原边缘停留即可展开。编辑、拖动、设置及普通未钉住状态保持原样。", cx));
+        if self.val_bool("app.edge_docking") {
+            group = group.child(self.render_toggle_row("app.gpui_parked_digits", "贴边收起时临时注册数字快贴（仅 Ctrl 或 Alt）",
+                self.val_bool("app.gpui_parked_digits"), cx))
+                .child(note("仅为列表前 9 条中的完整公开文本占用全局组合键。5 分钟后、历史或设置变化、展开面板后自动释放。", cx));
+        }
+        group.into_any_element()
     }
 
     pub(super) fn exchange(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

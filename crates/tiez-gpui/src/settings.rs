@@ -199,11 +199,12 @@ enum Section { General, Clipboard, Appearance, Mqtt, Ai, DefaultApps, Data, Adva
 
 /// Defaults are taken from database::seed_defaults. Only settings actively
 /// owned by this host are reset; connection details and user assets survive.
-pub const INITIAL_PREFERENCES: [(&str, &str); 7] = [
+pub const INITIAL_PREFERENCES: [(&str, &str); 9] = [
     ("app.persistent", "false"), ("app.deduplicate", "true"),
     ("app.delete_after_paste", "false"), ("app.move_to_top_after_paste", "true"),
     ("app.capture_files", "false"), ("app.capture_rich_text", "false"),
     ("app.silent_start", "true"),
+    ("app.edge_docking", "false"), ("app.gpui_parked_digits", "false"),
 ];
 
 pub fn initial_appearance() -> HashMap<String, String> {

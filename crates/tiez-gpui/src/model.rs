@@ -20,6 +20,7 @@ use crate::{preview, settings, theme, ui, win32};
 use crate::{UiMsg, WinEvent};
 
 use tiez_core::domain::models::ClipboardEntry;
+mod edge;
 
 actions!(
     tiez_gpui,
@@ -269,6 +270,7 @@ pub struct PanelModel {
     global_tag_edit: Option<tiez_core::services::history::GlobalTagEdit>,
     pub shared: Arc<HostShared>,
     pub visible: bool,
+    edge: edge::Docking,
     pub(crate) panel_epoch: u32,
     last_outside: Option<win32::outside::Press>,
     pub(crate) picking_images: bool,
@@ -444,7 +446,7 @@ impl PanelModel {
             tags_info: HashMap::new(),
             tag_colors: HashMap::new(),
             shared,
-            visible: false, panel_epoch: 0, last_outside: None, picking_images: false,
+            visible: false, edge: edge::Docking::default(), panel_epoch: 0, last_outside: None, picking_images: false,
             pinned_mode: config.pinned,
             pasting: false,
             editing_target: None,
@@ -573,6 +575,9 @@ impl PanelModel {
 
     fn handle_core_event(&mut self, event: tiez_core::Event, window: &mut Window, cx: &mut Context<Self>) {
         use tiez_core::Event as E;
+        if matches!(&event, E::ClipboardUpdated(_) | E::ClipboardRemoved(_) | E::ClipboardChanged | E::SettingsChanged { .. }) {
+            self.edge.disarm();
+        }
         match event {
             E::ClipboardUpdated(entry) => {
                 self.counters.clipboard_updated += 1;
@@ -654,6 +659,10 @@ impl PanelModel {
             }
             WinEvent::HotkeyConflict(combo) => {
                 self.status_hint = Some(format!("快捷键 {combo} 不可用，请在设置中更换组合。"));
+                if !self.visible && self.edge.parked() {
+                    self.edge.disarm();
+                    self.desktop.notify("贴边数字快贴未启用", "组合键已被占用，请展开面板并更换修饰键。");
+                }
                 cx.notify();
             }
             WinEvent::HotkeySearch => {
@@ -680,8 +689,12 @@ impl PanelModel {
                     || self.picking_images || self.pin_drag_source.is_some() || self.editing_panel
                     || !matches!(self.overlay, Overlay::None) || self.input_is_composing(window, cx)
                 { return; }
+                let parked = if let win32::hotkeys::Action::Edge { ticket, row } = action {
+                    let Some(item) = self.edge_item(ticket, row) else { return; };
+                    Some(item)
+                } else { None };
                 self.submit_paste(cx, Some((target, sequence)), |destination| OpRequest::PasteShortcut {
-                    action, destination,
+                    action, parked, destination,
                 });
             }
             WinEvent::HotkeyToggle => {
@@ -845,6 +858,7 @@ impl PanelModel {
     }
 
     fn invalidate_list_actions(&mut self) {
+        self.edge.disarm();
         self.action_menu = None;
         if matches!(self.overlay, Overlay::ConfirmDelete { .. }) {
             self.overlay = Overlay::None;
@@ -1641,6 +1655,7 @@ impl PanelModel {
         cx: &mut Context<Self>,
     ) {
         self.options.apply(map);
+        self.configure_docking(map, window, cx);
         self.icons.enable(map.get("app.show_source_app_icon").is_none_or(|v| v != "false"), cx);
         let collapsed = map.get("app.pinned_collapsed").is_some_and(|v| v == "true");
         if self.pinned_collapsed != collapsed {
@@ -2105,6 +2120,7 @@ impl PanelModel {
 
     pub fn on_toggle_pin_mode(&mut self, _: &TogglePinModeAct, _w: &mut Window, cx: &mut Context<Self>) {
         self.pinned_mode = !self.pinned_mode;
+        self.edge.reset();
         self.panel_epoch = win32::outside::watch(self.visible && !self.pinned_mode, self.desktop.event_sender());
         self.shared
             .pinned
@@ -2754,7 +2770,9 @@ impl PanelModel {
         if !self.visible {
             self.thumbnails.on_summon(cx);
         }
-        if !win32::show_panel_near_cursor(
+        let restored = self.edge.restore(win32::HWND(hwnd as *mut _), self.width as i32, self.height as i32);
+        self.edge.reset();
+        if !restored && !win32::show_panel_near_cursor(
             win32::HWND(hwnd as *mut _), self.width as i32, self.height as i32, false,
         ) {
             self.status_hint = Some("无法显示剪贴板面板，请重试唤出。".into());
@@ -2799,6 +2817,7 @@ impl PanelModel {
     }
 
     pub fn hide_panel(&mut self, cx: &mut Context<Self>) {
+        self.edge.reset();
         self.desktop.dismiss_confirmation();
         self.invalidate_list_actions();
         if !self.desktop.can_hide_panel() && !self.desktop.quitting {
