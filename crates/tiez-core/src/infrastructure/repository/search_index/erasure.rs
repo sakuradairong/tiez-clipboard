@@ -85,10 +85,10 @@ impl Erasure {
     // Authenticate the exact SQLite image without decrypting/re-tokenizing
     // every external-content row on a clean restart.
     pub fn file_tag(
-        &self, mut file: std::fs::File, size: u64, interrupt: impl Fn() -> bool,
+        &self, mut file: std::fs::File, size: u64, domain: &'static [u8], interrupt: impl Fn() -> bool,
     ) -> Result<String> {
         use std::io::Read;
-        let secret = hmac::sign(&self.terms, b"tiez-search-file-seal-v1");
+        let secret = hmac::sign(&self.terms, domain);
         let mut mac = hmac::Context::with_key(&hmac::Key::new(hmac::HMAC_SHA256, secret.as_ref()));
         let mut buffer = vec![0; 256 * 1024];
         let mut remaining = size;

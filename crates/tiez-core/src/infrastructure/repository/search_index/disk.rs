@@ -3,7 +3,7 @@
 use crate::managed_file;
 use rusqlite::{params, Connection, OpenFlags};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -13,7 +13,7 @@ use super::{erasure::Erasure, Cache, Privacy, Result};
 pub(crate) const DIRECTORY: &str = "search-cache";
 const FILE: &str = "history.fts5";
 const PROOF: &str = "history.seal";
-const FORMAT: i64 = 6;
+const FORMAT: i64 = 7;
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 // The trigram window is formed before SQLite sees it. Each keyed gram is
 // exactly one ASCII token, including grams made from punctuation or spaces.
@@ -104,6 +104,11 @@ pub(crate) fn source_stamp(dir: &Path) -> Option<String> {
         }
     }
     let mut file = managed_file::open(&root, &root.join("clipboard.db"), OpenOptions::new().read(true)).ok()?;
+    stamp_of(&mut file)
+}
+
+fn stamp_of(file: &mut File) -> Option<String> {
+    file.rewind().ok()?;
     managed_file::require_single_link(&file).ok()?;
     let mut header = [0u8; 100];
     file.read_exact(&mut header).ok()?;
@@ -112,7 +117,14 @@ pub(crate) fn source_stamp(dir: &Path) -> Option<String> {
     let meta = file.metadata().ok()?;
     // Includes SQLite's file change counter, schema cookie and version-valid-for.
     let modified = meta.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()?;
-    Some(format!("{id}:{}:{}:{header:?}", meta.len(), modified.as_nanos()))
+    Some(format!("{id}:{}:{header:?}:{}", meta.len(), modified.as_nanos()))
+}
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct Recovery {
+    source: String,
+    index: String,
+    history: Option<String>,
 }
 
 pub(super) struct Lease {
@@ -123,6 +135,25 @@ pub(super) struct Lease {
 }
 
 impl Lease {
+    // Windows may defer the main file's last-write timestamp until after
+    // SQLite closes its write handle. A timestamp mismatch alone is never
+    // ignored. Permit reuse only with the same identity, size and header
+    // and a second, independent tag over the entire checkpointed image.
+    // This optional read has its own small slice of the exit budget. The
+    // normal fast path never reads the history body at startup.
+    fn history_tag(&self, key: &Erasure, stamp: &str, stop: impl Fn() -> bool) -> Result<String> {
+        let root = self.path.parent().and_then(Path::parent).ok_or_else(invalid)?;
+        let mut db = managed_file::open(root, &root.join("clipboard.db"), OpenOptions::new().read(true))?;
+        let len = db.metadata()?.len();
+        if stop() || len > MAX_BYTES || stamp_of(&mut db).as_deref() != Some(stamp) {
+            return Err(invalid().into());
+        }
+        db.rewind()?;
+        let tag = key.file_tag(db.try_clone()?, len, b"tiez-search-history-v1", stop)?;
+        if stamp_of(&mut db).as_deref() != Some(stamp) { return Err(invalid().into()); }
+        Ok(tag)
+    }
+
     fn context(
         &self, key: &Erasure, source: &str, policy: i64, interrupt: impl Fn() -> bool,
     ) -> Result<String> {
@@ -136,7 +167,7 @@ impl Lease {
         if len == 0 || len > MAX_BYTES || managed_file::identity(&self.file)? != id {
             return Err(invalid().into());
         }
-        let tag = key.file_tag(file, len, interrupt)?;
+        let tag = key.file_tag(file, len, b"tiez-search-file-seal-v1", interrupt)?;
         Ok(serde_json::to_string(&(FORMAT, source, policy, id.to_string(), len, tag))?)
     }
 
@@ -144,7 +175,17 @@ impl Lease {
         &self, source: &str, policy: i64, proof: &str, worker: &Arc<super::WriteLifecycle>,
     ) -> Result<(Connection, i64, Option<i64>, bool, Option<i64>, Arc<Erasure>)> {
         let (key, expected) = Erasure::restore(proof)?;
-        if self.context(&key, source, policy, || worker.closing())? != expected || worker.closing() {
+        let saved: Recovery = serde_json::from_str(&expected)?;
+        if source != saved.source {
+            let (current, _) = source.rsplit_once(':').ok_or_else(invalid)?;
+            let (original, _) = saved.source.rsplit_once(':').ok_or_else(invalid)?;
+            if current != original || saved.history.as_ref().ok_or_else(invalid)?
+                != &self.history_tag(&key, source, || worker.closing())?
+            {
+                return Err(invalid().into());
+            }
+        }
+        if self.context(&key, &saved.source, policy, || worker.closing())? != saved.index || worker.closing() {
             return Err(invalid().into());
         }
         // Unauthenticated bytes never reach SQLite, including schema parsing.
@@ -155,7 +196,7 @@ impl Lease {
         // interrupt committed history, or normal dirty-row work at shutdown.
         let closing = worker.clone();
         conn.progress_handler(2048, Some(move || closing.closing()));
-        let (watermark, cursor, ready, count) = validate(&conn, source, policy)?;
+        let (watermark, cursor, ready, count) = validate(&conn, &saved.source, policy)?;
         conn.progress_handler(0, None::<fn() -> bool>);
         Ok((conn, watermark, cursor, ready, count, key))
     }
@@ -399,7 +440,13 @@ pub(super) fn seal(cache: Cache, source: &str, prunable: Option<i32>, deadline: 
     if stopping() || write_stamp(&cache, source, prunable).is_err() { return discard(cache); }
     cache.conn.close().map_err(|(_, e)| e)?;
     let seal = || -> Result<()> {
-        let context = cache.lease.context(&cache.erasure, source, cache.privacy.key, stopping)?;
+        let index = cache.lease.context(&cache.erasure, source, cache.privacy.key, stopping)?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let until = Instant::now() + (remaining / 4).min(Duration::from_millis(900));
+        let history = if remaining > Duration::from_millis(600) {
+            cache.lease.history_tag(&cache.erasure, source, || Instant::now() >= until).ok()
+        } else { None };
+        let context = serde_json::to_string(&Recovery { source: source.to_owned(), index, history })?;
         let root = cache.lease.path.parent().ok_or_else(invalid)?;
         let proof = cache.erasure.proof(&context)?;
         if stopping() { return Err(invalid().into()); }
