@@ -8,7 +8,7 @@ impl SettingsModel {
         let mut root = v_flex().w_full().flex_none().gap_2()
             .child(section_title("验证码同步"))
             .child(note(format!("{} · {}", if enabled { "已启用" } else { "未启用" }, self.val(STATUS_KEY)), cx))
-            .child(note("只收 4–8 位数字验证码。最近一个码在本次会话中保留 5 分钟，点击卡片才会粘贴。断开或重配会清除。不会保存整条消息、写入云端或自动覆盖剪贴板。", cx));
+            .child(note("只收 4–8 位数字验证码。最新验证码最多保留 5 分钟，点击卡片输入一次后即移除。断开或重配会清除。不会保存整条消息、写入云端或自动覆盖剪贴板。", cx));
         if enabled {
             root = root.child(nav_card("mqtt-off", "关闭并断开", "保留连接设置。", cx.listener(|m, _, _, cx| {
                 m.submit(Command::Mqtt(Mqtt::Disable), cx);

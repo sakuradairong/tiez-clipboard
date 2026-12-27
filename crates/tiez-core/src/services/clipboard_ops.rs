@@ -483,7 +483,7 @@ pub(crate) fn resolve_entry_paste(
         )).transpose();
     }
     let entries = session.0.lock().map_err(|err| AppError::Internal(err.to_string()))?;
-    if entries.code.as_ref().is_some_and(|c| c.0 == id) {
+    if entries.code.as_ref().is_some_and(|c| c.id == id) {
         return Err(AppError::Validation("请点击验证码卡片直接输入。".into()));
     }
     let entry = entries.iter().find(|entry| entry.id == id).cloned();
@@ -593,12 +593,14 @@ pub(crate) fn paste_verification_code(core: &crate::Core, id: i64, destination: 
     wait_for_modifiers(|| destination.validate_target().map_err(AppError::Validation))?;
     let expired = || AppError::Validation("验证码已过期或已被替换。".into());
     let mut inputs = Vec::with_capacity(16);
-    {
-        let session = core.session.0.lock().map_err(|_| expired())?;
-        let (_, code, _) = session.code.as_ref().filter(|(current, _, until)| {
-            id == *current && std::time::Instant::now() < *until && session.iter().any(|entry| entry.id == id)
-        }).ok_or_else(expired)?;
-        for digit in code.bytes() {
+    destination.validate_target().map_err(AppError::Validation)?;
+    let (connected, expires) = {
+        let mut session = core.session.0.lock().map_err(|_| expired())?;
+        let position = session.iter().position(|entry| entry.id == id && entry.is_code_placeholder())
+            .filter(|_| session.is_privacy_pending(id)).ok_or_else(expired)?;
+        let code = session.code.as_ref().filter(|c| c.id == id && c.connected.load(Ordering::Acquire)
+            && std::time::Instant::now() < c.expires).ok_or_else(expired)?;
+        for digit in code.digits.bytes() {
             for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
                 inputs.push(INPUT {
                     r#type: INPUT_KEYBOARD,
@@ -606,8 +608,15 @@ pub(crate) fn paste_verification_code(core: &crate::Core, id: i64, destination: 
                 });
             }
         }
-    }
+        // Consume before SendInput. Partial input or a late focus failure
+        // must never allow this same slot to be replayed.
+        let validity = (code.connected.clone(), code.expires);
+        session.remove(position).ok_or_else(expired)?;
+        core.host.publish(crate::Event::ClipboardRemoved(id));
+        validity
+    };
     destination.validate_target().map_err(AppError::Validation)?;
+    if !connected.load(Ordering::Acquire) || std::time::Instant::now() >= expires { return Err(expired()); }
     let mut pending = Vec::new();
     let result = unsafe { send_paste_inputs(&inputs, &mut pending) };
     if !pending.is_empty() {

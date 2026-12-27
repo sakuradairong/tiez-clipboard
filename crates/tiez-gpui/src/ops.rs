@@ -63,7 +63,7 @@ pub enum OpRequest {
     InjectEntry { data: ClipboardData, source: String },
     /// Resolve and paste the full stored entry to the captured external target.
     /// Must run on the Tokio runtime (core sleeps with tokio::time).
-    PasteEntry { entry_id: i64, rich: bool, destination: tiez_core::services::clipboard_ops::PanelPaste },
+    PasteEntry { entry_id: i64, rich: bool, code_hint: bool, destination: tiez_core::services::clipboard_ops::PanelPaste },
     PasteEmoji(crate::extensions::EmojiRequest),
     LoadGlobalTagEdit { name: String, deleting: bool, token: u64 },
     ManageTag { token: u64, expected: Option<tiez_core::services::history::GlobalTagEdit>, name: String },
@@ -496,16 +496,15 @@ fn handle(
             tiez_core::services::clipboard::process_new_entry(core, data, Some(source), None);
             OpReply::Injected { kind, error: None }
         }
-        OpRequest::PasteEntry { entry_id, rich, destination } => {
+        OpRequest::PasteEntry { entry_id, rich, code_hint, destination } => {
             let result = runtime.block_on(core.paste_panel_entry(entry_id, rich, destination));
-            let result = result.map(|()| if rich {
+            let result = result.map(|()| if code_hint {
+                "已发送验证码输入按键。".to_owned()
+            } else if rich {
                 format!("已发送富文本粘贴按键，条目 #{entry_id}")
             } else {
                 format!("已发送纯文本粘贴按键，条目 #{entry_id}")
-            }).map_err(|error| match error {
-                tiez_core::error::AppError::Validation(message) => message,
-                other => other.to_string(),
-            });
+            }).map_err(|error| error.to_string());
             OpReply::PasteDone { result }
         }
         OpRequest::PasteEmoji(request) => OpReply::PasteDone {

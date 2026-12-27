@@ -1948,7 +1948,9 @@ impl PanelModel {
             || self.pin_drag_source.is_some() || self.input.read(cx).value().as_ref() != self.query.as_str()
             || !self.target_is_current(action) { return; }
         let entry_id = action.id;
-        self.submit_paste(cx, None, |destination| OpRequest::PasteEntry { entry_id, rich, destination });
+        let code_hint = self.row_for_entry(entry_id).and_then(|row| self.filtered.get(row))
+            .and_then(|&i| self.entries.get(i)).is_some_and(ClipboardEntry::is_code_placeholder);
+        self.submit_paste(cx, None, |destination| OpRequest::PasteEntry { entry_id, rich, code_hint, destination });
     }
 
     pub(crate) fn paste_emoji(

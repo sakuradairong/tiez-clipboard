@@ -333,7 +333,7 @@ impl Core {
         if entry_id < 0 {
             let code = {
                 let session = self.session.0.lock().map_err(|_| AppError::Internal("会话列表不可用。".into()))?;
-                session.code.as_ref().is_some_and(|c| c.0 == entry_id)
+                session.code.as_ref().is_some_and(|c| c.id == entry_id)
             };
             if code {
                 return clipboard_ops::paste_verification_code(self, entry_id, destination);

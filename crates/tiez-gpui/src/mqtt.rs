@@ -6,7 +6,8 @@ use rumqttc::{
     SubscribeReasonCode, Transport, tokio_rustls::rustls,
 };
 use std::collections::{HashMap, VecDeque};
-use std::sync::{OnceLock, Mutex};
+use std::sync::{Arc, OnceLock, Mutex, atomic::{AtomicBool, Ordering}};
+use std::hash::BuildHasher;
 use std::time::Duration;
 use tiez_core::Core;
 use tiez_core::error::{AppError, AppResult};
@@ -199,7 +200,12 @@ pub fn configure(core: &Core, action: Command) -> AppResult<String> {
     }
 }
 
-static CONTROL: OnceLock<watch::Sender<u64>> = OnceLock::new();
+struct Subscription {
+    generation: u64,
+    connected: Arc<AtomicBool>,
+}
+
+static CONTROL: OnceLock<watch::Sender<Subscription>> = OnceLock::new();
 static STATUS: Mutex<String> = Mutex::new(String::new());
 pub const STATUS_KEY: &str = "runtime.mqtt_status";
 
@@ -208,11 +214,17 @@ pub fn status() -> String {
 }
 
 pub fn reload() {
-    if let Some(tx) = CONTROL.get() { tx.send_modify(|v| *v = v.wrapping_add(1)); }
+    if let Some(tx) = CONTROL.get() {
+        tx.send_modify(|v| {
+            v.connected.store(false, Ordering::Release);
+            v.generation = v.generation.wrapping_add(1);
+            v.connected = Arc::new(AtomicBool::new(true));
+        });
+    }
 }
 
 pub fn current(generation: u64) -> bool {
-    !shutdown::requested() && CONTROL.get().is_some_and(|tx| *tx.borrow() == generation)
+    !shutdown::requested() && CONTROL.get().is_some_and(|tx| tx.borrow().generation == generation)
 }
 
 struct Subscriber {
@@ -220,7 +232,8 @@ struct Subscriber {
     ui: smol::channel::Sender<UiMsg>,
     generation: u64,
     live: Option<(i64, Instant)>,
-    recent: VecDeque<(String, Instant)>,
+    recent: VecDeque<(u64, Instant)>,
+    fingerprints: std::collections::hash_map::RandomState,
 }
 
 impl Subscriber {
@@ -245,10 +258,15 @@ impl Subscriber {
         self.expire(false);
         if self.recent.len() >= 5 { return; }
         let Some(code) = extract(payload) else { return; };
-        if self.recent.iter().any(|(prior, _)| prior == &code) || !current(self.generation) { return; }
+        let fingerprint = self.fingerprints.hash_one(&code);
+        if self.recent.iter().any(|(prior, _)| *prior == fingerprint) || !current(self.generation) { return; }
+        let Some(connected) = CONTROL.get().and_then(|tx| {
+            let state = tx.borrow();
+            (state.generation == self.generation).then(|| state.connected.clone())
+        }) else { return; };
         let now = Instant::now();
-        self.recent.push_back((code.clone(), now));
-        if let Ok(id) = self.core.receive_code(code) {
+        self.recent.push_back((fingerprint, now));
+        if let Ok(id) = self.core.receive_code(code, connected) {
             self.live = Some((id, now + Duration::from_secs(300)));
             self.report("已订阅 · 最近收到一条验证码", notify);
         } else {
@@ -256,7 +274,7 @@ impl Subscriber {
         }
     }
 
-    async fn connect(&mut self, config: &Config, changes: &mut watch::Receiver<u64>, failures: &mut u32) -> bool {
+    async fn connect(&mut self, config: &Config, changes: &mut watch::Receiver<Subscription>, failures: &mut u32) -> bool {
         let Ok(options) = config.options() else {
             self.report("安全连接初始化失败，请检查配置。", false);
             return true;
@@ -320,7 +338,7 @@ impl Subscriber {
         }
     }
 
-    async fn serve(&mut self, config: Config, changes: &mut watch::Receiver<u64>) {
+    async fn serve(&mut self, config: Config, changes: &mut watch::Receiver<Subscription>) {
         let mut failures = 0;
         while current(self.generation) {
             if self.connect(&config, changes, &mut failures).await || !current(self.generation) { break; }
@@ -349,12 +367,15 @@ async fn disconnect(client: &AsyncClient, events: &mut EventLoop) {
 }
 
 pub fn start(core: Core, runtime: &'static tokio::runtime::Runtime, ui: smol::channel::Sender<UiMsg>) {
-    let (tx, mut changes) = watch::channel(1);
+    let (tx, mut changes) = watch::channel(Subscription {
+        generation: 1, connected: Arc::new(AtomicBool::new(true)),
+    });
     if CONTROL.set(tx).is_err() { return; }
     runtime.spawn(async move {
-        let mut worker = Subscriber { core, ui, generation: 0, live: None, recent: VecDeque::new() };
+        let mut worker = Subscriber { core, ui, generation: 0, live: None, recent: VecDeque::new(),
+            fingerprints: std::collections::hash_map::RandomState::new() };
         loop {
-            worker.generation = *changes.borrow_and_update();
+            worker.generation = changes.borrow_and_update().generation;
             if let Some(guard) = shutdown::try_enter(shutdown::WriteKind::Other) {
                 let core = worker.core.clone();
                 let config = tokio::task::spawn_blocking(move || Config::load(&core)).await;
@@ -373,7 +394,7 @@ pub fn start(core: Core, runtime: &'static tokio::runtime::Runtime, ui: smol::ch
             }
             // A change consumed by the network loop still has a different
             // generation. Never sleep through a save or an exit recovery.
-            let same = *changes.borrow() == worker.generation;
+            let same = changes.borrow().generation == worker.generation;
             if same && changes.changed().await.is_err() { break; }
         }
     });

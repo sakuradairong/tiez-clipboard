@@ -467,7 +467,7 @@ impl PipelineStage for ValidationStage {
                 for item in session.iter() {
                     // A notification code is never a candidate for capture
                     // deduplication, promotion or replacement.
-                    if session.code.as_ref().is_some_and(|c| c.0 == item.id) { continue; }
+                    if session.code.as_ref().is_some_and(|c| c.id == item.id) { continue; }
                     let hash_matches = || calc_text_hash(&item.content) as i64 == normalized_content_hash;
                     let image_match = entry.content_type == "image"
                         && item.content_type == "image"

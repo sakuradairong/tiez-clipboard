@@ -234,7 +234,7 @@ pub fn clear_clipboard_history(
 ) -> AppResult<()> {
     {
         let mut session_items = session.0.lock().unwrap();
-        let code = session_items.code.as_ref().map(|c| c.0);
+        let code = session_items.code.as_ref().map(|c| c.id);
         session_items.retain(|item| code != Some(item.id) && (item.is_pinned || !item.tags.is_empty()));
     }
     let data_dir = app_data.0.lock().unwrap();

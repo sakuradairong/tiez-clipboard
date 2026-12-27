@@ -54,12 +54,21 @@ pub struct PasteQueue(pub Mutex<PasteQueueState>);
 
 pub struct SessionHistory(pub Mutex<SessionEntries>);
 
+// No Clone/Debug/Serialize. A subscription change invalidates a code even
+// while the subscriber is still completing its network disconnect.
+pub(crate) struct SessionCode {
+    pub id: i64,
+    pub digits: String,
+    pub expires: std::time::Instant,
+    pub connected: std::sync::Arc<AtomicBool>,
+}
+
 #[derive(Default)]
 pub struct SessionEntries {
     entries: VecDeque<ClipboardEntry>,
     privacy_pending: std::collections::HashSet<i64>,
     // Never copy a code into a card, tag revision, clipboard snapshot or UI event.
-    pub(crate) code: Option<(i64, String, std::time::Instant)>,
+    pub(crate) code: Option<SessionCode>,
 }
 
 impl From<VecDeque<ClipboardEntry>> for SessionEntries {
@@ -89,7 +98,7 @@ impl SessionEntries {
     pub(crate) fn remove(&mut self, index: usize) -> Option<ClipboardEntry> {
         let removed = self.entries.remove(index)?;
         self.privacy_pending.remove(&removed.id);
-        if self.code.as_ref().is_some_and(|c| c.0 == removed.id) { self.code = None; }
+        if self.code.as_ref().is_some_and(|c| c.id == removed.id) { self.code = None; }
         Some(removed)
     }
 
@@ -107,7 +116,7 @@ impl SessionEntries {
         self.entries.retain_mut(|entry| {
             if keep(entry) { return true; }
             privacy.remove(&entry.id);
-            if code.as_ref().is_some_and(|c| c.0 == entry.id) { *code = None; }
+            if code.as_ref().is_some_and(|c| c.id == entry.id) { *code = None; }
             false
         });
     }
