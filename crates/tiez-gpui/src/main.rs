@@ -25,6 +25,7 @@ mod extensions;
 mod host;
 mod model;
 mod ops;
+mod panel_options;
 mod preview;
 mod settings;
 mod smoke;

@@ -273,7 +273,7 @@ pub struct PanelModel {
     /// Entry and emoji pastes share one in-flight destination.
     pub pasting: bool,
     editing_target: Option<PasteTarget>,
-    editing_panel: bool,
+    pub(crate) editing_panel: bool,
     paste_cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub light: bool,
     pub hotkey_label: String,
@@ -325,6 +325,7 @@ pub struct PanelModel {
     bg_decoding: bool,
     /// Settings-center window (opened on demand, hidden instead of closed).
     pub settings_page: Option<Entity<settings::SettingsModel>>,
+    pub options: crate::panel_options::Options,
     pub settings_open: bool,
     pub tools_open: bool,
     pub action_menu: Option<ListTarget>,
@@ -476,6 +477,7 @@ impl PanelModel {
             bg_path: None,
             bg_decoding: false,
             settings_page: None,
+            options: Default::default(),
             settings_open: false,
             tools_open: false,
             action_menu: None,
@@ -595,7 +597,7 @@ impl PanelModel {
             E::QueueItemPasted(id) => {
                 self.counters.queue_item_pasted = Some(id);
             }
-            E::PlaySound(_) => {}
+            E::PlaySound(kind) => crate::panel_options::tick(kind == "paste", self.options.volume),
             E::PasteNotice(message) => { self.status_hint = Some(message); cx.notify(); }
             E::SyncRequested => {
                 // Remote apply publishes this too. The guard stays set until the
@@ -643,6 +645,7 @@ impl PanelModel {
                 if !self.visible { self.show_panel(window, cx); }
                 if self.settings_open || self.desktop.open || self.extensions.lane.is_some()
                     || !matches!(self.overlay, Overlay::None) { return; }
+                self.options.temporary_search = true;
                 self.input.update(cx, |input, cx| input.focus(window, cx));
                 cx.notify();
             }
@@ -1586,6 +1589,7 @@ impl PanelModel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.options.apply(map);
         let old_theme = (self.theme_id.clone(), self.light, self.customization.clone());
         let old_fonts = (self.item_font_size, self.tag_font_size);
         let old_opacity = self.custom_background_opacity;
@@ -1703,7 +1707,7 @@ impl PanelModel {
     }
 
     pub fn on_select_next(&mut self, _: &SelectNext, window: &mut Window, cx: &mut Context<Self>) {
-        if self.input_is_composing(window, cx) {
+        if !self.options.arrows || self.input_is_composing(window, cx) {
             cx.propagate();
             return;
         }
@@ -1711,7 +1715,7 @@ impl PanelModel {
     }
 
     pub fn on_select_prev(&mut self, _: &SelectPrev, window: &mut Window, cx: &mut Context<Self>) {
-        if self.input_is_composing(window, cx) {
+        if !self.options.arrows || self.input_is_composing(window, cx) {
             cx.propagate();
             return;
         }
@@ -1813,6 +1817,20 @@ impl PanelModel {
         if matches!(self.overlay, Overlay::None) {
             self.paste_selected(false, window, cx);
         }
+    }
+
+    pub(crate) fn quick_paste(&mut self, event: &gpui::KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+        if event.is_held || !self.options.matches(event.keystroke.modifiers)
+            || !self.list_shortcuts_enabled() || !self.visible || !self.selection_ready()
+            || self.input_is_composing(window, cx) || self.pin_drag_source.is_some()
+            || self.input.read(cx).value().as_ref() != self.query.as_str()
+        { return; }
+        let Some(row) = event.keystroke.key.parse::<usize>().ok().filter(|v| (1..=9).contains(v)) else { return; };
+        let Some(&index) = self.filtered.get(row - 1) else { return; };
+        let Some(target) = self.list_target(self.entries[index].id) else { return; };
+        cx.stop_propagation();
+        window.prevent_default();
+        self.paste_target_entry(target, true, cx);
     }
 
     pub fn paste_selected(&mut self, rich: bool, _window: &mut Window, cx: &mut Context<Self>) {
@@ -2586,6 +2604,7 @@ impl PanelModel {
     // ------------------------------------------------------------------
 
     pub fn show_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.options.temporary_search = false;
         // Also catch system color-mode changes if native integration failed.
         let light = theme::prefers_light(&self.color_mode);
         if light != self.light {

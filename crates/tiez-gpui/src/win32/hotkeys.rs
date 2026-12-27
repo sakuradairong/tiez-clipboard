@@ -58,6 +58,7 @@ fn bindings(values: &Values, main: Option<HotkeyCombo>) -> AppResult<Map> {
             combo
         };
         if result.iter().any(|(existing, _)| *existing == combo)
+            || conflicts_with_quick(combo, values.get("app.quick_paste_modifier").map(String::as_str))
             || ["app.relay_send_hotkey", "app.relay_fetch_hotkey"].iter()
                 .any(|k| values.get(*k).and_then(|v| parse_hotkey(v)) == Some(combo)) {
             return Err(invalid(format!("{label}与另一项热键冲突。")));
@@ -65,6 +66,23 @@ fn bindings(values: &Values, main: Option<HotkeyCombo>) -> AppResult<Map> {
         result.push((combo, action));
     }
     Ok(result)
+}
+
+fn conflicts_with_quick(combo: HotkeyCombo, key: Option<&str>) -> bool {
+    let Some(modifier) = key.filter(|s| matches!(*s, "ctrl" | "alt" | "shift" | "win")) else { return false; };
+    (1..=9).any(|n| parse_hotkey(&format!("{modifier}+{n}")) == Some(combo))
+}
+
+pub fn save_quick(core: &tiez_core::Core, modifier: String) -> AppResult<String> {
+    for (key, _) in FIELDS {
+        if let Some(combo) = core.db.settings_repo.get(key)?.and_then(|raw| parse_hotkey(&raw)) {
+            if conflicts_with_quick(combo, Some(&modifier)) {
+                return Err(invalid("数字快贴与已有热键冲突，请更换修饰键。"));
+            }
+        }
+    }
+    core.save_setting("app.quick_paste_modifier".into(), modifier)?;
+    Ok("数字快贴设置已保存。".into())
 }
 
 pub fn startup(values: &Values, combo: HotkeyCombo, disabled: bool) -> Map {
@@ -101,7 +119,7 @@ pub fn save(core: &tiez_core::Core, mut draft: Values) -> AppResult<String> {
     if draft.len() != FIELDS.len() || FIELDS.iter().any(|(key, _)| !draft.contains_key(*key)) {
         return Err(invalid("缺少热键设置，请重新打开设置页。"));
     }
-    for key in ["app.relay_send_hotkey", "app.relay_fetch_hotkey"] {
+    for key in ["app.relay_send_hotkey", "app.relay_fetch_hotkey", "app.quick_paste_modifier"] {
         if let Some(value) = core.db.settings_repo.get(key)? { draft.insert(key.into(), value); }
     }
     let map = bindings(&draft, None)?;

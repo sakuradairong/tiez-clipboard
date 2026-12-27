@@ -7,6 +7,45 @@ const KINDS: &str = "app.privacy_protection_kinds";
 const LIMIT: &str = "app.persistent_limit";
 
 impl SettingsModel {
+    pub(super) fn panel_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
+        let mut group = v_flex().w_full().flex_none().gap_2();
+        for (key, label) in [
+            ("app.show_search_box", "常驻显示搜索栏（关闭后可点放大镜）"),
+            ("app.show_scroll_top_button", "滚动后显示回到顶部"),
+            ("app.tag_manager_enabled", "显示标签管理入口"),
+            ("app.gpui_list_arrows", "面板内用上下键选择条目"),
+            ("app.sound_enabled", "复制时播放提示音"),
+            ("app.sound_paste_enabled", "同时播放粘贴提示音"),
+        ] {
+            group = group.child(self.render_toggle_row(key, label, self.val_bool(key), cx));
+        }
+        let volume = self.val("app.sound_volume").parse::<f32>().ok()
+            .filter(|v| v.is_finite()).unwrap_or(1.).clamp(0., 1.);
+        let mut levels = h_flex().w_full().gap_1().flex_wrap();
+        for n in [0, 25, 50, 75, 100] {
+            let value = n as f32 / 100.;
+            levels = levels.child(ui::keyboard_button(div().id(("volume", n as usize))
+                .cursor_pointer().rounded_md().p_2().text_size(px(11.)).bg(cx.theme().secondary),
+                cx.theme().accent, cx.listener(move |m, _, _, cx| {
+                    m.set_key("app.sound_volume", value.to_string(), cx);
+                    crate::panel_options::tick(false, value);
+                })).child(SharedString::from(format!("{n}%"))));
+        }
+        group = group.child(note(format!("提示音量 {:.0}% · 点击调节并试听", volume * 100.), cx))
+            .child(levels).child(section_title("面板内数字快贴"))
+            .child(note("面板获得键盘焦点后，按修饰键和 1–9 粘贴当前列表的第 1–9 条。系统快捷键可能优先。", cx));
+        let selected = self.val("app.quick_paste_modifier");
+        let mut choices = h_flex().w_full().gap_1().flex_wrap();
+        for (key, label) in [("disabled", "关闭"), ("ctrl", "Ctrl"), ("alt", "Alt"), ("shift", "Shift"), ("win", "Win")] {
+            let color = if key == selected { cx.theme().accent } else { cx.theme().secondary_foreground };
+            choices = choices.child(ui::keyboard_button(div().id(key).cursor_pointer().rounded_md().p_2()
+                .text_size(px(11.)).bg(cx.theme().secondary).text_color(color), color, cx.listener(move |m, _, _, cx| {
+                    m.submit(Command::Preference("app.quick_paste_modifier", key.into()), cx);
+                })).child(label));
+        }
+        group.child(choices).into_any_element()
+    }
+
     pub(super) fn exchange(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         use tiez_core::services::exchange::Action;
         let mut group = v_flex().flex_none().w_full().gap_2()

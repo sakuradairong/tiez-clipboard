@@ -280,7 +280,10 @@ impl SettingsModel {
     }
 
     fn val_bool(&self, key: &str) -> bool {
-        if key == "app.emoji_panel_enabled" { self.val(key) != "false" } else { self.val(key) == "true" }
+        if matches!(key, "app.emoji_panel_enabled" | "app.show_scroll_top_button" | "app.show_search_box"
+            | "app.tag_manager_enabled" | "app.sound_paste_enabled" | "app.gpui_list_arrows") {
+            self.val(key) != "false"
+        } else { self.val(key) == "true" }
     }
 
     fn val_i32(&self, key: &str, fallback: i32) -> i32 {
@@ -722,7 +725,7 @@ impl Render for SettingsModel {
             );
         }
         if self.section == Some(Section::General) {
-            root = root.child(self.hotkeys(window, cx)).child(nav_card("settings-desktop", "桌面与更新", "", cx.listener(|m, _, _, _| {
+            root = root.child(self.panel_options(cx)).child(self.hotkeys(window, cx)).child(nav_card("settings-desktop", "桌面与更新", "", cx.listener(|m, _, _, _| {
                 let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenDesktopSettings));
             }), cx));
         }

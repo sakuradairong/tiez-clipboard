@@ -4,7 +4,7 @@
 
 
 use gpui::{
-    div, img, px, relative, rgb, AnyElement, Context, Div, Hsla, SharedString, Window, prelude::*,
+    div, img, px, relative, rgb, AnyElement, Context, Div, Focusable, Hsla, SharedString, Window, prelude::*,
 };
 use gpui_component::input::Input;
 use gpui_component::{ActiveTheme, Sizable as _, h_flex, v_flex};
@@ -35,6 +35,7 @@ pub fn render_panel(
         .on_action(cx.listener(PanelModel::on_open_settings))
         .on_action(cx.listener(PanelModel::on_toggle_theme))
         .when(model.extensions.lane.is_none(), |root| root
+        .on_key_down(cx.listener(PanelModel::quick_paste))
         .on_action(cx.listener(PanelModel::on_select_next))
         .on_action(cx.listener(PanelModel::on_select_prev))
         .on_action(cx.listener(PanelModel::on_page_prev))
@@ -90,7 +91,8 @@ pub fn render_panel(
                     root.child(menu_item("resume-body", label, cx.theme().accent,
                         cx.listener(|m, _, w, cx| m.resume_text_edit(w, cx))))
                 })
-                .child(render_search_bar(model, cx))
+                .when(model.options.search || model.options.temporary_search || !model.query.is_empty(),
+                    |root| root.child(render_search_bar(model, cx)))
                 .child(render_category_bar(model, cx))
                 .child(render_pinned_toggle(model, cx)))
             .child(render_main_column(model, window, cx))
@@ -137,7 +139,11 @@ fn render_header(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
         .child(icon_button("pin-mode", "pin", "钉住窗口 · Alt+Shift+N", if model.pinned_mode { accent } else { muted }, cx.listener(|m, _, w, cx| m.on_toggle_pin_mode(&crate::model::TogglePinModeAct, w, cx))))
         .when(!settings_open && !subpage, |row| row
             .child(icon_button("clear-history", "trash", "清空历史（保留置顶与标签） · Ctrl+Shift+Del", muted, cx.listener(|m, _, w, cx| m.on_request_clear_history(&crate::model::RequestClearHistoryAct, w, cx))))
-            .child(icon_button("tags", "tag", "标签管理", muted, cx.listener(|m, _, w, cx| m.open_tag_manager(w, cx))))
+            .when(!model.options.search, |row| row.child(icon_button("search-toggle", "search", "显示或收起搜索栏", muted, cx.listener(|m, _, _, cx| {
+                m.options.temporary_search = !m.options.temporary_search;
+                cx.notify();
+            }))))
+            .when(model.options.tags, |row| row.child(icon_button("tags", "tag", "标签管理", muted, cx.listener(|m, _, w, cx| m.open_tag_manager(w, cx)))))
             .when(model.extensions.emoji_enabled, |row| row.child(icon_button("emoji", "smile", "表情包", muted, cx.listener(|m, _, _, cx| { m.extensions_from_settings = false; m.toggle_lane(crate::extensions::Lane::Emoji, cx); }))))
             .child(icon_button("settings", "settings", "设置 · Alt+S", muted, cx.listener(|m, _, w, cx| m.on_open_settings(&crate::model::OpenSettingsAct, w, cx)))))
         .when(!settings_open && model.extensions.transfer_enabled
@@ -343,6 +349,17 @@ fn render_list(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> impl Int
     let content_height = model.list_content_height();
 
     div().id("entry-list-viewport")
+        .on_scroll(cx.listener(|m, event: &gpui::ScrollEvent, w, cx| {
+            if m.options.search || !m.query.is_empty() || m.input.read(cx).is_composing()
+                || m.input.read(cx).focus_handle(cx).is_focused(w) && m.editing_panel { return; }
+            let delta = event.delta.pixel_delta(px(20.)).y;
+            if delta > px(0.) && m.scroll.logical_scroll_top().item_ix == 0 {
+                m.options.temporary_search = true;
+            } else if delta < px(0.) {
+                m.options.temporary_search = false;
+            }
+            cx.notify();
+        }))
         .capture_any_mouse_up(cx.listener(|m, event: &gpui::MouseUpEvent, _, cx| {
             if event.button == gpui::MouseButton::Left { m.load_more_for_viewport(cx); }
         }))
@@ -361,6 +378,16 @@ fn render_list(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> impl Int
             .size_full(),
         )
         .child(gpui_component::scroll::Scrollbar::vertical(&model.scroll))
+        .when(model.options.to_top && model.scroll.logical_scroll_top().item_ix > 2, |d| {
+            d.child(div().absolute().bottom(px(8.)).right(px(15.))
+                .child(keyboard_button(div().id("list-top").bg(theme.secondary).rounded(px(8.))
+                    .text_size(px(11.)).px_2().py_1().cursor_pointer().block_mouse_except_scroll(),
+                    theme.accent, cx.listener(|m, _, _, cx| {
+                        m.selected = 0;
+                        m.scroll.scroll_to(gpui::ListOffset::default());
+                        cx.notify();
+                    })).child("↑ 回到顶部")))
+        })
         // Only the unused tail is a caption hitbox. An occluding full-list
         // layer would suppress ListState wheel handling and row drop targets.
         // Row heights come from the existing geometry cache, never measuring

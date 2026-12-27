@@ -25,6 +25,7 @@ impl Command {
             Self::Preview(rules, sample) => {
                 tiez_core::services::clipboard::validate_rules(&rules, Some(&sample))
             }
+            Self::Preference("app.quick_paste_modifier", value) => crate::win32::hotkeys::save_quick(core, value),
             Self::Preference(key, value) => {
                 core.save_setting(key.to_owned(), value)?;
                 Ok("设置已保存。".into())
