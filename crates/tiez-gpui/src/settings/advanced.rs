@@ -7,6 +7,53 @@ const KINDS: &str = "app.privacy_protection_kinds";
 const LIMIT: &str = "app.persistent_limit";
 
 impl SettingsModel {
+    pub(super) fn choose_location(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use tiez_core::startup::location::Action;
+        let mut group = v_flex().flex_none().w_full().gap_2()
+            .child(section_title("下次普通启动的数据位置"))
+            .child(note("切换只改变 GPUI 的目录选择。不会移动或合并数据。要迁移，请先创建备份，切换到空目录后再从备份恢复。--data-dir 和便携目录始终优先。", cx));
+        if tiez_core::PORTABLE_BUILD {
+            return group.child(note("便携版不更改普通安装的目录选择。", cx)).into_any_element();
+        }
+        if let Some(action) = self.form.location.clone() {
+            let message = match &action {
+                Action::Select(path) => format!("下次打开 {path}。已有库中的设置和自动同步也会生效，请只选可信的本机目录。"),
+                _ => "下次启动将按原有的重定向或默认目录规则选择，保留当前数据。".into(),
+            };
+            group = group.child(note(message, cx))
+                .child(nav_card("cancel-location", "取消切换", "", cx.listener(|m, _, _, cx| {
+                    m.form.location = None;
+                    cx.notify();
+                }), cx))
+                .child(nav_card("confirm-location", "确认更改下次启动位置", "", cx.listener(move |m, _, _, cx| {
+                    if m.form.busy || m.backup_pending { return; }
+                    m.form.location = None;
+                    m.submit(Command::Location(action.clone()), cx);
+                }), cx));
+        } else {
+            group = group
+                .child(nav_card("show-location", "查看下次启动位置", "", cx.listener(|m, _, _, cx| {
+                    m.submit(Command::Location(Action::Show), cx);
+                }), cx))
+                .child(self.field("next-location", "已存在的空目录或 TieZ 数据目录（完整路径）", String::new(), false, window, cx))
+                .child(nav_card("change-location", "选择此目录", "从托盘正常退出后生效。", cx.listener(|m, _, _, cx| {
+                    let raw = m.value("next-location", cx).trim().to_string();
+                    if raw.is_empty() || raw.len() > 1024 {
+                        m.hint = Some("请填写完整的本机目录路径。".into());
+                    } else {
+                        m.form.location = Some(Action::Select(raw));
+                        m.hint = None;
+                    }
+                    cx.notify();
+                }), cx))
+                .child(nav_card("reset-location", "恢复原有目录规则", "仅清除 GPUI 的目录选择。", cx.listener(|m, _, _, cx| {
+                    m.form.location = Some(Action::Reset);
+                    cx.notify();
+                }), cx));
+        }
+        group.into_any_element()
+    }
+
     pub(super) fn panel_options(&mut self, cx: &mut Context<Self>) -> AnyElement {
         let mut group = v_flex().w_full().flex_none().gap_2();
         for (key, label) in [

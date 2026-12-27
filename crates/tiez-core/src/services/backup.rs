@@ -16,7 +16,7 @@ use zip::{CompressionMethod, ZipArchive, ZipWriter};
 const BACKUP_FORMAT_VERSION: u32 = 1;
 const MANIFEST_NAME: &str = "manifest.json";
 const DATABASE_NAME: &str = "clipboard.db";
-const PENDING_BACKUP_NAME: &str = ".tiez-restore-pending.tiez-backup";
+pub(crate) const PENDING_BACKUP_NAME: &str = ".tiez-restore-pending.tiez-backup";
 const MAX_RESTORE_BYTES: u64 = 20 * 1024 * 1024 * 1024;
 const MAX_MANIFEST_BYTES: u64 = 10 * 1024 * 1024;
 
@@ -456,7 +456,7 @@ pub fn schedule_backup_restore(
     Ok(info_from_manifest(&manifest, &source))
 }
 
-const RESTORE_JOURNAL: &str = ".tiez-restore-state.json";
+pub(crate) const RESTORE_JOURNAL: &str = ".tiez-restore-state.json";
 const RESTORE_ITEMS: [&str; 5] = [
     DATABASE_NAME, "clipboard.db-wal", "clipboard.db-shm", "attachments", "emoji_favorites",
 ];

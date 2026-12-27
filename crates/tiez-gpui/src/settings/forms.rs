@@ -9,6 +9,7 @@ pub(crate) enum Command {
     Preference(&'static str, String),
     Exchange(tiez_core::services::exchange::Action, String, String),
     OpenFolder { exchange: bool },
+    Location(tiez_core::startup::location::Action),
     Ai(crate::assistant::Change),
     Mqtt(crate::mqtt::Command),
     Updates(crate::desktop::updater::Change),
@@ -29,6 +30,9 @@ impl Command {
             Self::Mqtt(action) => crate::mqtt::configure(core, action),
             Self::Updates(change) => crate::desktop::updater::configure(core, change),
             Self::Exchange(action, name, cursor) => tiez_core::services::exchange::execute(core, action, name, cursor),
+            Self::Location(action) => tiez_core::startup::location::configure(
+                core, action, crate::desktop::instance_data_lock,
+            ),
             Self::OpenFolder { exchange } => {
                 tiez_core::services::exchange::open_folder(core, exchange, crate::win32::open_default)?;
                 Ok("已打开目录。".into())
@@ -50,6 +54,7 @@ pub(super) struct Draft {
     pub fields: HashMap<&'static str, Entity<InputState>>,
     pub areas: HashMap<&'static str, Entity<TextareaState>>,
     pub import: Option<(tiez_core::services::exchange::Action, String)>,
+    pub location: Option<tiez_core::startup::location::Action>,
     pub ai_edit: Option<String>,
     pub ai_delete: Option<String>,
     pub ai_thinking: bool,

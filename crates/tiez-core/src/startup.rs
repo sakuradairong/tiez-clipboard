@@ -3,6 +3,9 @@ use crate::infrastructure::repository::settings_repo::SettingsRepository;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::AtomicBool;
 
+#[cfg(windows)]
+pub mod location;
+
 /// Use the caller's platform default (on Windows, %APPDATA%\com.tiez).
 pub fn resolve_data_dir(
     default_app_dir: &Path,

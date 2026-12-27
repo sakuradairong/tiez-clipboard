@@ -550,7 +550,7 @@ impl SettingsModel {
                     Ok(info) => match action {
                         BackupAction::Inspect => { self.restore_candidate = Some(info.clone()); self.hint = None; }
                         BackupAction::Create => self.hint = Some(format!("备份已保存：{}（{} 条记录）", info.path, info.entry_count)),
-                        BackupAction::Restore => { self.restore_candidate = None; self.hint = Some("已安排恢复。请从托盘正常退出，再手动启动；下次启动会替换当前数据并保留回滚副本。".into()); }
+                        BackupAction::Restore => { self.restore_candidate = None; self.hint = Some("已安排恢复。请从托盘正常退出，下次打开当前数据目录时会替换其中的数据并保留回滚副本。".into()); }
                     },
                     Err(e) => { self.restore_candidate = None; self.hint = Some(format!("备份操作失败：{e}")); }
                 }
@@ -789,6 +789,7 @@ impl Render for SettingsModel {
                 .child(nav_card("open-exchange", "打开 JSON 交换文件夹", "", cx.listener(|m, _, _, cx| {
                     m.submit(Command::OpenFolder { exchange: true }, cx);
                 }), cx))
+                .child(self.choose_location(window, cx))
                 .child(section_title("备份与恢复"))
                 .child(div().text_size(px(12.)).child("填写完整备份文件路径。创建备份使用新文件名；恢复会在下次启动替换当前数据，先保留自己的备份。备份可能包含私人记录，请妥善保存。"))
                 .child(div().block_mouse_except_scroll().capture_any_mouse_down(cx.listener(|_, e: &gpui::MouseDownEvent, window, _| {
@@ -845,7 +846,7 @@ impl SettingsModel {
     }
 
     fn post_backup(&mut self, path: String, action: BackupAction, cx: &mut Context<Self>) {
-        if self.backup_pending || !self.writes_enabled.load(Ordering::SeqCst) { return; }
+        if self.backup_pending || self.form.busy || !self.writes_enabled.load(Ordering::SeqCst) { return; }
         let file = std::path::Path::new(&path);
         if !file.is_absolute() || file.extension().is_none_or(|ext| ext != "tiez-backup") {
             self.hint = Some("请填写以 .tiez-backup 结尾的完整绝对路径".into()); cx.notify(); return;

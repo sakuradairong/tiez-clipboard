@@ -147,9 +147,16 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
     // ------------------------------------------------------------------
     // Data directory: isolated override or the production resolution chain.
     // ------------------------------------------------------------------
-    let data_dir: PathBuf = match data_dir_arg {
-        Some(dir) => PathBuf::from(dir),
-        None => {
+    let selected = if data_dir_arg.is_none() {
+        match startup::location::selected() {
+            Ok(selected) => selected,
+            Err(e) => { startup_error(&e.to_string()); return; }
+        }
+    } else { None };
+    let data_dir: PathBuf = match (data_dir_arg, selected.as_ref()) {
+        (Some(dir), _) => PathBuf::from(dir),
+        (None, Some(location)) => location.path().to_owned(),
+        (None, None) => {
             let base = std::env::var_os("APPDATA")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| PathBuf::from("."))
@@ -180,6 +187,12 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
         Ok(lock) => lock,
         Err(e) => { startup_error(&e); return; }
     };
+    if let Some(location) = &selected {
+        if let Err(e) = location.verify_locked(false) {
+            startup_error(&format!("{e}\n未打开该目录。可使用 --data-dir 指定可信目录后恢复原有选择。"));
+            return;
+        }
+    }
     let core = match Core::open(data_dir.clone(), host) {
         Ok(core) => core,
         Err(error) => {
