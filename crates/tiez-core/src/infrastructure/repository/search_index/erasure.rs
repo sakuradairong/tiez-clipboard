@@ -31,16 +31,16 @@ impl Erasure {
         Self::from_key(&secret, protected)
     }
 
-    pub fn restore(proof: &str, expected: &str) -> Result<Self> {
+    pub fn restore(proof: &str) -> Result<(Self, String)> {
         if !proof.starts_with(encryption::ENCRYPT_PREFIX) || proof.len() > 16384 { return Err(ERROR.into()); }
         let metadata = encryption::decrypt_value(proof).ok_or(ERROR)?;
         let (sealed, context): (String, String) = serde_json::from_str(&metadata)?;
-        if context != expected || !sealed.starts_with(encryption::ENCRYPT_PREFIX) || sealed.len() > 8192 {
+        if !sealed.starts_with(encryption::ENCRYPT_PREFIX) || sealed.len() > 8192 {
             return Err(ERROR.into());
         }
         let text = encryption::decrypt_value(&sealed).ok_or(ERROR)?;
         let secret = STANDARD.decode(text.strip_prefix(PREFIX).ok_or(ERROR)?)?;
-        Self::from_key(&secret, sealed)
+        Ok((Self::from_key(&secret, sealed)?, context))
     }
 
     fn from_key(secret: &[u8], sealed: String) -> Result<Self> {
@@ -79,6 +79,28 @@ impl Erasure {
         Ok(encryption::encrypt_value(&metadata).filter(|s| {
             s.starts_with(encryption::ENCRYPT_PREFIX) && s.len() <= 16384
         }).ok_or(ERROR)?)
+    }
+
+    // A different, domain-separated key from the one used to form terms.
+    // Authenticate the exact SQLite image without decrypting/re-tokenizing
+    // every external-content row on a clean restart.
+    pub fn file_tag(
+        &self, mut file: std::fs::File, size: u64, interrupt: impl Fn() -> bool,
+    ) -> Result<String> {
+        use std::io::Read;
+        let secret = hmac::sign(&self.terms, b"tiez-search-file-seal-v1");
+        let mut mac = hmac::Context::with_key(&hmac::Key::new(hmac::HMAC_SHA256, secret.as_ref()));
+        let mut buffer = vec![0; 256 * 1024];
+        let mut remaining = size;
+        while remaining > 0 {
+            if interrupt() { return Err("搜索缓存校验已停止".into()); }
+            let len = remaining.min(buffer.len() as u64) as usize;
+            file.read_exact(&mut buffer[..len])?;
+            mac.update(&buffer[..len]);
+            remaining -= len as u64;
+        }
+        if file.metadata()?.len() != size { return Err(ERROR.into()); }
+        Ok(STANDARD.encode(mac.sign().as_ref()))
     }
 
     /// Only the private cache connection gets this function, after its schema

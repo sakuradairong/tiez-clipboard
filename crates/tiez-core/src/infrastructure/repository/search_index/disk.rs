@@ -3,15 +3,17 @@
 use crate::managed_file;
 use rusqlite::{params, Connection, OpenFlags};
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 
 use super::{erasure::Erasure, Cache, Privacy, Result};
 
 pub(crate) const DIRECTORY: &str = "search-cache";
 const FILE: &str = "history.fts5";
-const FORMAT: i64 = 5;
+const PROOF: &str = "history.seal";
+const FORMAT: i64 = 6;
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
 // The trigram window is formed before SQLite sees it. Each keyed gram is
 // exactly one ASCII token, including grams made from punctuation or spaces.
@@ -22,7 +24,7 @@ const META: &str = "CREATE TABLE stamp(
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), format INTEGER NOT NULL,
     source TEXT, policy INTEGER NOT NULL, watermark INTEGER NOT NULL,
     cursor INTEGER, ready INTEGER NOT NULL, prunable INTEGER,
-    indexed_rows INTEGER, scanned_rows INTEGER, proof TEXT
+    indexed_rows INTEGER, scanned_rows INTEGER
 )";
 const SCAN: &str = "CREATE TABLE scan(id INTEGER PRIMARY KEY, protected INTEGER NOT NULL)";
 const ERASURE: &str = "CREATE TABLE erasure(id INTEGER PRIMARY KEY, payload BLOB NOT NULL)";
@@ -67,6 +69,38 @@ pub(super) struct Lease {
 }
 
 impl Lease {
+    fn context(
+        &self, key: &Erasure, source: &str, policy: i64, interrupt: impl Fn() -> bool,
+    ) -> Result<String> {
+        // SQLite is closed. Deny writers and renames throughout the read and
+        // bind the result to the no-delete lease, not just its pathname.
+        let root = self.path.parent().ok_or_else(invalid)?;
+        let file = managed_file::open_image_source(root, &self.path)?;
+        managed_file::require_single_link(&file)?;
+        let id = managed_file::identity(&file)?;
+        let len = file.metadata()?.len();
+        if len == 0 || len > MAX_BYTES || managed_file::identity(&self.file)? != id {
+            return Err(invalid().into());
+        }
+        let tag = key.file_tag(file, len, interrupt)?;
+        Ok(serde_json::to_string(&(FORMAT, source, policy, id.to_string(), len, tag))?)
+    }
+
+    fn resume(
+        &self, source: &str, policy: i64, proof: &str, worker: &super::WriteLifecycle,
+    ) -> Result<(Connection, i64, Option<i64>, bool, Option<i64>, Arc<Erasure>)> {
+        let (key, expected) = Erasure::restore(proof)?;
+        if self.context(&key, source, policy, || worker.closing())? != expected || worker.closing() {
+            return Err(invalid().into());
+        }
+        // Unauthenticated bytes never reach SQLite, including schema parsing.
+        let conn = self.connect()?;
+        let key = Arc::new(key);
+        key.install(&conn)?;
+        let (watermark, cursor, ready, count) = validate(&conn, source, policy)?;
+        Ok((conn, watermark, cursor, ready, count, key))
+    }
+
     fn acquire(path: &Path) -> io::Result<Self> {
         let root = path.parent().ok_or_else(invalid)?;
         #[cfg(windows)]
@@ -135,7 +169,7 @@ pub(super) fn discard(cache: Cache) -> Result<()> {
     lease.remove()
 }
 
-fn validate(conn: &Connection, source: &str, policy: i64) -> Result<(i64, Option<i64>, bool, Option<i64>, Arc<Erasure>)> {
+fn validate(conn: &Connection, source: &str, policy: i64) -> Result<(i64, Option<i64>, bool, Option<i64>)> {
     for (name, sql) in [("postings", FTS), ("stamp", META), ("scan", SCAN), ("erasure", ERASURE), ("erase_source", SOURCE)] {
         let actual: String = conn.query_row("SELECT sql FROM sqlite_schema WHERE name=?1", [name], |r| r.get(0))?;
         if actual != sql { return Err(invalid().into()); }
@@ -148,30 +182,71 @@ fn validate(conn: &Connection, source: &str, policy: i64) -> Result<(i64, Option
     )?;
     if unexpected { return Err(invalid().into()); }
     let state = conn.query_row(
-        "SELECT watermark, cursor, ready, prunable, proof, indexed_rows, scanned_rows FROM stamp
+        "SELECT watermark, cursor, ready, prunable FROM stamp
          WHERE singleton=1 AND format=?1 AND source=?2 AND policy=?3
            AND ready IN (0,1) AND watermark>=0 AND (prunable IS NULL OR prunable>=0)
            AND indexed_rows=(SELECT count(*) FROM postings_docsize)
            AND indexed_rows=(SELECT count(*) FROM erasure)
            AND (SELECT v FROM postings_config WHERE k='secure-delete')=1
-           AND length(proof) BETWEEN 1 AND 16384
            AND scanned_rows=(SELECT count(*) FROM scan)
            AND watermark>=indexed_rows+scanned_rows",
         params![FORMAT, source, policy],
         |r| Ok((r.get::<_,i64>(0)?, r.get::<_,Option<i64>>(1)?, r.get::<_,bool>(2)?,
-            r.get::<_,Option<i64>>(3)?, r.get::<_,String>(4)?, r.get::<_,i64>(5)?, r.get::<_,i64>(6)?)),
+            r.get::<_,Option<i64>>(3)?)),
     )?;
-    let context = serde_json::to_string(&(FORMAT, source, policy, state.0, state.1, state.2, state.3, state.5, state.6))?;
-    let erasure = Arc::new(Erasure::restore(&state.4, &context)?);
-    erasure.install(conn)?;
     // Run in the background, before publishing any candidate IDs.
     if conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))? != "ok" {
         return Err(invalid().into());
     }
     conn.execute("INSERT INTO postings(postings) VALUES('integrity-check')", [])?;
-    // No clean seal or recoverable deletion key during a live session.
-    conn.execute("UPDATE stamp SET source=NULL, proof=NULL", [])?;
-    Ok((state.0, state.1, state.2, state.3, erasure))
+    conn.execute("UPDATE stamp SET source=NULL", [])?;
+    Ok(state)
+}
+
+// Consume the only recovery proof before opening a live index. Even a malformed
+// or truncated proof is removed by its own handle, never through a redirect.
+fn take_proof(root: &Path) -> Result<Option<String>> {
+    let path = root.join(PROOF);
+    #[cfg(windows)]
+    let opened = managed_file::OwnedFile::existing(root, &path);
+    #[cfg(not(windows))]
+    let opened = managed_file::open_image_source(root, &path);
+    let mut owned = match opened {
+        Ok(f) => f,
+        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    };
+    #[cfg(windows)]
+    let file = &mut owned.file;
+    #[cfg(not(windows))]
+    let file = &mut owned;
+    managed_file::require_single_link(file)?;
+    let mut bytes = Vec::new();
+    file.take(16385).read_to_end(&mut bytes)?;
+    #[cfg(windows)]
+    owned.delete()?;
+    #[cfg(not(windows))]
+    managed_file::remove(root, &path)?;
+    Ok(String::from_utf8(bytes).ok().filter(|s| !s.is_empty() && s.len() <= 16384))
+}
+
+fn store_proof(root: &Path, proof: &str) -> Result<()> {
+    let path = root.join(PROOF);
+    #[cfg(windows)]
+    {
+        let mut owned = managed_file::OwnedFile::create(root, &path)?;
+        if let Err(error) = owned.file.write_all(proof.as_bytes()).and_then(|_| owned.file.sync_all()) {
+            owned.delete()?;
+            return Err(error.into());
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        let mut file = managed_file::create_new(root, &path)?;
+        file.write_all(proof.as_bytes())?;
+        file.sync_all()?;
+    }
+    Ok(())
 }
 
 fn cache_path(dir: &Path, create: bool) -> Result<PathBuf> {
@@ -202,6 +277,7 @@ pub(super) fn invalidate(dir: &Path) -> Result<()> {
         Err(e) if e.downcast_ref::<io::Error>().is_some_and(|e| e.kind() == io::ErrorKind::NotFound) => return Ok(()),
         Err(e) => return Err(e),
     };
+    take_proof(path.parent().ok_or_else(invalid)?)?;
     match Lease::acquire(&path) {
         Ok(lease) => lease.remove(),
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -211,9 +287,11 @@ pub(super) fn invalidate(dir: &Path) -> Result<()> {
 
 pub(super) fn open(
     dir: &Path, source: Option<&str>, version: (i64, i64), privacy: Privacy,
+    worker: &super::WriteLifecycle,
 ) -> Result<(Cache, Option<i64>)> {
     let path = cache_path(dir, true)?;
     let root = path.parent().ok_or_else(invalid)?;
+    let proof = take_proof(root)?;
     // A MEMORY journal never needs persistent sidecars. Refuse unexpected
     // ones, including dangling reparse points, before SQLite opens the path.
     for suffix in ["-wal", "-shm", "-journal"] {
@@ -224,12 +302,12 @@ pub(super) fn open(
     }
     match Lease::acquire(&path) {
         Ok(lease) => {
-            if let Some(source) = source {
-                if let Ok(conn) = lease.connect() {
-                    if let Ok((watermark, cursor, ready, count, erasure)) = validate(&conn, source, privacy.key) {
-                        return Ok((Cache { conn, lease, erasure, version, privacy, watermark, cursor, ready,
-                            hydrated: false, scan_cursor: None, reviewing: false }, count));
-                    }
+            if let (Some(source), Some(proof)) = (source, proof) {
+                if let Ok((conn, watermark, cursor, ready, count, erasure)) =
+                    lease.resume(source, privacy.key, &proof, worker)
+                {
+                    return Ok((Cache { conn, lease, erasure, version, privacy, watermark, cursor, ready,
+                        hydrated: false, scan_cursor: None, reviewing: false }, count));
                 }
             }
             lease.remove()?;
@@ -237,40 +315,51 @@ pub(super) fn open(
         Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    if worker.closing() { return Err(invalid().into()); }
     let erasure = Arc::new(Erasure::create()?);
-    drop(managed_file::create_new(root, &path)?);
+    let created = managed_file::create_new(root, &path)?;
     let lease = Lease::acquire(&path)?;
+    if managed_file::identity(&created)? != managed_file::identity(&lease.file)? {
+        return Err(invalid().into());
+    }
+    drop(created);
     let conn = lease.connect()?;
     erasure.install(&conn)?;
     let tx = conn.unchecked_transaction()?;
     tx.execute_batch(&format!("{META};{SCAN};{ERASURE};{SOURCE};{FTS};
         INSERT INTO postings(postings,rank) VALUES('secure-delete',1);"))?;
-    tx.execute("INSERT INTO stamp VALUES(1,?1,NULL,?2,0,NULL,0,NULL,NULL,NULL,NULL)", params![FORMAT, privacy.key])?;
+    tx.execute("INSERT INTO stamp VALUES(1,?1,NULL,?2,0,NULL,0,NULL,NULL,NULL)", params![FORMAT, privacy.key])?;
     tx.commit()?;
     Ok((Cache { conn, lease, erasure, version, privacy, watermark: 0, cursor: None, ready: false,
         hydrated: true, scan_cursor: None, reviewing: false }, None))
 }
 
-pub(super) fn seal(cache: Cache, source: &str, prunable: Option<i32>) -> Result<()> {
-    if write_seal(&cache, source, prunable).is_err() { return discard(cache); }
+pub(super) fn seal(cache: Cache, source: &str, prunable: Option<i32>, deadline: Instant) -> Result<()> {
+    let stopping = || deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(200);
+    if stopping() || write_stamp(&cache, source, prunable).is_err() { return discard(cache); }
     cache.conn.close().map_err(|(_, e)| e)?;
+    let seal = || -> Result<()> {
+        let context = cache.lease.context(&cache.erasure, source, cache.privacy.key, stopping)?;
+        let root = cache.lease.path.parent().ok_or_else(invalid)?;
+        let proof = cache.erasure.proof(&context)?;
+        if stopping() { return Err(invalid().into()); }
+        store_proof(root, &proof)
+    };
+    if seal().is_err() { return cache.lease.remove(); }
     Ok(())
 }
 
-fn write_seal(cache: &Cache, source: &str, prunable: Option<i32>) -> Result<()> {
+fn write_stamp(cache: &Cache, source: &str, prunable: Option<i32>) -> Result<()> {
     let (indexed, scanned, encrypted): (i64, i64, i64) = cache.conn.query_row(
         "SELECT (SELECT count(*) FROM postings_docsize), (SELECT count(*) FROM scan),
                 (SELECT count(*) FROM erasure)", [],
         |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
     )?;
     if indexed != encrypted { return Err(invalid().into()); }
-    let context = serde_json::to_string(&(FORMAT, source, cache.privacy.key, cache.watermark,
-        cache.cursor, cache.ready, prunable, indexed, scanned))?;
-    let proof = cache.erasure.proof(&context)?;
     if cache.conn.execute(
         "UPDATE stamp SET source=?1, watermark=?2, cursor=?3, ready=?4, prunable=?5,
-            proof=?6, indexed_rows=?7, scanned_rows=?8 WHERE singleton=1",
-        params![source, cache.watermark, cache.cursor, cache.ready, prunable, proof, indexed, scanned],
+            indexed_rows=?6, scanned_rows=?7 WHERE singleton=1",
+        params![source, cache.watermark, cache.cursor, cache.ready, prunable, indexed, scanned],
     )? != 1 { return Err(invalid().into()); }
     Ok(())
 }

@@ -260,7 +260,8 @@ impl Index {
     // Take bounded snapshots and publish IDs under the history lock. Open,
     // validate, tokenize and commit the side database with that lock released.
     // Lookups never wait for the cache mutex.
-    fn step(&self, db: &DbState, batch: &mut i64, finishing: bool) -> Result<bool> {
+    fn step(&self, db: &DbState, batch: &mut i64, worker: Option<&WriteLifecycle>) -> Result<bool> {
+        let finishing = worker.is_none();
         let mut slot = self.cache.lock().map_err(|_| "搜索缓存锁不可用")?;
         let conn = match db.conn.try_lock() {
             Ok(conn) => conn,
@@ -294,6 +295,7 @@ impl Index {
             let initial = self.initial.lock().map_err(|_| "搜索缓存状态不可用")?.take();
             let (cache, count) = disk::open(
                 self.dir.get().ok_or("缺少索引目录")?, initial.as_deref(), version, Privacy::parse(raw)?,
+                worker.ok_or("索引正在关闭")?,
             )?;
             let conn = db.conn.lock().map_err(|_| "数据库锁不可用")?;
             tracking::count_start(&conn, count, version.1)?;
@@ -358,7 +360,7 @@ impl Index {
         if self.dir.get().is_none() { return; }
         let mut batch = BATCH;
         while deadline.saturating_duration_since(Instant::now()) > Duration::from_millis(300) {
-            match self.step(db, &mut batch, true) {
+            match self.step(db, &mut batch, None) {
                 Ok(true) => return,
                 Ok(false) => std::thread::yield_now(),
                 Err(_) => break,
@@ -369,7 +371,7 @@ impl Index {
         self.failed();
     }
 
-    pub(crate) fn close(&self, db: &DbState, checkpointed: bool) -> Result<()> {
+    pub(crate) fn close(&self, db: &DbState, checkpointed: bool, deadline: Instant) -> Result<()> {
         let Some(dir) = self.dir.get() else { return Ok(()); };
         let mut slot = self.cache.lock().map_err(|_| "搜索缓存锁不可用")?;
         let Some(cache) = slot.as_ref() else { return Ok(()); };
@@ -384,7 +386,7 @@ impl Index {
         };
         self.serial.fetch_add(1, Ordering::Release);
         if let Some(cache) = slot.take() {
-            disk::seal(cache, &source, count)?;
+            disk::seal(cache, &source, count, deadline)?;
             // A cancelled shutdown may reopen this very same connection.
             *self.initial.lock().map_err(|_| "搜索缓存状态不可用")? = Some(source);
         }
@@ -430,7 +432,7 @@ pub(crate) fn spawn(
                 continue;
             };
             let index = &db.repo.index;
-            delay = match index.step(&db, &mut batch, false) {
+            delay = match index.step(&db, &mut batch, Some(&lifecycle)) {
                 Ok(idle) => {
                     failures = 0;
                     if idle { Duration::from_millis(500) } else { Duration::ZERO }

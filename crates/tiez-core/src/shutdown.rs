@@ -18,6 +18,10 @@ impl Drop for WriteGuard {
 }
 
 impl WriteLifecycle {
+    pub(crate) fn closing(&self) -> bool {
+        self.closing.load(Ordering::Acquire)
+    }
+
     pub(crate) fn has_active_work(&self) -> bool {
         self.active.load(Ordering::Acquire) != 0
     }
@@ -75,7 +79,7 @@ impl crate::Core {
                         && conn.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [],
                             |row| row.get::<_, i32>(0)).is_ok_and(|code| code == 0);
                     drop(conn);
-                    if self.db.repo.index.close(&self.db, checkpointed).is_err() {
+                    if self.db.repo.index.close(&self.db, checkpointed, deadline).is_err() {
                         return Err("搜索缓存未能安全关闭，请稍后重试".into());
                     }
                     if require_checkpoint && !checkpointed {
