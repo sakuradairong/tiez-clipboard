@@ -74,6 +74,7 @@ impl Core {
     pub fn open(dir: PathBuf, host: Arc<dyn Host>) -> Result<Self, Box<dyn std::error::Error>> {
         std::fs::create_dir_all(&dir)?;
         services::backup::apply_pending_restore(&dir)?;
+        let stamp = infrastructure::repository::search_index::source_stamp(&dir);
         let conn = database::init_db(&dir.join("clipboard.db").to_string_lossy())?;
         let thumbnail_cache = match thumbnail_cache::install(&conn, &dir) {
             Ok(cache) => Some(cache),
@@ -84,11 +85,10 @@ impl Core {
         };
         let conn = Arc::new(Mutex::new(conn));
         let settings = startup::load_settings(&SqliteSettingsRepository::new(conn.clone()));
-        let mut core = Self::from_connection(conn, dir, &settings, host);
+        let mut core = Self::from_connection(conn, dir.clone(), &settings, host);
         core.thumbnail_cache = thumbnail_cache;
+        infrastructure::repository::search_index::spawn(&core.db, &core.shutdown, &dir, stamp);
         core.alignment_completed = services::sensitive_align::spawn_sensitive_alignment(core.db.clone());
-        #[cfg(not(feature = "portable"))]
-        infrastructure::repository::search_index::spawn(&core.db, &core.shutdown);
         Ok(core)
     }
 

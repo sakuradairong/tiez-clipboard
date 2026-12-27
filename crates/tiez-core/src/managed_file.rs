@@ -139,6 +139,17 @@ fn information(file: &File) -> io::Result<windows::Win32::Storage::FileSystem::B
     Ok(info)
 }
 
+pub(crate) fn require_single_link(file: &File) -> io::Result<()> {
+    #[cfg(windows)]
+    if information(file)?.nNumberOfLinks != 1 { return Err(invalid_path()); }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if file.metadata()?.nlink() != 1 { return Err(invalid_path()); }
+    }
+    Ok(())
+}
+
 pub(crate) fn identity(file: &File) -> io::Result<u128> {
     #[cfg(windows)]
     {

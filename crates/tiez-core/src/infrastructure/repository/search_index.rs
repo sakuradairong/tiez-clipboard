@@ -1,17 +1,24 @@
-//! A process-local FTS index over stored, public payloads. The index shares
-//! SQLite transactions with history updates and never enters the database file.
-use rusqlite::{params, Connection, OptionalExtension, Result};
-use std::sync::{atomic::{AtomicBool, AtomicUsize, Ordering}, mpsc, Arc};
+//! Independent, disposable FTS5 accelerator. A lookup snapshots bounded ID
+//! lists before locking the history connection. After locking it must validate
+//! both epochs and union the dirty rows before applying the original filters.
+mod disk;
+mod tracking;
+
+use crate::database::DbState;
+use crate::shutdown::WriteLifecycle;
+use rusqlite::{params, Connection};
+use std::path::{Path, PathBuf};
+use std::sync::{
+    atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
+    mpsc, Arc, Mutex, OnceLock, TryLockError,
+};
 use std::time::{Duration, Instant};
 
-use crate::database::{public_history_payload_sql, DbState};
-use crate::shutdown::WriteLifecycle;
-
-use super::migrations::PRUNABLE_HISTORY;
+pub(crate) use disk::{source_stamp, DIRECTORY};
+type Result<T> = std::result::Result<T, Box<dyn std::error::Error + Send + Sync>>;
 
 const BATCH: i64 = 96;
-const INDEX_BYTES: i64 = 96 * 1024 * 1024;
-const BATCH_BYTES: i64 = 512 * 1024;
+const BATCH_BYTES: usize = 512 * 1024;
 const LOCK_BUDGET: Duration = Duration::from_millis(8);
 static INTERACTIVE_SEARCHES: AtomicUsize = AtomicUsize::new(0);
 
@@ -28,301 +35,380 @@ impl Drop for InteractiveSearch {
     }
 }
 
-fn setup(conn: &Connection, wake: mpsc::SyncSender<()>, available: Arc<AtomicBool>) -> Result<()> {
-    conn.execute_batch("ATTACH DATABASE ':memory:' AS tiez_search;")?;
-    conn.create_scalar_function("tiez_search_available", 0, rusqlite::functions::FunctionFlags::SQLITE_UTF8, move |_| {
-        Ok(available.load(Ordering::Acquire))
-    })?;
-    conn.create_scalar_function("tiez_search_wake", 0, rusqlite::functions::FunctionFlags::SQLITE_UTF8, move |_| {
-        let _ = wake.try_send(());
-        Ok(0i64)
-    })?;
-    let tx = conn.unchecked_transaction()?;
-    let public_payload = public_history_payload_sql();
-    tx.execute_batch(&format!(
-        "CREATE VIRTUAL TABLE tiez_search.tiez_postings USING fts5(
-             content, source_app, tokenize='trigram', detail=none,
-             content='', contentless_delete=1
-         );
-         CREATE TABLE tiez_search.tiez_scan(id INTEGER PRIMARY KEY, protected INTEGER);
-         CREATE TABLE tiez_search.tiez_dirty(id INTEGER PRIMARY KEY);
-         CREATE TABLE tiez_search.tiez_progress(cursor INTEGER, ready INTEGER NOT NULL, prunable INTEGER);
-         INSERT INTO tiez_search.tiez_progress VALUES (NULL, 0, NULL);
-         CREATE TEMP VIEW tiez_search_source AS
-             SELECT ch.id, ch.content, ch.source_app, NOT {public_payload} AS protected,
-                    ({public_payload}
-                      AND length(CAST(ch.content AS BLOB)) <= 32768
-                      AND length(CAST(COALESCE(ch.html_content, '') AS BLOB)) <= 32768
-                      AND ltrim(ch.content) NOT LIKE 'data:%'
-                      AND length(CAST(ch.source_app AS BLOB)) <= 8192
-                      AND instr(ch.content, char(0)) = 0
-                      AND instr(ch.source_app, char(0)) = 0) AS eligible
-             FROM main.clipboard_history ch;"
-    ))?;
+struct Payload {
+    text: String,
+    app: String,
+    html: String,
+    preview: String,
+}
 
-    let refresh = |id: &str| format!(
-        "DELETE FROM tiez_postings WHERE rowid = {id};
-         DELETE FROM tiez_scan WHERE id = {id};
-         INSERT OR IGNORE INTO tiez_dirty(id) VALUES ({id});
-         SELECT tiez_search_wake();"
-    );
-    let tracked = |id: &str| format!("(CASE WHEN tiez_search_available() THEN (SELECT ready OR {id} <= cursor FROM tiez_progress) ELSE 0 END)");
-    let new = refresh("new.id");
-    let old = "DELETE FROM tiez_postings WHERE rowid = old.id;
-        DELETE FROM tiez_scan WHERE id = old.id; DELETE FROM tiez_dirty WHERE id = old.id;";
-    let (new_tracked, old_tracked) = (tracked("new.id"), tracked("old.id"));
-    tx.execute_batch(&format!(
-        "CREATE TEMP TRIGGER tiez_search_insert AFTER INSERT ON main.clipboard_history
-         WHEN {new_tracked} BEGIN {new} END;
-         CREATE TEMP TRIGGER tiez_search_update AFTER UPDATE OF id, content, preview, html_content, source_app, tags ON main.clipboard_history
-         WHEN {new_tracked} AND (old.id IS NOT new.id OR old.content IS NOT new.content OR old.preview IS NOT new.preview
-             OR old.html_content IS NOT new.html_content OR old.source_app IS NOT new.source_app
-             OR old.tags IS NOT new.tags) BEGIN {new} END;
-         CREATE TEMP TRIGGER tiez_search_move_id AFTER UPDATE OF id ON main.clipboard_history
-         WHEN {old_tracked} AND old.id IS NOT new.id BEGIN {old} END;
-         CREATE TEMP TRIGGER tiez_search_delete AFTER DELETE ON main.clipboard_history
-         WHEN {old_tracked} BEGIN {old} END;"
-    ))?;
+enum Change {
+    Deleted,
+    Scan(bool),
+    Index(Payload),
+}
 
-    // Handle normalized sensitive tags even before the JSON copy is updated.
-    // Treat an UPDATE as removal of the old association and addition of the new one.
-    for (name, event, row) in [
-        ("tag_insert", "INSERT", "new"), ("tag_delete", "DELETE", "old"),
-        ("tag_update_old", "UPDATE", "old"), ("tag_update_new", "UPDATE", "new"),
-    ] {
-        let id = format!("{row}.entry_id");
-        tx.execute_batch(&format!(
-            "CREATE TEMP TRIGGER tiez_search_{name} AFTER {event} ON main.entry_tags
-             WHEN {}
-             BEGIN {} END;",
-            tracked(&id), refresh(&id)
-        ))?;
+enum Batch {
+    Idle,
+    Rows { dirty: bool, changes: Vec<(i64, i64, Change)> },
+}
+
+struct Privacy {
+    key: i64,
+    enabled: bool,
+    kinds: Vec<String>,
+    custom: Vec<regex::Regex>,
+}
+
+impl Privacy {
+    fn parse(raw: [String; 3]) -> Result<Self> {
+        let key = crate::database::calc_text_hash(&serde_json::to_string(&raw)?) as i64;
+        let [enabled, kinds, rules] = raw;
+        if !matches!(enabled.as_str(), "true" | "false") || rules.len() > 65536 {
+            return Err("无法确认搜索隐私策略".into());
+        }
+        let custom = rules.lines().map(str::trim).filter(|p| !p.is_empty())
+            .map(regex::Regex::new).collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(Self {
+            key, enabled: enabled == "true",
+            kinds: kinds.split(',').map(|v| v.trim().to_owned()).collect(),
+            custom,
+        })
     }
-    let has_prunable_index: bool = tx.query_row(
-        "SELECT EXISTS(SELECT 1 FROM main.sqlite_schema WHERE name = 'idx_clipboard_history_prunable')",
-        [], |row| row.get(0)
-    )?;
-    if !has_prunable_index {
-        let prunable = |row: &str| format!("({row}.is_pinned = 0 AND ({row}.tags = '[]' OR {row}.tags IS NULL))");
-        let (old_prunable, new_prunable) = (prunable("old"), prunable("new"));
-        // Older databases gain the same exact retention count along with
-        // their search index, without building a permanent index at startup.
-        tx.execute_batch(&format!(
-            "UPDATE tiez_progress SET prunable = 0;
-             CREATE TEMP TRIGGER tiez_search_prune_add AFTER INSERT ON main.clipboard_history
-             WHEN {new_tracked} AND {new_prunable} BEGIN UPDATE tiez_progress SET prunable = prunable + 1; END;
-             CREATE TEMP TRIGGER tiez_search_prune_remove AFTER DELETE ON main.clipboard_history
-             WHEN {old_tracked} AND {old_prunable} BEGIN UPDATE tiez_progress SET prunable = prunable - 1; END;
-             CREATE TEMP TRIGGER tiez_search_prune_update AFTER UPDATE OF is_pinned, tags ON main.clipboard_history
-             WHEN {new_tracked} AND ({new_prunable} != {old_prunable})
-             BEGIN UPDATE tiez_progress SET prunable = prunable + {new_prunable} - {old_prunable}; END;"
-        ))?;
+
+    fn accepts(&self, data: &Payload) -> bool {
+        if crate::domain::models::reserved_payload(&data.text, &data.preview, Some(&data.html)) {
+            return false;
+        }
+        !self.enabled || [&data.text, &data.app, &data.html, &data.preview].into_iter().all(|text| {
+            text.is_empty() || (crate::services::clipboard::indexable_text(text, &self.kinds)
+                && !self.custom.iter().any(|re| re.is_match(text)))
+        })
     }
-    tx.commit()
 }
 
-fn index_rows(predicate: &str) -> String {
-    format!(
-        "INSERT INTO tiez_postings(rowid, content, source_app)
-         SELECT id, content, source_app FROM tiez_search_source WHERE ({predicate}) AND eligible;
-         INSERT INTO tiez_scan(id, protected)
-         SELECT id, protected FROM tiez_search_source WHERE ({predicate}) AND NOT COALESCE(eligible, 0);"
-    )
+struct Cache {
+    conn: Connection,
+    lease: disk::Lease,
+    version: (i64, i64),
+    privacy: Privacy,
+    watermark: i64,
+    cursor: Option<i64>,
+    ready: bool,
+    hydrated: bool,
+    scan_cursor: Option<i64>,
+    reviewing: bool,
 }
 
-fn bounded_last(mut rows: rusqlite::Rows<'_>) -> Result<Option<i64>> {
-    let mut last = None;
-    let mut bytes = 0i64;
-    while let Some(row) = rows.next()? {
-        let size: i64 = row.get(1)?;
-        if last.is_some() && bytes.saturating_add(size) > BATCH_BYTES { break; }
-        bytes = bytes.saturating_add(size);
-        last = Some(row.get(0)?);
-    }
-    Ok(last)
-}
-
-const SOURCE_BYTES: &str = "length(CAST(ch.content AS BLOB)) + length(CAST(ch.source_app AS BLOB))
-    + length(CAST(COALESCE(ch.tags, '') AS BLOB)) + length(CAST(COALESCE(ch.html_content, '') AS BLOB))";
-
-fn step(conn: &Connection, batch: i64) -> Result<bool> {
-    let tx = conn.unchecked_transaction()?;
-    let cursor: Option<i64> = tx.query_row("SELECT cursor FROM tiez_progress", [], |row| row.get(0))?;
-    let last = if let Some(cursor) = cursor {
-        let mut query = tx.prepare_cached(&format!(
-            "SELECT ch.id, {SOURCE_BYTES} FROM clipboard_history ch WHERE ch.id > ?1 ORDER BY ch.id LIMIT ?2"
+impl Cache {
+    fn load_scan(&mut self) -> Result<Vec<(i64, Option<bool>)>> {
+        let tail = if self.scan_cursor.is_some() { "WHERE id>?1" } else { "" };
+        let mut stmt = self.conn.prepare_cached(&format!(
+            "SELECT id, protected FROM scan {tail} ORDER BY id LIMIT 512",
         ))?;
-        let rows = query.query(params![cursor, batch])?;
-        bounded_last(rows)?
-    } else {
-        let mut query = tx.prepare_cached(&format!(
-            "SELECT ch.id, {SOURCE_BYTES} FROM clipboard_history ch ORDER BY ch.id LIMIT ?1"
-        ))?;
-        let rows = query.query([batch])?;
-        bounded_last(rows)?
-    };
-    if let Some(last) = last {
-        let predicate = cursor.map_or_else(|| format!("id <= {last}"), |cursor| format!("id > {cursor} AND id <= {last}"));
-        tx.execute_batch(&index_rows(&predicate))?;
-        // The rowid range is already bounded. A pin-first index would scan
-        // the unpinned history again on every batch of a large predecessor.
-        tx.execute_batch(&format!("UPDATE tiez_progress SET prunable = prunable + (
-            SELECT COUNT(*) FROM main.clipboard_history NOT INDEXED WHERE ({predicate}) AND ({PRUNABLE_HISTORY})
-        ) WHERE prunable IS NOT NULL;"))?;
-        tx.execute("UPDATE tiez_progress SET cursor = ?1", [last])?;
-    } else {
-        tx.execute("UPDATE tiez_progress SET ready = 1", [])?;
+        let scan = stmt.query_map(rusqlite::params_from_iter(self.scan_cursor), |r| {
+            Ok((r.get(0)?, Some(r.get(1)?)))
+        })?.collect::<rusqlite::Result<Vec<_>>>()?;
+        self.scan_cursor = scan.last().map(|(id, _)| *id);
+        self.hydrated = scan.len() < 512;
+        Ok(scan)
     }
-    tx.commit()?;
-    Ok(last.is_none())
-}
 
-fn refresh_dirty(conn: &Connection, batch: i64) -> Result<bool> {
-    let tx = conn.unchecked_transaction()?;
-    let last = {
-        let mut query = tx.prepare_cached(&format!(
-            "SELECT dirty.id, COALESCE({SOURCE_BYTES}, 0) FROM tiez_dirty dirty
-             LEFT JOIN clipboard_history ch ON ch.id = dirty.id ORDER BY dirty.id LIMIT ?1"
-        ))?;
-        let rows = query.query([batch])?;
-        bounded_last(rows)?
-    };
-    if let Some(last) = last {
-        tx.execute_batch(&index_rows(&format!("id IN (SELECT id FROM tiez_dirty WHERE id <= {last})")))?;
-        tx.execute("DELETE FROM tiez_dirty WHERE id <= ?1", [last])?;
-    }
-    tx.commit()?;
-    Ok(last.is_none())
-}
-
-fn discard(conn: &Connection) -> Result<()> {
-    let attached: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_database_list WHERE name = 'tiez_search')", [], |row| row.get(0),
-    )?;
-    if !attached { return Ok(()); }
-    let disabled = conn.execute("UPDATE tiez_search.tiez_progress SET ready = 0, prunable = NULL", []);
-    conn.flush_prepared_statement_cache();
-    conn.execute_batch(
-        "DROP TRIGGER IF EXISTS tiez_search_insert;
-         DROP TRIGGER IF EXISTS tiez_search_update;
-         DROP TRIGGER IF EXISTS tiez_search_delete;
-         DROP TRIGGER IF EXISTS tiez_search_move_id;
-         DROP TRIGGER IF EXISTS tiez_search_tag_insert;
-         DROP TRIGGER IF EXISTS tiez_search_tag_delete;
-         DROP TRIGGER IF EXISTS tiez_search_tag_update_old;
-         DROP TRIGGER IF EXISTS tiez_search_tag_update_new;
-         DROP TRIGGER IF EXISTS tiez_search_prune_add;
-         DROP TRIGGER IF EXISTS tiez_search_prune_remove;
-         DROP TRIGGER IF EXISTS tiez_search_prune_update;
-         DROP VIEW IF EXISTS tiez_search_source;
-         DETACH DATABASE tiez_search;"
-    )?;
-    let present: bool = conn.query_row(
-        "SELECT EXISTS(SELECT 1 FROM pragma_database_list WHERE name = 'tiez_search')
-               OR EXISTS(SELECT 1 FROM sqlite_temp_schema WHERE name GLOB 'tiez_search_*')",
-        [], |row| row.get(0),
-    )?;
-    if present { return Err(rusqlite::Error::InvalidQuery); }
-    // setup may have failed before creating the progress table. Detaching all
-    // objects above still guarantees that no query will see a ready index.
-    let _ = disabled;
-    Ok(())
-}
-
-fn over_budget(conn: &Connection) -> Result<bool> {
-    let pages: i64 = conn.pragma_query_value(Some(rusqlite::DatabaseName::Attached("tiez_search")), "page_count", |row| row.get(0))?;
-    let page_size: i64 = conn.pragma_query_value(Some(rusqlite::DatabaseName::Attached("tiez_search")), "page_size", |row| row.get(0))?;
-    Ok(pages * page_size > INDEX_BYTES)
-}
-
-pub(crate) fn spawn(db: &Arc<DbState>, lifecycle: &Arc<WriteLifecycle>) {
-    let db = Arc::downgrade(db);
-    let lifecycle = Arc::downgrade(lifecycle);
-    let (wake, requests) = mpsc::sync_channel(1);
-    if let Err(error) = std::thread::Builder::new().name("tiez-search-index".into()).spawn(move || {
-        let mut setup_wake = Some(wake);
-        let mut indexed = false;
-        let mut batch = BATCH;
-        let available = Arc::new(AtomicBool::new(true));
-        loop {
-            if indexed {
-                if requests.recv().is_err() { return; }
-                // Coalesce capture bursts and defer text tokenization until
-                // an idle interval. Dirty rows are searchable by LIKE meanwhile.
-                let started = Instant::now();
-                while started.elapsed() < Duration::from_millis(750)
-                    && requests.recv_timeout(Duration::from_millis(100)).is_ok() {}
+    fn apply(&mut self, dirty: bool, changes: &[(i64, i64, Change)]) -> Result<Vec<(i64, Option<bool>)>> {
+        let mut scan = Vec::new();
+        let tx = self.conn.unchecked_transaction()?;
+        let mut forget = tx.prepare_cached("DELETE FROM postings WHERE rowid=?1")?;
+        let mut unmark = tx.prepare_cached("DELETE FROM scan WHERE id=?1")?;
+        let mut mark = tx.prepare_cached("INSERT INTO scan(id, protected) VALUES(?1,?2)")?;
+        let mut insert = tx.prepare_cached("INSERT INTO postings(rowid, content, source_app) VALUES(?1,?2,?3)")?;
+        let mut excluded = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM scan WHERE id=?1)")?;
+        for (id, _, item) in changes {
+            let eligible = matches!(item, Change::Index(data) if self.privacy.accepts(data));
+            if self.reviewing && !dirty {
+                // A rule change requires checking the text, but no retokenizing
+                // or rewriting rows whose admission remains the same.
+                let was_excluded: bool = excluded.query_row([id], |r| r.get(0))?;
+                let was_eligible = !was_excluded;
+                if was_eligible == eligible { continue; }
             }
-            loop {
-                std::thread::sleep(Duration::from_millis(2));
-                let (Some(db), Some(lifecycle)) = (db.upgrade(), lifecycle.upgrade()) else { return };
-                if lifecycle.has_active_work() || INTERACTIVE_SEARCHES.load(Ordering::Acquire) != 0 {
+            if dirty || self.reviewing {
+                forget.execute([id])?;
+                unmark.execute([id])?;
+                scan.push((*id, None));
+                if !self.ready && !self.reviewing && self.cursor.is_none_or(|cursor| *id > cursor) {
                     continue;
                 }
-                let Some(_work) = lifecycle.begin() else { continue };
-                let Ok(conn) = db.conn.try_lock() else { continue };
-                let locked_at = Instant::now();
-                let result = if let Some(wake) = setup_wake.take() {
-                    setup(&conn, wake, available.clone()).map(|()| false)
-                } else if indexed {
-                    refresh_dirty(&conn, batch)
-                } else {
-                    step(&conn, batch)
-                };
-                let result = result.and_then(|ready| over_budget(&conn).map(|over| (ready, over)));
-                let elapsed = locked_at.elapsed();
-                if elapsed > LOCK_BUDGET {
-                    batch = (batch / 2).max(1);
-                } else if elapsed < LOCK_BUDGET / 2 {
-                    batch = (batch + 8).min(BATCH);
+            }
+            match item {
+                Change::Deleted => {}
+                Change::Index(data) if eligible => {
+                    insert.execute(params![id, data.text, data.app])?;
                 }
-                match result {
-                    Ok((true, false)) => {
-                        indexed = true;
-                        break;
-                    }
-                    Ok((false, false)) => {}
-                    failure => {
-                        available.store(false, Ordering::Release);
-                        eprintln!("Search index unavailable: {failure:?}");
-                        if let Err(err) = discard(&conn) {
-                            eprintln!("Search index cleanup deferred: {err}");
-                            drop(conn);
-                            drop(_work);
-                            for _ in 0..3 {
-                                std::thread::sleep(Duration::from_millis(100));
-                                let Some(_work) = lifecycle.begin() else { return; };
-                                if let Ok(conn) = db.conn.try_lock() {
-                                    if discard(&conn).is_ok() { return; }
-                                }
-                            }
-                            eprintln!("Search index remains disabled after cleanup retries.");
-                        }
-                        return;
-                    }
+                _ => {
+                    let protected = matches!(item, Change::Scan(true));
+                    mark.execute(params![id, protected])?;
+                    scan.push((*id, Some(protected)));
                 }
             }
         }
-    }) {
-        eprintln!("Could not start search indexing: {error}");
+        drop((insert, mark, unmark, forget, excluded));
+        let mut cursor = self.cursor;
+        let mut ready = self.ready;
+        if !dirty {
+            if let Some((id, _, _)) = changes.last() { cursor = Some(*id); }
+            else { ready = true; }
+        }
+        let watermark = self.watermark.checked_add(changes.len() as i64).ok_or("索引水位超出范围")?;
+        tx.execute("UPDATE stamp SET watermark=?1, cursor=?2, ready=?3, policy=?4",
+                   params![watermark, cursor, ready, self.privacy.key])?;
+        tx.commit()?;
+        self.watermark = watermark;
+        self.cursor = cursor;
+        self.ready = ready;
+        if ready { self.reviewing = false; }
+        Ok(scan)
+    }
+
+    fn candidates(&self, term: &str, tag_only: bool, serial: u64) -> Result<Option<Candidates>> {
+        if !self.ready || !self.hydrated { return Ok(None); }
+        let mut hits = Vec::new();
+        let expression = (!tag_only).then(|| match_expression(term)).flatten();
+        if let Some(expr) = &expression {
+            let mut query = self.conn.prepare_cached(
+                "SELECT rowid FROM postings WHERE postings MATCH ?1 LIMIT 4097",
+            )?;
+            let ids = query.query_map([expr], |r| r.get::<_, i64>(0))?;
+            for id in ids { hits.push(id?); }
+            if hits.len() > 4096 { return Ok(None); }
+        }
+        Ok(Some(Candidates {
+            version: self.version, serial,
+            hits: expression.map(|_| serde_json::to_string(&hits)).transpose()?,
+        }))
     }
 }
 
-pub(super) fn ready(conn: &Connection) -> bool {
-    conn.prepare_cached("SELECT ready AND tiez_search_available() FROM tiez_search.tiez_progress")
-        .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
-        .unwrap_or(false)
+pub(super) struct Candidates {
+    version: (i64, i64),
+    serial: u64,
+    pub(super) hits: Option<String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Index {
+    dir: OnceLock<PathBuf>,
+    initial: Mutex<Option<String>>,
+    cache: Mutex<Option<Cache>>,
+    serial: AtomicU64,
+    broken: AtomicBool,
+}
+
+impl Index {
+    pub(super) fn candidates(&self, term: &str, tag_only: bool) -> Option<Candidates> {
+        let cache = self.cache.try_lock().ok()?;
+        if self.broken.load(Ordering::Acquire) { return None; }
+        cache.as_ref()?.candidates(term, tag_only, self.serial.load(Ordering::Acquire))
+            .unwrap_or_else(|_| {
+                self.broken.store(true, Ordering::Release);
+                None
+            })
+    }
+
+    pub(super) fn valid(&self, conn: &Connection, ids: &Candidates) -> bool {
+        self.serial.load(Ordering::Acquire) == ids.serial
+            && !self.broken.load(Ordering::Acquire)
+            && tracking::version(conn).ok() == Some(ids.version)
+    }
+
+    fn forget(&self, slot: &mut Option<Cache>) -> Result<()> {
+        self.serial.fetch_add(1, Ordering::Release);
+        if let Some(cache) = slot.take() { disk::discard(cache)?; }
+        Ok(())
+    }
+
+    // Take bounded snapshots and publish IDs under the history lock. Open,
+    // validate, tokenize and commit the side database with that lock released.
+    // Lookups never wait for the cache mutex.
+    fn step(&self, db: &DbState, batch: &mut i64, finishing: bool) -> Result<bool> {
+        let mut slot = self.cache.lock().map_err(|_| "搜索缓存锁不可用")?;
+        let conn = match db.conn.try_lock() {
+            Ok(conn) => conn,
+            Err(TryLockError::WouldBlock) => return Ok(false),
+            Err(_) => return Err("数据库锁不可用".into()),
+        };
+        let version = tracking::version(&conn)?;
+        if (self.broken.swap(false, Ordering::AcqRel) && slot.is_some())
+            || slot.as_ref().is_some_and(|cache| cache.version.1 != version.1)
+        {
+            drop(conn);
+            self.forget(&mut slot)?;
+            return Ok(finishing);
+        }
+        let Some(cache) = slot.as_mut() else {
+            if finishing { return Ok(true); }
+            let (_, raw) = tracking::policy(&conn)?;
+            drop(conn);
+            let initial = self.initial.lock().map_err(|_| "搜索缓存状态不可用")?.take();
+            let (cache, count) = disk::open(
+                self.dir.get().ok_or("缺少索引目录")?, initial.as_deref(), version, Privacy::parse(raw)?,
+            )?;
+            let conn = db.conn.lock().map_err(|_| "数据库锁不可用")?;
+            tracking::count_start(&conn, count)?;
+            drop(conn);
+            *slot = Some(cache);
+            return Ok(false);
+        };
+        if cache.version.0 != version.0 {
+            if finishing || (!cache.ready && !cache.reviewing) {
+                drop(conn);
+                self.forget(&mut slot)?;
+                return Ok(finishing);
+            }
+            let (_, raw) = tracking::policy(&conn)?;
+            drop(conn);
+            self.serial.fetch_add(1, Ordering::Release);
+            cache.privacy = Privacy::parse(raw)?;
+            cache.version = version;
+            cache.cursor = None;
+            cache.ready = false;
+            cache.reviewing = true;
+            return Ok(false);
+        }
+        if finishing && !tracking::has_dirty(&conn)? { return Ok(true); }
+        if !cache.hydrated && !finishing {
+            drop(conn);
+            let scan = cache.load_scan()?;
+            let conn = db.conn.lock().map_err(|_| "数据库锁不可用")?;
+            tracking::publish(&conn, &scan, &[])?;
+            return Ok(false);
+        }
+        let started = Instant::now();
+        let counted = finishing || tracking::count_step(&conn)?;
+        let rows = tracking::read(&conn, cache.cursor, cache.ready, *batch)?;
+        drop(conn);
+        let elapsed = started.elapsed();
+        if elapsed > LOCK_BUDGET {
+            *batch = (*batch / 2).max(1);
+        } else if elapsed < LOCK_BUDGET / 2 {
+            *batch = (*batch + 8).min(BATCH);
+        }
+        let Batch::Rows { dirty, changes } = rows else { return Ok(counted); };
+        let scan = cache.apply(dirty, &changes)?;
+        // Publish before the dirty IDs disappear. A lookup racing with this
+        // commit will either include the dirty rows or discard its snapshot.
+        self.serial.fetch_add(1, Ordering::Release);
+        if dirty || !scan.is_empty() {
+            let conn = db.conn.lock().map_err(|_| "数据库锁不可用")?;
+            tracking::publish(&conn, &scan, if dirty { &changes } else { &[] })?;
+        }
+        Ok(false)
+    }
+
+    fn failed(&self) {
+        self.broken.store(true, Ordering::Release);
+        if let Ok(mut slot) = self.cache.lock() {
+            let _ = self.forget(&mut slot);
+        }
+    }
+
+    pub(crate) fn drain(&self, db: &DbState, deadline: Instant) {
+        if self.dir.get().is_none() { return; }
+        let mut batch = BATCH;
+        while deadline.saturating_duration_since(Instant::now()) > Duration::from_millis(300) {
+            match self.step(db, &mut batch, true) {
+                Ok(true) => return,
+                Ok(false) => std::thread::yield_now(),
+                Err(_) => break,
+            }
+        }
+        // A removable cache must not delay history durability or publish a
+        // stale clean marker. The next launch can safely rebuild from SQL.
+        self.failed();
+    }
+
+    pub(crate) fn close(&self, db: &DbState, checkpointed: bool) -> Result<()> {
+        let Some(dir) = self.dir.get() else { return Ok(()); };
+        let mut slot = self.cache.lock().map_err(|_| "搜索缓存锁不可用")?;
+        let Some(cache) = slot.as_ref() else { return Ok(()); };
+        let (unchanged, count) = {
+            let conn = db.conn.lock().map_err(|_| "数据库锁不可用")?;
+            let valid = checkpointed && !cache.reviewing && tracking::version(&conn)? == cache.version
+                && !tracking::has_dirty(&conn)? && !self.broken.load(Ordering::Acquire);
+            (valid, prunable_count(&conn))
+        };
+        let Some(source) = unchanged.then(|| source_stamp(dir)).flatten() else {
+            return self.forget(&mut slot);
+        };
+        self.serial.fetch_add(1, Ordering::Release);
+        if let Some(cache) = slot.take() {
+            disk::seal(cache, &source, count)?;
+            // A cancelled shutdown may reopen this very same connection.
+            *self.initial.lock().map_err(|_| "搜索缓存状态不可用")? = Some(source);
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn spawn(
+    db: &Arc<DbState>, lifecycle: &Arc<WriteLifecycle>, dir: &Path, stamp: Option<String>,
+) {
+    let (wake, requests) = mpsc::sync_channel(1);
+    let index = &db.repo.index;
+    // Install before alignment, capture or extensions can make a first edit.
+    if !db.conn.lock().is_ok_and(|conn| tracking::install(&conn, wake).is_ok()) { return; }
+    if let Ok(mut initial) = index.initial.lock() { *initial = stamp; }
+    if index.dir.set(dir.to_owned()).is_err() { return; }
+    let db = Arc::downgrade(db);
+    let lifecycle = Arc::downgrade(lifecycle);
+    let task = std::thread::Builder::new().name("tiez-search-index".into()).spawn(move || {
+        let mut batch = BATCH;
+        let mut delay = Duration::ZERO;
+        let mut failures = 0u32;
+        loop {
+            if failures > 0 {
+                // A bad path or a full disk must not retry on every capture.
+                std::thread::sleep(delay);
+            } else if delay > Duration::ZERO
+                && matches!(requests.recv_timeout(delay), Err(mpsc::RecvTimeoutError::Disconnected))
+            {
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(2));
+            let (Some(db), Some(lifecycle)) = (db.upgrade(), lifecycle.upgrade()) else { return; };
+            if lifecycle.has_active_work() || INTERACTIVE_SEARCHES.load(Ordering::Acquire) != 0 {
+                if failures == 0 { delay = Duration::from_millis(10); }
+                continue;
+            }
+            let Some(_work) = lifecycle.begin() else {
+                if failures == 0 { delay = Duration::from_millis(150); }
+                continue;
+            };
+            let index = &db.repo.index;
+            delay = match index.step(&db, &mut batch, false) {
+                Ok(idle) => {
+                    failures = 0;
+                    if idle { Duration::from_millis(500) } else { Duration::ZERO }
+                }
+                Err(_) => {
+                    index.failed();
+                    failures = failures.saturating_add(1);
+                    if failures == 1 { eprintln!("本地全文索引不可用，已回退到数据库搜索。"); }
+                    Duration::from_secs(1 << failures.min(6))
+                }
+            };
+        }
+    });
+    if task.is_err() { eprintln!("无法启动索引任务，已回退到数据库搜索。"); }
 }
 
 pub(super) fn prunable_count(conn: &Connection) -> Option<i32> {
-    conn.prepare_cached("SELECT prunable FROM tiez_search.tiez_progress WHERE ready AND tiez_search_available()")
-        .and_then(|mut statement| statement.query_row([], |row| row.get(0)))
-        .ok().flatten()
+    conn.prepare_cached("SELECT prunable FROM temp.tiez_state WHERE phase=2 AND prunable>=0")
+        .and_then(|mut statement| statement.query_row([], |row| row.get(0))).ok()
 }
 
 /// SQLite LIKE uses '%' and '_' as wildcards. Only trigrams guaranteed to
 /// appear in a true LIKE match enter MATCH. The original LIKE rechecks them.
-pub(super) fn match_expression(term: &str) -> Option<String> {
+fn match_expression(term: &str) -> Option<String> {
     if term.contains('\0') { return None; }
     let chars: Vec<_> = term.split(['%', '_']).max_by_key(|part| part.chars().count())?.chars().collect();
     if chars.len() < 3 { return None; }
@@ -335,13 +421,4 @@ pub(super) fn match_expression(term: &str) -> Option<String> {
         if !grams.contains(&escaped) { grams.push(escaped); }
     }
     Some(grams.join(" AND "))
-}
-
-pub(super) fn use_candidates(conn: &Connection, expression: &str) -> bool {
-    // A dense term can stop at LIMIT using the existing timestamp ordering.
-    // Avoid materializing a large posting list when that path is cheaper.
-    let dense = conn.prepare_cached(
-        "SELECT 1 FROM tiez_search.tiez_postings WHERE tiez_postings MATCH ?1 LIMIT 1 OFFSET 4096"
-    ).and_then(|mut statement| statement.query_row([expression], |_| Ok(())).optional());
-    matches!(dense, Ok(None))
 }

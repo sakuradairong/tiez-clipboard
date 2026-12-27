@@ -18,7 +18,6 @@ impl Drop for WriteGuard {
 }
 
 impl WriteLifecycle {
-    #[cfg(not(feature = "portable"))]
     pub(crate) fn has_active_work(&self) -> bool {
         self.active.load(Ordering::Acquire) != 0
     }
@@ -50,14 +49,26 @@ impl crate::Core {
             std::thread::sleep(Duration::from_millis(10));
         }
         self.encryption.flush(deadline.saturating_duration_since(Instant::now()))?;
+        self.db.repo.index.drain(&self.db, deadline);
         loop {
             match self.db.conn.try_lock() {
                 Ok(conn) => {
                     if !conn.is_autocommit() { return Err("数据库仍有未提交事务".into()); }
-                    // WAL is already durable without a successful full checkpoint.
-                    let _: (i32, i32, i32) = conn.query_row("PRAGMA wal_checkpoint(PASSIVE)", [], |row| {
-                        Ok((row.get(0)?, row.get(1)?, row.get(2)?))
-                    }).map_err(|e| e.to_string())?;
+                    // No other host writer is admitted here. A busy reader
+                    // invalidates acceleration, never the history transaction.
+                    let (busy, _, _): (i32, i32, i32) = conn.query_row(
+                        "PRAGMA main.wal_checkpoint(PASSIVE)", [], |row| {
+                            Ok((row.get(0)?, row.get(1)?, row.get(2)?))
+                        },
+                    ).map_err(|_| "数据库检查点写入失败".to_string())?;
+                    let checkpointed = busy == 0 && Instant::now() < deadline
+                        && conn.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [],
+                            |row| row.get::<_, i32>(0)).is_ok_and(|code| code == 0);
+                    drop(conn);
+                    if self.db.repo.index.close(&self.db, checkpointed).is_err() {
+                        return Err("搜索缓存未能安全关闭，请稍后重试".into());
+                    }
+                    if Instant::now() >= deadline { return Err("等待数据库写入收尾超时".into()); }
                     return Ok(());
                 }
                 Err(std::sync::TryLockError::Poisoned(_)) => return Err("数据库锁已损坏".into()),

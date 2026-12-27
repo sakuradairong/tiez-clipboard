@@ -1518,6 +1518,12 @@ pub use utils::{
     split_rich_html_and_named_formats, strip_sync_rich_markers, truncate_html_for_preview,
 };
 
+/// Apply the same built-in privacy detectors to public index candidates.
+/// Custom expressions are compiled once per index policy, outside the DB lock.
+pub(crate) fn indexable_text(text: &str, kinds: &[String]) -> bool {
+    privacy_scan_complete(text) && !contains_sensitive_info(text, kinds, &[])
+}
+
 /// Scan a manual edit without holding a database or session lock. The writer
 /// checks the returned generation again after acquiring its storage lock.
 pub(crate) fn scan_text_edit(core: &crate::Core, text: &str) -> Option<u64> {

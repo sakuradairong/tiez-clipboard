@@ -198,12 +198,13 @@ pub type SyncHistoryRow = (
 );
 
 pub struct SqliteClipboardRepository {
+    pub(crate) index: super::search_index::Index,
     conn: Arc<Mutex<Connection>>,
 }
 
 impl SqliteClipboardRepository {
     pub fn new(conn: Arc<Mutex<Connection>>) -> Self {
-        Self { conn }
+        Self { conn, index: Default::default() }
     }
 
     pub fn search_with_status(
@@ -212,10 +213,7 @@ impl SqliteClipboardRepository {
         limit: i32,
         tag_only: bool,
     ) -> Result<(Vec<ClipboardEntry>, bool), String> {
-        #[cfg(not(feature = "portable"))]
         let _interactive = super::search_index::InteractiveSearch::begin();
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-
         let term = query.trim().to_lowercase();
         if term.is_empty() {
             return Ok((Vec::new(), false));
@@ -223,18 +221,10 @@ impl SqliteClipboardRepository {
 
         let mut results: Vec<ClipboardEntry> = Vec::new();
         let mut seen: HashSet<i64> = HashSet::new();
-        #[cfg(not(feature = "portable"))]
-        let index_ready = super::search_index::ready(&conn);
-        #[cfg(feature = "portable")]
-        let index_ready = false;
-        #[cfg(not(feature = "portable"))]
-        let expression = if !tag_only && index_ready {
-            super::search_index::match_expression(&term).filter(|expr| super::search_index::use_candidates(&conn, expr))
-        } else {
-            None
-        };
-        #[cfg(feature = "portable")]
-        let expression: Option<String> = None;
+        let candidates = self.index.candidates(&term, tag_only);
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        let candidates = candidates.filter(|ids| self.index.valid(&conn, ids));
+        let hits = candidates.as_ref().and_then(|ids| ids.hits.as_ref());
         let mut incomplete = false;
 
         let public_payload = crate::database::public_history_payload_sql();
@@ -266,15 +256,13 @@ impl SqliteClipboardRepository {
             let analysis_candidates = "SELECT ia.entry_id FROM clipboard_image_analysis ia
                 JOIN clipboard_history current ON current.id = ia.entry_id AND current.content_hash = ia.content_hash
                 WHERE ia.ocr_text LIKE '%' || ?1 || '%' OR ia.qr_codes LIKE '%' || ?1 || '%'";
-            let matches = if expression.is_some() {
+            let matches = if hits.is_some() {
                 format!("ch.id IN (
-                    SELECT ch.id FROM tiez_search.tiez_postings
-                    CROSS JOIN clipboard_history ch ON ch.id = tiez_postings.rowid
-                    WHERE tiez_postings MATCH ?3 AND ({body_matches})
-                    UNION ALL
                     SELECT ch.id FROM (
-                        SELECT id FROM tiez_search.tiez_scan
-                        UNION ALL SELECT id FROM tiez_search.tiez_dirty
+                        SELECT value AS id FROM json_each(?3)
+                        WHERE value NOT IN (SELECT id FROM temp.tiez_dirty)
+                        UNION ALL SELECT id FROM temp.tiez_scan WHERE protected=0
+                        UNION ALL SELECT id FROM temp.tiez_dirty
                     ) found CROSS JOIN clipboard_history ch ON ch.id = found.id
                     WHERE {body_matches}
                     UNION ALL {tag_candidates}
@@ -296,8 +284,8 @@ impl SqliteClipboardRepository {
         let mut stmt = conn
             .prepare_cached(&sql_non_sensitive)
             .map_err(|e| e.to_string())?;
-        let arguments: &[&dyn rusqlite::ToSql] = match &expression {
-            Some(expression) => &[&term, &limit, expression],
+        let arguments: &[&dyn rusqlite::ToSql] = match hits {
+            Some(ids) => &[&term, &limit, ids],
             None => &[&term, &limit],
         };
         let rows = stmt
@@ -344,11 +332,11 @@ impl SqliteClipboardRepository {
         if limit > 0 {
             let mut cursor = None::<(i64, i64)>;
             let batch_size = 128;
-            let candidates = if index_ready {
-                "ch.id IN (SELECT id FROM tiez_search.tiez_scan WHERE protected
-                    UNION SELECT id FROM tiez_search.tiez_dirty)".to_owned()
+            let candidates = if candidates.is_some() {
+                "ch.id IN (SELECT id FROM temp.tiez_scan WHERE protected
+                    UNION SELECT id FROM temp.tiez_dirty)"
             } else {
-                protected.clone()
+                "1"
             };
             let mut protected_matches = 0;
             let sql_sensitive = format!(
@@ -1433,10 +1421,7 @@ impl SqliteClipboardRepository {
         {
             if let Ok(limit) = limit_str.parse::<i32>() {
                 // Count non-pinned entries
-                #[cfg(not(feature = "portable"))]
                 let indexed_count = super::search_index::prunable_count(conn);
-                #[cfg(feature = "portable")]
-                let indexed_count = None;
                 let count: i32 = match indexed_count {
                     Some(count) => count,
                     None => conn.prepare_cached(&format!(
