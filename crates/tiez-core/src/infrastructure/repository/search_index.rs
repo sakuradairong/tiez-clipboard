@@ -105,6 +105,7 @@ struct Cache {
     hydrated: bool,
     scan_cursor: Option<i64>,
     reviewing: bool,
+    reader: Option<Connection>,
 }
 
 impl Cache {
@@ -191,7 +192,10 @@ impl Cache {
         self.watermark = watermark;
         self.cursor = cursor;
         self.ready = ready;
-        if ready { self.reviewing = false; }
+        if ready {
+            self.reviewing = false;
+            self.reader = None;
+        }
         Ok(scan)
     }
 
@@ -223,6 +227,7 @@ pub(super) struct Candidates {
 #[derive(Default)]
 pub(crate) struct Index {
     dir: OnceLock<PathBuf>,
+    history: OnceLock<disk::History>,
     initial: Mutex<Option<String>>,
     cache: Mutex<Option<Cache>>,
     serial: AtomicU64,
@@ -230,6 +235,15 @@ pub(crate) struct Index {
 }
 
 impl Index {
+    /// Keep the public, tag, analysis and protected queries on one WAL
+    /// snapshot when the accelerator cannot safely provide a candidate set.
+    pub(super) fn fallback_reader(&self) -> Option<Connection> {
+        let reader = self.history.get()?.reader()?;
+        reader.execute_batch("BEGIN DEFERRED").ok()?;
+        reader.query_row("SELECT EXISTS(SELECT 1 FROM main.clipboard_history)", [], |_| Ok(())).ok()?;
+        Some(reader)
+    }
+
     pub(super) fn candidates(&self, term: &str, tag_only: bool) -> Option<Candidates> {
         let cache = self.cache.try_lock().ok()?;
         if self.broken.load(Ordering::Acquire) { return None; }
@@ -293,10 +307,13 @@ impl Index {
             let (_, raw) = tracking::policy(&conn)?;
             drop(conn);
             let initial = self.initial.lock().map_err(|_| "搜索缓存状态不可用")?.take();
-            let (cache, count) = disk::open(
+            let (mut cache, count) = disk::open(
                 self.dir.get().ok_or("缺少索引目录")?, initial.as_deref(), version, Privacy::parse(raw)?,
                 worker.ok_or("索引正在关闭")?,
             )?;
+            if !cache.ready {
+                cache.reader = self.history.get().and_then(disk::History::reader);
+            }
             let conn = db.conn.lock().map_err(|_| "数据库锁不可用")?;
             tracking::count_start(&conn, count, version.1)?;
             drop(conn);
@@ -317,6 +334,7 @@ impl Index {
             cache.cursor = None;
             cache.ready = false;
             cache.reviewing = true;
+            cache.reader = self.history.get().and_then(disk::History::reader);
             return Ok(false);
         }
         if finishing && !tracking::has_dirty(&conn)? { return Ok(true); }
@@ -329,8 +347,25 @@ impl Index {
         }
         let started = Instant::now();
         let counted = finishing || tracking::count_step(&conn)?;
-        let rows = tracking::read(&conn, cache.cursor, cache.ready, *batch)?;
-        drop(conn);
+        let dirty = tracking::has_dirty(&conn)?;
+        let rows = if let Some(reader) = cache.reader.as_ref().filter(|_| !dirty && !cache.ready) {
+            // This statement holds its own short WAL snapshot. Changes after
+            // has_dirty() remain in the transactional dirty set for the next
+            // step, including IDs behind the new cursor. No read transaction
+            // survives tokenization, an idle wait or the final checkpoint.
+            drop(conn);
+            match tracking::read(reader, cache.cursor, false, *batch, false) {
+                Ok(rows) => rows,
+                Err(_) => {
+                    cache.reader = None;
+                    return Ok(false);
+                }
+            }
+        } else {
+            let rows = tracking::read(&conn, cache.cursor, cache.ready, *batch, dirty)?;
+            drop(conn);
+            rows
+        };
         let elapsed = started.elapsed();
         if elapsed > LOCK_BUDGET {
             *batch = (*batch / 2).max(1);
@@ -399,6 +434,7 @@ pub(crate) fn spawn(
 ) {
     let (wake, requests) = mpsc::sync_channel(1);
     let index = &db.repo.index;
+    if let Some(history) = disk::History::bind(dir) { let _ = index.history.set(history); }
     // Install before alignment, capture or extensions can make a first edit.
     if !db.conn.lock().is_ok_and(|conn| tracking::install(&conn, wake).is_ok()) {
         let _ = disk::invalidate(dir);

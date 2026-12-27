@@ -219,11 +219,31 @@ impl SqliteClipboardRepository {
             return Ok((Vec::new(), false));
         }
 
+        let candidates = self.index.candidates(&term, tag_only);
+        if let Some(ids) = candidates.filter(|ids| tag_only || ids.hits.is_some()) {
+            let conn = self.conn.lock().map_err(|e| e.to_string())?;
+            if self.index.valid(&conn, &ids) {
+                return self.search_snapshot(&conn, term, limit, tag_only, Some(ids));
+            }
+        }
+        // On cold start, corruption or a common term, a full LIKE scan can
+        // take much longer than a capture. Prefer an independent read-only
+        // snapshot. In-memory hosts and unavailable WAL retain the old path.
+        if let Some(reader) = self.index.fallback_reader() {
+            if let Ok(result) = self.search_snapshot(&reader, term.clone(), limit, tag_only, None) {
+                return Ok(result);
+            }
+        }
+        let conn = self.conn.lock().map_err(|e| e.to_string())?;
+        self.search_snapshot(&conn, term, limit, tag_only, None)
+    }
+
+    fn search_snapshot(
+        &self, conn: &Connection, term: String, limit: i32, tag_only: bool,
+        candidates: Option<super::search_index::Candidates>,
+    ) -> Result<(Vec<ClipboardEntry>, bool), String> {
         let mut results: Vec<ClipboardEntry> = Vec::new();
         let mut seen: HashSet<i64> = HashSet::new();
-        let candidates = self.index.candidates(&term, tag_only);
-        let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let candidates = candidates.filter(|ids| self.index.valid(&conn, ids));
         let hits = candidates.as_ref().and_then(|ids| ids.hits.as_ref());
         let mut incomplete = false;
 

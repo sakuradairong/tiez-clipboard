@@ -144,8 +144,7 @@ pub(super) fn has_dirty(conn: &Connection) -> Result<bool> {
     conn.query_row("SELECT EXISTS(SELECT 1 FROM temp.tiez_dirty)", [], |r| r.get(0))
 }
 
-pub(super) fn read(conn: &Connection, cursor: Option<i64>, ready: bool, limit: i64) -> Result<Batch> {
-    let dirty = has_dirty(conn)?;
+pub(super) fn read(conn: &Connection, cursor: Option<i64>, ready: bool, limit: i64, dirty: bool) -> Result<Batch> {
     if !dirty && ready { return Ok(Batch::Idle); }
     let (columns, source) = if dirty {
         ("d.id, d.revision", "temp.tiez_dirty d LEFT JOIN main.clipboard_history ch ON ch.id=d.id ORDER BY d.id")

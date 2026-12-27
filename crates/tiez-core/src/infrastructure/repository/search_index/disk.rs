@@ -39,6 +39,57 @@ fn invalid() -> io::Error {
     io::Error::other("本地搜索缓存无法确认")
 }
 
+/// A separate WAL reader can scan large histories without retaining the writer
+/// mutex. Never use a URI, immutable mode (which ignores WAL) or CREATE here.
+pub(super) struct History {
+    root: PathBuf,
+    id: u128,
+}
+
+impl History {
+    pub(super) fn bind(dir: &Path) -> Option<Self> {
+        let root = managed_file::directory(dir).ok()?;
+        let db = managed_file::open(&root, &root.join("clipboard.db"), OpenOptions::new().read(true)).ok()?;
+        managed_file::require_single_link(&db).ok()?;
+        let id = managed_file::identity(&db).ok()?;
+        Some(Self { root, id })
+    }
+
+    pub(super) fn reader(&self) -> Option<Connection> {
+        let root = &self.root;
+        #[cfg(windows)]
+        let _directory = managed_file::lease_directory(root).ok()?;
+        let path = root.join("clipboard.db");
+        let mut opts = OpenOptions::new();
+        opts.read(true);
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+            opts.share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0);
+        }
+        let db = managed_file::open(root, &path, &mut opts).ok()?;
+        managed_file::require_single_link(&db).ok()?;
+        if managed_file::identity(&db).ok()? != self.id { return None; }
+        for name in ["clipboard.db-wal", "clipboard.db-shm", "clipboard.db-journal"] {
+            match fs::symlink_metadata(root.join(name)) {
+                Ok(meta) if meta.is_file() && !managed_file::is_reparse(&meta) => {}
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                _ => return None,
+            }
+        }
+        let reader = Connection::open_with_flags(&path,
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
+        reader.busy_timeout(Duration::ZERO).ok()?;
+        reader.execute_batch(
+            "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;
+             PRAGMA cache_size=-2048; PRAGMA mmap_size=0;",
+        ).ok()?;
+        let mode: String = reader.pragma_query_value(None, "journal_mode", |r| r.get(0)).ok()?;
+        mode.eq_ignore_ascii_case("wal").then_some(reader)
+    }
+}
+
 /// Called before the main connection can modify the database, and after a
 /// complete checkpoint. Uncheckpointed history must never reuse a seal.
 pub(crate) fn source_stamp(dir: &Path) -> Option<String> {
@@ -307,7 +358,7 @@ pub(super) fn open(
                     lease.resume(source, privacy.key, &proof, worker)
                 {
                     return Ok((Cache { conn, lease, erasure, version, privacy, watermark, cursor, ready,
-                        hydrated: false, scan_cursor: None, reviewing: false }, count));
+                        hydrated: false, scan_cursor: None, reviewing: false, reader: None }, count));
                 }
             }
             lease.remove()?;
@@ -331,7 +382,7 @@ pub(super) fn open(
     tx.execute("INSERT INTO stamp VALUES(1,?1,NULL,?2,0,NULL,0,NULL,NULL,NULL)", params![FORMAT, privacy.key])?;
     tx.commit()?;
     Ok((Cache { conn, lease, erasure, version, privacy, watermark: 0, cursor: None, ready: false,
-        hydrated: true, scan_cursor: None, reviewing: false }, None))
+        hydrated: true, scan_cursor: None, reviewing: false, reader: None }, None))
 }
 
 pub(super) fn seal(cache: Cache, source: &str, prunable: Option<i32>, deadline: Instant) -> Result<()> {
