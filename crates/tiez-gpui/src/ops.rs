@@ -15,6 +15,9 @@ use tiez_core::Core;
 
 use crate::UiMsg;
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OpenMode { System, Choose, Reveal }
+
 #[derive(Debug, Clone)]
 pub enum OpRequest {
     /// FIFO shutdown barrier: complete queued operations before exiting.
@@ -36,7 +39,7 @@ pub enum OpRequest {
     PasteAnswer { output: crate::assistant::Output, destination: tiez_core::services::clipboard_ops::PanelPaste },
     LoadTextEdit { id: i64, token: u64 },
     SaveTextEdit { expected: std::sync::Arc<tiez_core::EntrySnapshot>, text: String, token: u64 },
-    OpenDefault { id: i64, epoch: u32, active: bool, reveal: bool },
+    OpenDefault { id: i64, epoch: u32, active: bool, mode: OpenMode },
     Pin { id: i64, pinned: bool },
     LoadTagEdit { id: i64, token: u64 },
     SetTags { token: u64, id: i64, expected: tiez_core::services::entries::EntryTagRevision, tags: Vec<String> },
@@ -109,7 +112,7 @@ pub enum OpReply {
     Relay(String),
     TextEditLoaded { token: u64, result: Result<tiez_core::EntrySnapshot, String> },
     TextEditSaved { token: u64, result: Result<(), String> },
-    Opened { epoch: u32, active: bool, result: Result<(), String> },
+    Opened { epoch: u32, active: bool, choosing: bool, result: Result<(), String> },
     PinDone { old_id: i64, new_id: i64, pinned: bool, session_conflict: bool, error: Option<String> },
     TagEditLoaded { token: u64, expected: Result<tiez_core::services::entries::EntryTagRevision, String> },
     GlobalTagEditLoaded { token: u64, deleting: bool, expected: Result<tiez_core::services::history::GlobalTagEdit, String> },
@@ -194,6 +197,32 @@ fn worker_loop(
     runtime: &'static tokio::runtime::Runtime,
 ) {
     while let Ok(req) = rx.recv() {
+        if let OpRequest::OpenDefault { id, epoch, active, mode: OpenMode::Choose } = req {
+            // The modal Windows picker must not monopolize the ops queue.
+            // Hold admission through the shell call and its temp cleanup.
+            use crate::extensions::shutdown::{self, WriteKind};
+            use tiez_core::error::AppError;
+            let reply = move |result| UiMsg::Op(OpReply::Opened { epoch, active, choosing: true, result });
+            let work = shutdown::try_enter(WriteKind::Other).and_then(|guard| {
+                let ui = ui_tx.clone();
+                let core = core.clone();
+                std::thread::Builder::new().name("tiez-open-with".into()).spawn(move || {
+                    let _guard = guard;
+                    let result = core.open_with_default(id, |path| {
+                        if shutdown::requested() {
+                            return Err(AppError::Validation("正在退出，已取消选择打开方式。".into()));
+                        }
+                        crate::win32::choose_app(path)
+                    });
+                    let _ = ui.send_blocking(reply(result.map_err(|e| e.to_string())));
+                }).ok()
+            });
+            if work.is_none() {
+                let error = AppError::Internal("暂时无法启动打开方式选择器。".into());
+                let _ = ui_tx.send_blocking(reply(Err(error.to_string())));
+            }
+            continue;
+        }
         if let OpRequest::Relay { send, sequence, at } = req {
             crate::extensions::relay_protocol::start(core.clone(), runtime, send, sequence, at, ui_tx.clone());
             continue;
@@ -280,6 +309,9 @@ fn handle(
                 .map_err(|e| e.to_string()).and_then(|_| {
                     for (key, value) in crate::settings::INITIAL_PREFERENCES {
                         save_preference(core, key.into(), value.into()).map_err(|e| format!("{key}: {e}"))?;
+                    }
+                    for (_, key, _) in crate::panel_options::ASK_APPS {
+                        save_preference(core, key.into(), "false".into())?;
                     }
                     Ok(())
                 });
@@ -381,11 +413,11 @@ fn handle(
         OpRequest::SaveTextEdit { expected, text, token } => OpReply::TextEditSaved {
             token, result: core.save_text_edit(&expected, text).map_err(|e| e.to_string()),
         },
-        OpRequest::OpenDefault { id, epoch, active, reveal } => OpReply::Opened {
-            epoch, active, result: if reveal {
-                core.reveal_entry(id, crate::win32::reveal)
-            } else {
-                core.open_with_default(id, crate::win32::open_default)
+        OpRequest::OpenDefault { id, epoch, active, mode } => OpReply::Opened {
+            epoch, active, choosing: false, result: match mode {
+                OpenMode::System => core.open_with_default(id, crate::win32::open_default),
+                OpenMode::Reveal => core.reveal_entry(id, crate::win32::reveal),
+                OpenMode::Choose => unreachable!("handled in worker loop"),
             }.map_err(|error| error.to_string()),
         },
         OpRequest::Pin { id, pinned } => match core.pin_with_result(id, pinned) {

@@ -2,6 +2,23 @@
 use std::collections::HashMap;
 use std::sync::{OnceLock, mpsc};
 
+pub(crate) const ASK_APPS: [(&str, &str, &str); 6] = [
+    ("text", "app.gpui_ask_text", "纯文本"),
+    ("code", "app.gpui_ask_code", "代码"),
+    ("rich_text", "app.gpui_ask_rich_text", "富文本"),
+    ("image", "app.gpui_ask_image", "图片"),
+    ("file", "app.gpui_ask_file", "普通文件"),
+    ("video", "app.gpui_ask_video", "视频"),
+];
+
+pub(crate) fn can_choose(entry: &tiez_core::database::ClipboardEntry) -> bool {
+    ASK_APPS.iter().any(|(kind, _, _)| *kind == entry.content_type)
+        && !tiez_core::database::has_sensitive_tag(&entry.tags)
+        && !entry.is_code_placeholder()
+        && !(entry.content_type == "text" && entry.content.trim_start().get(..7)
+            .is_some_and(|s| s.eq_ignore_ascii_case("mailto:")))
+}
+
 pub(crate) struct Options {
     pub search: bool,
     pub temporary_search: bool,
@@ -12,12 +29,13 @@ pub(crate) struct Options {
     pub arrows: bool,
     pub border: bool,
     pub mask: Mask,
+    ask: Vec<&'static str>,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self { search: true, temporary_search: false, to_top: true, tags: true,
-            quick: String::new(), volume: 1.0, arrows: true, border: true, mask: Mask::default() }
+            quick: String::new(), volume: 1.0, arrows: true, border: true, mask: Mask::default(), ask: Vec::new() }
     }
 }
 
@@ -33,8 +51,14 @@ impl Options {
         // preference only applies inside the active panel.
         self.arrows = enabled("app.gpui_list_arrows");
         self.quick = map.get("app.quick_paste_modifier").cloned().unwrap_or_default();
+        self.ask = ASK_APPS.into_iter().filter_map(|(kind, key, _)|
+            map.get(key).is_some_and(|v| v == "true").then_some(kind)).collect();
         self.volume = map.get("app.sound_volume").and_then(|v| v.parse::<f32>().ok())
             .filter(|v| v.is_finite()).unwrap_or(1.).clamp(0., 1.);
+    }
+
+    pub fn choose_app(&self, entry: &tiez_core::database::ClipboardEntry) -> bool {
+        self.ask.contains(&entry.content_type.as_str()) && can_choose(entry)
     }
 
     pub fn matches(&self, modifiers: gpui::Modifiers) -> bool {

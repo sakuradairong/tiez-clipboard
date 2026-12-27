@@ -378,12 +378,12 @@ fn add_button(side: f32, c: Colors, cx: &mut Context<PanelModel>) -> AnyElement 
             .tooltip(|w, cx| Tooltip::new("添加表情").build(w, cx)),
         c.accent,
         cx.listener(|m, _, _, cx| {
-            if m.picking_images || m.desktop.quitting {
+            if m.file_picker_active || m.desktop.quitting {
                 return;
             }
             // Give the explicit modal action a GPUI owner, even after a passive summon.
             m.activate_for_input(cx);
-            m.picking_images = true;
+            m.file_picker_active = true;
             let epoch = m.panel_epoch;
             m.extensions.remove_target = None;
             let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
@@ -395,7 +395,7 @@ fn add_button(side: f32, c: Colors, cx: &mut Context<PanelModel>) -> AnyElement 
             cx.spawn(async move |this, cx| {
                 let result = rx.await;
                 let _ = this.update(cx, |m, cx| {
-                    m.picking_images = false;
+                    m.file_picker_active = false;
                     if m.desktop.quitting || m.settings_open || m.desktop.open || !m.extensions.emoji_enabled
                         || epoch != m.panel_epoch
                         || !m.visible

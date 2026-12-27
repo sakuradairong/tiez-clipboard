@@ -427,6 +427,48 @@ pub fn reveal(target: &std::ffi::OsStr) -> tiez_core::error::AppResult<()> {
     Ok(())
 }
 
+/// Only run on the separate STA worker after Core's regular allowlist
+/// and a fresh public snapshot. No command lines, stored executables,
+/// registration flags, URL schemes or folder targets.
+pub fn choose_app(target: &std::ffi::OsStr) -> tiez_core::error::AppResult<()> {
+    use std::os::windows::{ffi::OsStrExt, fs::{MetadataExt, OpenOptionsExt}};
+    use tiez_core::error::AppError;
+    use windows::Win32::{
+        System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE},
+        UI::Shell::{SHOpenWithDialog, OPENASINFO, OAIF_EXEC, OAIF_HIDE_REGISTRATION},
+    };
+    let path = std::path::Path::new(target);
+    let mut wide: Vec<_> = target.encode_wide().collect();
+    if !path.is_absolute() || wide.len() >= 32767 || wide.contains(&0) {
+        return Err(AppError::Validation("只能为允许打开的本地文件选择程序。链接和文件夹请用系统默认程序。".into()));
+    }
+    if path.symlink_metadata().is_ok_and(|m| m.is_dir() && m.file_attributes() & 0x400 == 0) {
+        // Older file drops can label a folder as a file.
+        return open_default(target);
+    }
+    // Do not let a trim or rename substitute a different path while the
+    // modal chooser waits. The handle is released as soon as it returns.
+    use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
+    let file = std::fs::OpenOptions::new().read(true).share_mode(FILE_SHARE_READ.0)
+        .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).open(path)
+        .map_err(|_| AppError::IO("文件已改变、被占用或无法读取。".into()))?;
+    if !file.metadata().is_ok_and(|m| m.is_file() && m.file_attributes() & 0x400 == 0) {
+        return Err(AppError::Validation("无法确认打开目标为普通文件。".into()));
+    }
+    wide.push(0);
+    let info = OPENASINFO {
+        pcszFile: PCWSTR(wide.as_ptr()), pcszClass: PCWSTR::null(),
+        oaifInFlags: OAIF_EXEC | OAIF_HIDE_REGISTRATION,
+    };
+    unsafe {
+        CoInitializeEx(None, COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE)
+            .ok().map_err(|_| AppError::Internal("无法初始化打开方式选择器。".into()))?;
+        let result = SHOpenWithDialog(None, &info);
+        CoUninitialize();
+        result.map_err(|_| AppError::IO("已取消选择，或系统无法使用所选程序打开文件。".into()))
+    }
+}
+
 /// Shell associations are invoked exclusively by the ops worker.
 pub fn open_default(target: &std::ffi::OsStr) -> tiez_core::error::AppResult<()> {
     use std::os::windows::ffi::OsStrExt;

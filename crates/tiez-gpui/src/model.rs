@@ -273,7 +273,7 @@ pub struct PanelModel {
     edge: edge::Docking,
     pub(crate) panel_epoch: u32,
     last_outside: Option<win32::outside::Press>,
-    pub(crate) picking_images: bool,
+    pub(crate) file_picker_active: bool,
     pub pinned_mode: bool,
     /// Entry and emoji pastes share one in-flight destination.
     pub pasting: bool,
@@ -446,7 +446,7 @@ impl PanelModel {
             tags_info: HashMap::new(),
             tag_colors: HashMap::new(),
             shared,
-            visible: false, edge: edge::Docking::default(), panel_epoch: 0, last_outside: None, picking_images: false,
+            visible: false, edge: edge::Docking::default(), panel_epoch: 0, last_outside: None, file_picker_active: false,
             pinned_mode: config.pinned,
             pasting: false,
             editing_target: None,
@@ -646,7 +646,7 @@ impl PanelModel {
             WinEvent::MousePress { epoch, press } => {
                 let (x, y) = (press.x, press.y);
                 if epoch != self.panel_epoch || !self.visible || self.pinned_mode
-                    || self.settings_open || self.desktop.open || self.picking_images
+                    || self.settings_open || self.desktop.open || self.file_picker_active
                     || self.input_is_composing(window, cx) || self.input.read(cx).is_composing()
                     || self.pin_drag_source.is_some() || cx.has_active_drag()
                     || !win32::outside::external(win32::HWND(self.shared.hwnd() as *mut _), x, y, self.editing_panel)
@@ -676,7 +676,7 @@ impl PanelModel {
             }
             WinEvent::HotkeyRelay { send, sequence, at } => {
                 if self.desktop.quitting || crate::extensions::shutdown::requested() || self.pasting
-                    || self.settings_open || self.desktop.open || self.editing_panel || self.picking_images
+                    || self.settings_open || self.desktop.open || self.editing_panel || self.file_picker_active
                     || self.input_is_composing(window, cx) || !matches!(self.overlay, Overlay::None)
                 { return; }
                 let request = OpRequest::Relay { send, sequence, at };
@@ -687,7 +687,7 @@ impl PanelModel {
             }
             WinEvent::HotkeyPaste { action, target, sequence } => {
                 if self.settings_open || self.desktop.open || self.extensions.lane.is_some()
-                    || self.picking_images || self.pin_drag_source.is_some() || self.editing_panel
+                    || self.file_picker_active || self.pin_drag_source.is_some() || self.editing_panel
                     || !matches!(self.overlay, Overlay::None) || self.input_is_composing(window, cx)
                 { return; }
                 let parked = if let win32::hotkeys::Action::Edge { ticket, row } = action {
@@ -1404,7 +1404,8 @@ impl PanelModel {
                 }
                 cx.notify();
             }
-            OpReply::Opened { epoch, active, result } => {
+            OpReply::Opened { epoch, active, choosing, result } => {
+                if choosing { self.file_picker_active = false; }
                 if epoch != self.panel_epoch || !self.visible { return; }
                 match result {
                     Err(error) => self.status_hint = Some(format!("打开失败：{error}")),
@@ -1417,7 +1418,7 @@ impl PanelModel {
                                 smol::Timer::after(std::time::Duration::from_millis(200)).await;
                                 let _ = this.update(cx, |m, cx| {
                                     if m.panel_epoch == epoch && m.visible && !m.pinned_mode && !m.pasting
-                                        && !m.settings_open && !m.desktop.open && !m.desktop.quitting
+                                        && !m.settings_open && !m.desktop.open && !m.desktop.quitting && !m.file_picker_active
                                         && m.extensions.lane.is_none() && m.list_shortcuts_enabled()
                                         && !m.input.read(cx).is_composing()
                                         && win32::outside::foreground_changed(win32::HWND(m.shared.hwnd() as *mut _), m.editing_panel) {
@@ -1964,7 +1965,8 @@ impl PanelModel {
         hotkey: Option<(PasteTarget, u32)>,
         request: impl FnOnce(tiez_core::services::clipboard_ops::PanelPaste) -> OpRequest,
     ) {
-        if (!self.visible && hotkey.is_none()) || self.desktop.quitting || self.desktop.open || self.pasting { return; }
+        if (!self.visible && hotkey.is_none()) || self.desktop.quitting || self.desktop.open
+            || self.file_picker_active || self.pasting || crate::extensions::shutdown::requested() { return; }
         if self.status_hint == self.paste_status {
             self.status_hint = None;
         }
@@ -2509,17 +2511,23 @@ impl PanelModel {
     }
 
     pub(crate) fn open_default_for(&mut self, target: ListTarget, cx: &mut Context<Self>) {
-        self.open_file_for(target, false, cx);
+        let Some(entry) = self.entries.iter().find(|entry| entry.id == target.id) else { return; };
+        let mode = if self.options.choose_app(entry) { crate::ops::OpenMode::Choose }
+            else { crate::ops::OpenMode::System };
+        self.open_file_for(target, mode, cx);
     }
 
-    pub(crate) fn open_file_for(&mut self, target: ListTarget, reveal: bool, cx: &mut Context<Self>) {
+    pub(crate) fn open_file_for(&mut self, target: ListTarget, mode: crate::ops::OpenMode, cx: &mut Context<Self>) {
         if !self.visible || self.desktop.quitting || self.desktop.open || self.pasting
+            || self.file_picker_active || self.settings_open || self.extensions.lane.is_some()
             || self.pin_drag_source.is_some() || !self.target_is_current(target)
             || self.input.read(cx).value().as_ref() != self.query.as_str() { return; }
         self.hover_preview_ended(cx);
         let active = win32::panel_is_foreground(win32::HWND(self.shared.hwnd() as *mut _));
-        if self.ops_tx.send(OpRequest::OpenDefault { id: target.id, epoch: self.panel_epoch, active, reveal }).is_err() {
+        if self.ops_tx.send(OpRequest::OpenDefault { id: target.id, epoch: self.panel_epoch, active, mode }).is_err() {
             self.status_hint = Some("打开失败，操作线程已停止。".into());
+        } else if mode == crate::ops::OpenMode::Choose {
+            self.file_picker_active = true;
         }
         cx.notify();
     }

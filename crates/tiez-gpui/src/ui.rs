@@ -491,7 +491,8 @@ fn render_card(model: &mut PanelModel, row: usize, window: &Window, cx: &mut Con
                 .when(code, |row| row.child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("5 分钟内有效")))
                 .when(!code, |row| row
                 .when(matches!(entry.content_type.as_str(), "text" | "rich_text"), |row| row.child(card_button("act-plain", "copy", "纯文本粘贴 · Shift+Enter", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.paste_selected(false, w, cx); } }))))
-                .child(card_button("act-open", "external-link", "使用默认程序打开 · Alt+D", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.on_open_default(&crate::model::OpenDefaultAct, w, cx); } })))
+                .child(card_button("act-open", "external-link", if model.options.choose_app(entry) { "选择打开程序 · Alt+D" }
+                    else { "使用默认程序打开 · Alt+D" }, theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.on_open_default(&crate::model::OpenDefaultAct, w, cx); } })))
                 .child(card_button("act-pin", "pin", "置顶 / 取消置顶 · Alt+P", if pinned { theme.accent } else { theme.muted_foreground }, cx.listener(move |m, _, w, cx| {
                     if m.select_entry(id) { m.on_pin_selected(&crate::model::PinSelectedAct, w, cx); }
                 })))
@@ -561,13 +562,20 @@ fn render_menu(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEleme
         }
         menu = menu.child(menu_item("tool-ocr", "识别所选图片", theme.accent, cx.listener(|m, _, _, cx| { m.tools_open = false; m.recognize_selected(cx); })));
     } else if let Some(target) = model.action_menu.filter(|target| model.target_is_current(*target)) {
-        menu = menu.child(menu_item("menu-open", "使用默认程序打开    Alt+D", theme.accent, cx.listener(move |m, _, _, cx| {
-                if m.take_menu_target(target) { m.open_default_for(target, cx); } cx.notify();
+        let entry = model.entries.iter().find(|e| e.id == target.id);
+        let ask = entry.is_some_and(|e| model.options.choose_app(e));
+        menu = menu.child(menu_item("menu-open", if ask { "使用系统默认程序打开" } else { "使用默认程序打开    Alt+D" }, theme.accent, cx.listener(move |m, _, _, cx| {
+                if m.take_menu_target(target) { m.open_file_for(target, crate::ops::OpenMode::System, cx); } cx.notify();
             })))
+            .when(entry.is_some_and(crate::panel_options::can_choose), |menu| menu.child(menu_item("menu-choose",
+                if ask { "选择打开程序…    Alt+D" } else { "选择其他程序打开…" }, theme.accent, cx.listener(move |m, _, _, cx| {
+                if m.take_menu_target(target) { m.open_file_for(target, crate::ops::OpenMode::Choose, cx); }
+                cx.notify();
+            }))))
             .when(model.entries.iter().any(|e| e.id == target.id && e.is_external && matches!(
                 e.content_type.as_str(), "file" | "folder" | "directory" | "video" | "image"
             )), |menu| menu.child(menu_item("menu-reveal", "在文件夹中定位首个文件", theme.accent, cx.listener(move |m, _, _, cx| {
-                if m.take_menu_target(target) { m.open_file_for(target, true, cx); }
+                if m.take_menu_target(target) { m.open_file_for(target, crate::ops::OpenMode::Reveal, cx); }
                 cx.notify();
             }))))
             .child(menu_item("menu-copy", "复制到剪贴板", theme.accent, cx.listener(move |m, _, _, cx| m.copy_or_edit(target, false, cx))))

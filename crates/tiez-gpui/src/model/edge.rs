@@ -163,7 +163,7 @@ impl PanelModel {
         let mut p = POINT::default();
         if hwnd.is_invalid() || self.pasting || self.settings_open || self.desktop.open
             || self.extensions.lane.is_some() || self.editing_panel || self.editing_target.is_some()
-            || self.pin_drag_source.is_some() || self.picking_images || !self.list_shortcuts_enabled()
+            || self.pin_drag_source.is_some() || self.file_picker_active || !self.list_shortcuts_enabled()
             || cx.has_active_drag() || win32::drag_input_held() || self.input_is_composing(window, cx)
             || self.input.read(cx).is_composing() || win32::panel_is_foreground(hwnd)
             || unsafe { GetCursorPos(&mut p) }.is_err()

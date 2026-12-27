@@ -80,6 +80,14 @@ impl Core {
         // This snapshot checks both tag stores, reads the full payload by signed
         // ID and releases the session/connection guard before any filesystem I/O.
         let entry = self.exportable_entry(id)?;
+        // Creating a managed copy or validating an attachment can take time.
+        // Re-check both tag stores and the exact signed-ID payload at handoff.
+        let launch = |target: &OsStr| {
+            if self.exportable_entry(id)? != entry {
+                return Err(invalid("打开前条目已改变，请重新选择。"));
+            }
+            launch(target)
+        };
         let content = entry.content.as_str();
         let kind = entry.content_type.as_str();
         match kind {
@@ -398,7 +406,16 @@ fn open_temp(
         }));
     };
     drop(owned);
-    if let Err(error) = launch(path.as_os_str()) {
+    // Keep the checked file pinned through the entire shell handoff.
+    let handoff = (|| {
+        let file = managed_file::open_image_source(&dir, &path)
+            .map_err(|_| invalid("无法确认临时副本的文件身份。"))?;
+        if managed_file::identity(&file).ok() != Some(identity) || managed_file::require_single_link(&file).is_err() {
+            return Err(invalid("临时副本已被替换。"));
+        }
+        launch(path.as_os_str())
+    })();
+    if let Err(error) = handoff {
         if managed_file::remove_identical(&dir, &path, identity).is_err() {
             return Err(invalid("打开失败，临时副本身份已变化或无法清理。"));
         }

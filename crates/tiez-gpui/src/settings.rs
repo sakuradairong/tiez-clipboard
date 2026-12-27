@@ -782,8 +782,12 @@ impl Render for SettingsModel {
                 .child(self.lane_card("ai-ocr", "图片文字识别", crate::extensions::Lane::Ocr, cx));
         }
         if self.section == Some(Section::DefaultApps) {
-            root = root.child(section_title("默认打开程序"))
-                .child(note("条目使用系统默认程序打开。右键可定位允许打开的本地文件。原自定义程序映射保留，暂不调用。临时副本的编辑不会写回历史，请使用“编辑正文”保存修改。", cx));
+            root = root.child(section_title("打开时询问使用哪个程序"))
+                .child(note("关闭时跟随系统默认程序。开启后由 Windows 在每次打开时让你选择。右键也可为本次打开单独选择。", cx));
+            for (_, key, label) in crate::panel_options::ASK_APPS {
+                root = root.child(self.render_toggle_row(key, label, self.val_bool(key), cx));
+            }
+            root = root.child(note("链接、文件夹使用系统默认程序。旧版自定义程序路径保留，暂不调用。文件可右键定位。临时副本的编辑不会写回历史，请用“编辑正文”保存修改。", cx));
         }
         if self.section == Some(Section::Data) {
             root = root.child(section_title("数据位置"))
