@@ -138,7 +138,7 @@ impl Lease {
     }
 
     fn resume(
-        &self, source: &str, policy: i64, proof: &str, worker: &super::WriteLifecycle,
+        &self, source: &str, policy: i64, proof: &str, worker: &Arc<super::WriteLifecycle>,
     ) -> Result<(Connection, i64, Option<i64>, bool, Option<i64>, Arc<Erasure>)> {
         let (key, expected) = Erasure::restore(proof)?;
         if self.context(&key, source, policy, || worker.closing())? != expected || worker.closing() {
@@ -148,7 +148,12 @@ impl Lease {
         let conn = self.connect()?;
         let key = Arc::new(key);
         key.install(&conn)?;
+        // Only this disposable startup validation is interruptible. Do not
+        // interrupt committed history, or normal dirty-row work at shutdown.
+        let closing = worker.clone();
+        conn.progress_handler(2048, Some(move || closing.closing()));
         let (watermark, cursor, ready, count) = validate(&conn, source, policy)?;
+        conn.progress_handler(0, None::<fn() -> bool>);
         Ok((conn, watermark, cursor, ready, count, key))
     }
 
@@ -245,11 +250,12 @@ fn validate(conn: &Connection, source: &str, policy: i64) -> Result<(i64, Option
         |r| Ok((r.get::<_,i64>(0)?, r.get::<_,Option<i64>>(1)?, r.get::<_,bool>(2)?,
             r.get::<_,Option<i64>>(3)?)),
     )?;
-    // Run in the background, before publishing any candidate IDs.
+    // The locked SQLite 3.45 FTS5 module implements xIntegrity (v4).
+    // quick_check already calls its integrity-check command, including a
+    // linear pass over postings. A second explicit pass would duplicate it.
     if conn.query_row("PRAGMA quick_check(1)", [], |r| r.get::<_, String>(0))? != "ok" {
         return Err(invalid().into());
     }
-    conn.execute("INSERT INTO postings(postings) VALUES('integrity-check')", [])?;
     conn.execute("UPDATE stamp SET source=NULL", [])?;
     Ok(state)
 }
@@ -338,7 +344,7 @@ pub(super) fn invalidate(dir: &Path) -> Result<()> {
 
 pub(super) fn open(
     dir: &Path, source: Option<&str>, version: (i64, i64), privacy: Privacy,
-    worker: &super::WriteLifecycle,
+    worker: &Arc<super::WriteLifecycle>,
 ) -> Result<(Cache, Option<i64>)> {
     let path = cache_path(dir, true)?;
     let root = path.parent().ok_or_else(invalid)?;
@@ -386,7 +392,8 @@ pub(super) fn open(
 }
 
 pub(super) fn seal(cache: Cache, source: &str, prunable: Option<i32>, deadline: Instant) -> Result<()> {
-    let stopping = || deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(200);
+    let stopping = move || deadline.saturating_duration_since(Instant::now()) < Duration::from_millis(200);
+    cache.conn.progress_handler(2048, Some(stopping));
     if stopping() || write_stamp(&cache, source, prunable).is_err() { return discard(cache); }
     cache.conn.close().map_err(|(_, e)| e)?;
     let seal = || -> Result<()> {

@@ -70,14 +70,24 @@ impl crate::Core {
                     if !conn.is_autocommit() { return Err("数据库仍有未提交事务".into()); }
                     // No other host writer is admitted here. A busy reader
                     // invalidates acceleration, never the history transaction.
-                    let (busy, _, _): (i32, i32, i32) = conn.query_row(
+                    let (busy, frames, written): (i32, i32, i32) = conn.query_row(
                         "PRAGMA main.wal_checkpoint(PASSIVE)", [], |row| {
                             Ok((row.get(0)?, row.get(1)?, row.get(2)?))
                         },
                     ).map_err(|_| "数据库检查点写入失败".to_string())?;
-                    let checkpointed = busy == 0 && Instant::now() < deadline
-                        && conn.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [],
-                            |row| row.get::<_, i32>(0)).is_ok_and(|code| code == 0);
+                    let checkpointed = if busy == 0 && frames == written && frames >= 0 && Instant::now() < deadline {
+                        // TRUNCATE otherwise inherits the connection's usual
+                        // busy timeout, which can exceed the remaining budget.
+                        let previous: u32 = conn.pragma_query_value(None, "busy_timeout", |r| r.get(0))
+                            .map_err(|_| "无法确认数据库等待时间。".to_string())?;
+                        conn.busy_timeout(Duration::ZERO).map_err(|_| "无法设置检查点等待时间。".to_string())?;
+                        let done = conn.query_row("PRAGMA main.wal_checkpoint(TRUNCATE)", [],
+                            |row| Ok((row.get::<_, i32>(0)?, row.get::<_, i32>(1)?, row.get::<_, i32>(2)?)))
+                            .is_ok_and(|values| values == (0, 0, 0));
+                        conn.busy_timeout(Duration::from_millis(u64::from(previous)))
+                            .map_err(|_| "无法恢复数据库等待时间。".to_string())?;
+                        done
+                    } else { false };
                     drop(conn);
                     if self.db.repo.index.close(&self.db, checkpointed, deadline).is_err() {
                         return Err("搜索缓存未能安全关闭，请稍后重试".into());

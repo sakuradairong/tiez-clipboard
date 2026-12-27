@@ -283,7 +283,7 @@ impl Index {
     // Take bounded snapshots and publish IDs under the history lock. Open,
     // validate, tokenize and commit the side database with that lock released.
     // Lookups never wait for the cache mutex.
-    fn step(&self, db: &DbState, batch: &mut i64, worker: Option<&WriteLifecycle>) -> Result<bool> {
+    fn step(&self, db: &DbState, batch: &mut i64, worker: Option<&Arc<WriteLifecycle>>) -> Result<bool> {
         let finishing = worker.is_none();
         let mut slot = self.cache.lock().map_err(|_| "搜索缓存锁不可用")?;
         let conn = match db.conn.try_lock() {
