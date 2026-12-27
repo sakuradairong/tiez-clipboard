@@ -219,21 +219,17 @@ impl SqliteClipboardRepository {
             return Ok((Vec::new(), false));
         }
 
-        let candidates = self.index.candidates(&term, tag_only);
-        if let Some(ids) = candidates.filter(|ids| tag_only || ids.hits.is_some()) {
-            let conn = self.conn.lock().map_err(|e| e.to_string())?;
-            if self.index.valid(&conn, &ids) {
-                return self.search_snapshot(&conn, term, limit, tag_only, Some(ids));
+        if let Some((reader, candidates)) = self.index.reader(&self.conn, &term, tag_only) {
+            if let Some(ids) = candidates {
+                if let Ok(found) = self.search_snapshot(&reader, term.clone(), limit, tag_only, Some(ids)) {
+                    return Ok(found);
+                }
+            }
+            if let Ok(found) = self.search_snapshot(&reader, term.clone(), limit, tag_only, None) {
+                return Ok(found);
             }
         }
-        // On cold start, corruption or a common term, a full LIKE scan can
-        // take much longer than a capture. Prefer an independent read-only
-        // snapshot. In-memory hosts and unavailable WAL retain the old path.
-        if let Some(reader) = self.index.fallback_reader() {
-            if let Ok(result) = self.search_snapshot(&reader, term.clone(), limit, tag_only, None) {
-                return Ok(result);
-            }
-        }
+        // In-memory hosts or unavailable WAL retain the original SQL path.
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
         self.search_snapshot(&conn, term, limit, tag_only, None)
     }
@@ -280,9 +276,6 @@ impl SqliteClipboardRepository {
                 format!("ch.id IN (
                     SELECT ch.id FROM (
                         SELECT value AS id FROM json_each(?3)
-                        WHERE value NOT IN (SELECT id FROM temp.tiez_dirty)
-                        UNION ALL SELECT id FROM temp.tiez_scan WHERE protected=0
-                        UNION ALL SELECT id FROM temp.tiez_dirty
                     ) found CROSS JOIN clipboard_history ch ON ch.id = found.id
                     WHERE {body_matches}
                     UNION ALL {tag_candidates}
@@ -352,12 +345,10 @@ impl SqliteClipboardRepository {
         if limit > 0 {
             let mut cursor = None::<(i64, i64)>;
             let batch_size = 128;
-            let candidates = if candidates.is_some() {
-                "ch.id IN (SELECT id FROM temp.tiez_scan WHERE protected
-                    UNION SELECT id FROM temp.tiez_dirty)"
-            } else {
-                "1"
-            };
+            let exceptions = candidates.as_ref().map(|ids| ids.protected.as_str());
+            let candidates = if exceptions.is_some() {
+                "ch.id IN (SELECT value FROM json_each(?6))"
+            } else { "?6 IS NULL" };
             let mut protected_matches = 0;
             let sql_sensitive = format!(
                 "SELECT ch.id, ch.content_type, ch.content, ch.html_content, ch.source_app, ch.timestamp, ch.preview, ch.is_pinned, ch.tags, ch.use_count, ch.is_external, ch.pinned_order, ch.source_app_path, COALESCE({known_tags}, 0)
@@ -373,7 +364,7 @@ impl SqliteClipboardRepository {
                 let mut stmt = conn.prepare_cached(&sql_sensitive).map_err(|e| e.to_string())?;
                 let rows = stmt
                     .query_map(params![cursor.map(|key| key.0), cursor.map(|key| key.1), batch_size,
-                        floor.map(|key| key.0), floor.map(|key| key.1)], |row| {
+                        floor.map(|key| key.0), floor.map(|key| key.1), exceptions], |row| {
                         let tags_str: Option<String> = row.get(8)?;
                         let tags = tags_str.as_deref().and_then(|raw| serde_json::from_str(raw).ok());
                         let known: bool = row.get(13)?;

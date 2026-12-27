@@ -407,7 +407,7 @@ pub(super) fn open(
                     lease.resume(source, privacy.key, &proof, worker)
                 {
                     return Ok((Cache { conn, lease, erasure, version, privacy, watermark, cursor, ready,
-                        hydrated: false, scan_cursor: None, reviewing: false, reader: None }, count));
+                        reviewing: false, reader: None }, count));
                 }
             }
             lease.remove()?;
@@ -431,7 +431,7 @@ pub(super) fn open(
     tx.execute("INSERT INTO stamp VALUES(1,?1,NULL,?2,0,NULL,0,NULL,NULL,NULL)", params![FORMAT, privacy.key])?;
     tx.commit()?;
     Ok((Cache { conn, lease, erasure, version, privacy, watermark: 0, cursor: None, ready: false,
-        hydrated: true, scan_cursor: None, reviewing: false, reader: None }, None))
+        reviewing: false, reader: None }, None))
 }
 
 pub(super) fn seal(cache: Cache, source: &str, prunable: Option<i32>, deadline: Instant) -> Result<()> {

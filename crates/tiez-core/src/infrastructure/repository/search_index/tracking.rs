@@ -15,8 +15,7 @@ pub(super) fn install(conn: &Connection, wake: SyncSender<()>) -> Result<()> {
     )?;
     let tx = conn.unchecked_transaction()?;
     tx.execute_batch(
-        "CREATE TEMP TABLE tiez_scan(id INTEGER PRIMARY KEY, protected INTEGER NOT NULL);
-         CREATE TEMP TABLE tiez_dirty(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
+        "CREATE TEMP TABLE tiez_dirty(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
          CREATE TEMP TABLE tiez_state(revision INTEGER, policy INTEGER,
              prunable INTEGER, phase INTEGER, bound INTEGER, remaining INTEGER, data_version INTEGER);
          INSERT INTO temp.tiez_state VALUES(0, 0, 0, 0, NULL, 16384, NULL);",
@@ -106,7 +105,6 @@ pub(super) fn reset(conn: &Connection) -> Result<()> {
 }
 
 pub(super) fn count_start(conn: &Connection, saved: Option<i64>, data_version: i64) -> Result<()> {
-    conn.execute("DELETE FROM temp.tiez_scan", [])?;
     conn.execute("UPDATE temp.tiez_state SET data_version=?1", [data_version])?;
     if let Some(count) = saved {
         conn.execute(
@@ -202,18 +200,9 @@ pub(super) fn read(conn: &Connection, cursor: Option<i64>, ready: bool, limit: i
     Ok(Batch::Rows { dirty, changes })
 }
 
-pub(super) fn publish(conn: &Connection, scan: &[(i64, Option<bool>)], dirty: &[(i64, i64, Change)]) -> Result<()> {
+pub(super) fn publish(conn: &Connection, dirty: &[(i64, i64, Change)]) -> Result<()> {
     let tx = conn.unchecked_transaction()?;
     let mut clear = tx.prepare_cached("DELETE FROM temp.tiez_dirty WHERE id=?1 AND revision=?2")?;
-    let mut add = tx.prepare_cached("INSERT OR REPLACE INTO temp.tiez_scan(id,protected) VALUES(?1,?2)")?;
-    let mut remove = tx.prepare_cached("DELETE FROM temp.tiez_scan WHERE id=?1")?;
-    for (id, protected) in scan {
-        if let Some(flag) = protected {
-            add.execute(params![id, flag])?;
-        } else {
-            remove.execute([id])?;
-        }
-    }
     for (id, revision, _) in dirty {
         clear.execute(params![id, revision])?;
     }
@@ -221,6 +210,6 @@ pub(super) fn publish(conn: &Connection, scan: &[(i64, Option<bool>)], dirty: &[
         tx.execute("UPDATE temp.tiez_state SET remaining=16384 WHERE remaining>0
                     AND NOT EXISTS (SELECT 1 FROM temp.tiez_dirty)", [])?;
     }
-    drop((clear, add, remove));
+    drop(clear);
     tx.commit()
 }

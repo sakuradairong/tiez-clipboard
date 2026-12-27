@@ -1,6 +1,6 @@
 //! Independent, disposable FTS5 accelerator. A lookup snapshots bounded ID
-//! lists before locking the history connection. After locking it must validate
-//! both epochs and union the dirty rows before applying the original filters.
+//! lists before opening a WAL reader. Validate both epochs, pin the snapshot,
+//! then include all dirty rows before applying the original filters.
 mod disk;
 mod erasure;
 mod tracking;
@@ -102,28 +102,12 @@ struct Cache {
     watermark: i64,
     cursor: Option<i64>,
     ready: bool,
-    hydrated: bool,
-    scan_cursor: Option<i64>,
     reviewing: bool,
     reader: Option<Connection>,
 }
 
 impl Cache {
-    fn load_scan(&mut self) -> Result<Vec<(i64, Option<bool>)>> {
-        let tail = if self.scan_cursor.is_some() { "WHERE id>?1" } else { "" };
-        let mut stmt = self.conn.prepare_cached(&format!(
-            "SELECT id, protected FROM scan {tail} ORDER BY id LIMIT 512",
-        ))?;
-        let scan = stmt.query_map(rusqlite::params_from_iter(self.scan_cursor), |r| {
-            Ok((r.get(0)?, Some(r.get(1)?)))
-        })?.collect::<rusqlite::Result<Vec<_>>>()?;
-        self.scan_cursor = scan.last().map(|(id, _)| *id);
-        self.hydrated = scan.len() < 512;
-        Ok(scan)
-    }
-
-    fn apply(&mut self, dirty: bool, changes: &[(i64, i64, Change)]) -> Result<Vec<(i64, Option<bool>)>> {
-        let mut scan = Vec::new();
+    fn apply(&mut self, dirty: bool, changes: &[(i64, i64, Change)]) -> Result<()> {
         let tx = self.conn.unchecked_transaction()?;
         let mut prior = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM postings_docsize WHERE id=?1)")?;
         let mut forget = tx.prepare_cached("DELETE FROM postings WHERE rowid=?1")?;
@@ -152,7 +136,6 @@ impl Cache {
                 }
                 removed |= deleted != 0;
                 unmark.execute([id])?;
-                scan.push((*id, None));
                 if !self.ready && !self.reviewing && self.cursor.is_none_or(|cursor| *id > cursor) {
                     continue;
                 }
@@ -163,7 +146,6 @@ impl Cache {
                 _ => {
                     let protected = matches!(item, Change::Scan(true));
                     mark.execute(params![id, protected])?;
-                    scan.push((*id, Some(protected)));
                 }
             }
         }
@@ -196,14 +178,14 @@ impl Cache {
             self.reviewing = false;
             self.reader = None;
         }
-        Ok(scan)
+        Ok(())
     }
 
-    fn candidates(&self, term: &str, tag_only: bool, serial: u64) -> Result<Option<Candidates>> {
-        if !self.ready || !self.hydrated { return Ok(None); }
+    fn candidates(&self, term: &str, tag_only: bool, serial: u64) -> Result<Option<Snapshot>> {
+        if !self.ready { return Ok(None); }
         let mut hits = Vec::new();
-        let expression = (!tag_only).then(|| match_expression(term, &self.erasure)).flatten();
-        if let Some(expr) = &expression {
+        if !tag_only {
+            let Some(expr) = match_expression(term, &self.erasure) else { return Ok(None); };
             let mut query = self.conn.prepare_cached(
                 "SELECT rowid FROM postings WHERE postings MATCH ?1 LIMIT 4097",
             )?;
@@ -211,17 +193,52 @@ impl Cache {
             for id in ids { hits.push(id?); }
             if hits.len() > 4096 { return Ok(None); }
         }
-        Ok(Some(Candidates {
-            version: self.version, serial,
-            hits: expression.map(|_| serde_json::to_string(&hits)).transpose()?,
-        }))
+        // Never hydrate a copy of every exception on the history writer.
+        // Only a bounded list of IDs crosses to the query's WAL snapshot.
+        let mut protected = Vec::new();
+        let mut scan = self.conn.prepare_cached("SELECT id, protected FROM scan LIMIT 32769")?;
+        let mut rows = scan.query([])?;
+        let mut scan_count = 0;
+        while let Some(row) = rows.next()? {
+            scan_count += 1;
+            if row.get::<_, bool>(1)? { protected.push(row.get::<_, i64>(0)?); }
+            else if !tag_only { hits.push(row.get(0)?); }
+        }
+        // The cap applies to rows read, including public exceptions skipped
+        // during a tag-only search.
+        if scan_count >= 32769 { return Ok(None); }
+        Ok(Some(Snapshot { version: self.version, serial, hits, protected }))
     }
 }
 
-pub(super) struct Candidates {
+struct Snapshot {
     version: (i64, i64),
     serial: u64,
+    hits: Vec<i64>,
+    protected: Vec<i64>,
+}
+
+pub(super) struct Candidates {
     pub(super) hits: Option<String>,
+    pub(super) protected: String,
+}
+
+impl Snapshot {
+    fn merge(mut self, dirty: Vec<i64>, tag_only: bool) -> Option<Candidates> {
+        // A dirty ID may have moved to either class. SQL re-evaluates the
+        // privacy predicate and actual body on the same snapshot in both.
+        self.protected.extend_from_slice(&dirty);
+        self.hits.extend(dirty);
+        let encode = |mut ids: Vec<i64>| {
+            ids.sort_unstable();
+            ids.dedup();
+            serde_json::to_string(&ids).ok()
+        };
+        Some(Candidates {
+            hits: if tag_only { None } else { Some(encode(self.hits)?) },
+            protected: encode(self.protected)?,
+        })
+    }
 }
 
 #[derive(Default)]
@@ -246,14 +263,14 @@ impl Index {
 
     /// Keep the public, tag, analysis and protected queries on one WAL
     /// snapshot when the accelerator cannot safely provide a candidate set.
-    pub(super) fn fallback_reader(&self) -> Option<Connection> {
+    fn fallback_reader(&self) -> Option<Connection> {
         let reader = self.history.get()?.reader()?;
         reader.execute_batch("BEGIN DEFERRED").ok()?;
         reader.query_row("SELECT EXISTS(SELECT 1 FROM main.clipboard_history)", [], |_| Ok(())).ok()?;
         Some(reader)
     }
 
-    pub(super) fn candidates(&self, term: &str, tag_only: bool) -> Option<Candidates> {
+    fn candidates(&self, term: &str, tag_only: bool) -> Option<Snapshot> {
         let cache = self.cache.try_lock().ok()?;
         if self.broken.load(Ordering::Acquire) { return None; }
         cache.as_ref()?.candidates(term, tag_only, self.serial.load(Ordering::Acquire))
@@ -263,10 +280,38 @@ impl Index {
             })
     }
 
-    pub(super) fn valid(&self, conn: &Connection, ids: &Candidates) -> bool {
-        self.serial.load(Ordering::Acquire) == ids.serial
-            && !self.broken.load(Ordering::Acquire)
-            && tracking::version(conn).ok().flatten() == Some(ids.version)
+    fn revision(&self, conn: &Connection, ids: &Snapshot) -> Option<i64> {
+        if self.serial.load(Ordering::Acquire) != ids.serial || self.broken.load(Ordering::Acquire)
+            || tracking::version(conn).ok()?? != ids.version { return None; }
+        conn.query_row("SELECT revision FROM temp.tiez_state", [], |r| r.get(0)).ok()
+    }
+
+    /// Bracket snapshot acquisition with two short checks on the writer.
+    /// Opening files, pinning the WAL, JSON encoding, OCR/tag queries and
+    /// DPAPI all run without the write lock. On a race keep the already
+    /// consistent reader, discard acceleration and use the original SQL.
+    pub(super) fn reader(
+        &self, writer: &Mutex<Connection>, term: &str, tag_only: bool,
+    ) -> Option<(Connection, Option<Candidates>)> {
+        let before = self.candidates(term, tag_only).and_then(|ids| {
+            let conn = writer.try_lock().ok()?;
+            let revision = self.revision(&conn, &ids)?;
+            Some((ids, revision))
+        });
+        let reader = self.fallback_reader()?;
+        let ids = before.and_then(|(ids, revision)| {
+            let dirty = {
+                let conn = writer.try_lock().ok()?;
+                if self.revision(&conn, &ids)? != revision { return None; }
+                let mut stmt = conn.prepare_cached("SELECT id FROM temp.tiez_dirty LIMIT 1025").ok()?;
+                let values = stmt.query_map([], |r| r.get::<_, i64>(0)).ok()?;
+                let dirty = values.collect::<rusqlite::Result<Vec<_>>>().ok()?;
+                if dirty.len() > 1024 { return None; }
+                dirty
+            };
+            ids.merge(dirty, tag_only)
+        });
+        Some((reader, ids))
     }
 
     fn forget(&self, slot: &mut Option<Cache>) -> Result<()> {
@@ -347,13 +392,6 @@ impl Index {
             return Ok(false);
         }
         if finishing && !tracking::has_dirty(&conn)? { return Ok(true); }
-        if !cache.hydrated && !finishing {
-            drop(conn);
-            let scan = cache.load_scan()?;
-            let conn = db.conn.lock().map_err(|_| "数据库锁不可用")?;
-            tracking::publish(&conn, &scan, &[])?;
-            return Ok(false);
-        }
         let started = Instant::now();
         let counted = finishing || tracking::count_step(&conn)?;
         let dirty = tracking::has_dirty(&conn)?;
@@ -382,13 +420,13 @@ impl Index {
             *batch = (*batch + 8).min(BATCH);
         }
         let Batch::Rows { dirty, changes } = rows else { return Ok(counted); };
-        let scan = cache.apply(dirty, &changes)?;
+        cache.apply(dirty, &changes)?;
         // Publish before the dirty IDs disappear. A lookup racing with this
         // commit will either include the dirty rows or discard its snapshot.
         self.serial.fetch_add(1, Ordering::Release);
-        if dirty || !scan.is_empty() {
+        if dirty {
             let conn = db.conn.lock().map_err(|_| "数据库锁不可用")?;
-            tracking::publish(&conn, &scan, if dirty { &changes } else { &[] })?;
+            tracking::publish(&conn, &changes)?;
         }
         Ok(false)
     }
