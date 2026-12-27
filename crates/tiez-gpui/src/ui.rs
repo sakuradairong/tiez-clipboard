@@ -26,7 +26,8 @@ pub fn render_panel(
 
     // Opaque D3D11 surfaces clear to white. Paint every pixel beneath the
     // clipped root; the native window supplies the outer rounded silhouette.
-    div().size_full().bg(background).child(div()
+    let alpha = model.surface.tint_alpha();
+    div().size_full().bg(background.opacity(alpha)).child(div()
         .id("panel-root")
         .on_action(cx.listener(PanelModel::on_dismiss))
         .on_action(cx.listener(PanelModel::on_toggle_pin_mode))
@@ -55,7 +56,7 @@ pub fn render_panel(
         .size_full()
         .flex()
         .flex_col()
-        .bg(background)
+        .when(alpha >= 1., |root| root.bg(background))
         .text_color(foreground)
         .font_family("Microsoft YaHei UI")
         .border_1()
@@ -157,7 +158,7 @@ fn render_search_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Di
     let input = model.input.clone();
     let theme = cx.theme().clone();
     h_flex().w_full().flex_none().px_3().pb_2().gap_1().items_center()
-        .child(div().id("search-box").flex_1().min_w_0().rounded(px(8.))
+        .child(div().id("search-box").flex_1().min_w_0().rounded(px(model.customization.corner_radius.unwrap_or(8.)))
             .border_1().border_color(theme.border.opacity(0.65)).bg(theme.input).px_2()
             .capture_any_mouse_down(cx.listener(|m, event: &gpui::MouseDownEvent, _, cx| {
                 if event.button == gpui::MouseButton::Left { m.activate_for_input(cx); }
@@ -461,7 +462,7 @@ fn render_card(model: &mut PanelModel, row: usize, window: &Window, cx: &mut Con
                 if let Some(current) = m.row_for_entry(id) { m.hover_preview_started(current, cx); }
             } else { m.hover_preview_ended(cx); }
         }))
-        .child(v_flex().w_full().h_full().min_w_0().px_3().py_1().rounded(px(9.))
+        .child(v_flex().w_full().h_full().min_w_0().px_3().py_1().rounded(px(model.customization.corner_radius.unwrap_or(9.)))
             .border_1().border_color(if selected { theme.accent.opacity(0.5) } else { theme.border.opacity(0.45) })
             .bg(if selected { theme.secondary_hover } else { theme.secondary })
             .hover(|s| s.bg(theme.secondary_hover))

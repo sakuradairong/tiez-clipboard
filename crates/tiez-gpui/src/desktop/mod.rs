@@ -242,6 +242,7 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
             model.desktop.send(Command::OpenUrl("https://github.com/sakuradairong/tiez-clipboard/issues".into()));
         }
         UiEvent::SystemThemeChanged => {
+            model.surface.invalidate();
             let _ = model.ops_tx.send(OpRequest::GetSettings);
         }
         UiEvent::Quit => {

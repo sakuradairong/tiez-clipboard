@@ -136,6 +136,7 @@ pub(crate) fn is_appearance_setting(key: &str) -> bool {
             | "app.clipboard_item_font_size"
             | "app.clipboard_tag_font_size"
             | "app.surface_opacity"
+            | "app.gpui_native_material"
             | "app.custom_background"
             | "app.custom_background_opacity"
             | "app.theme_customization"
@@ -232,7 +233,7 @@ pub(super) fn validate_appearance_value(key: &str, value: &str) -> AppResult<()>
     match key {
         "app.theme" if validate_appearance_theme(value) => Ok(()),
         "app.color_mode" if matches!(value, "system" | "light" | "dark") => Ok(()),
-        "app.compact_mode" if matches!(value, "true" | "false") => Ok(()),
+        "app.compact_mode" | "app.gpui_native_material" if matches!(value, "true" | "false") => Ok(()),
         "app.clipboard_item_font_size" => validate_appearance_number(key, value, 11, 18),
         "app.clipboard_tag_font_size" => validate_appearance_number(key, value, 8, 14),
         "app.surface_opacity" | "app.custom_background_opacity" => {

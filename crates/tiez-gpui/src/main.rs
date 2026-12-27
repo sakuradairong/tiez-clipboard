@@ -193,11 +193,9 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
     // Settings snapshot before the window exists (sync DB read at boot).
     let settings = assistant::ui_settings(&core).unwrap_or_default();
     let color_mode = settings.get("app.color_mode").cloned().unwrap_or_else(|| "system".into());
-    let start_light = match color_mode.as_str() {
-        "light" => true,
-        "dark" => false,
-        _ => win32::system_prefers_light(),
-    };
+    let system_light = settings.get(win32::material::SYSTEM_LIGHT).is_some_and(|s| s == "true");
+    let start_light = theme::prefers_light(&color_mode, system_light);
+    let surface = win32::material::Surface::new(&settings);
     // Keep the raw value: store-* ids must survive persistence; the palette
     // lookup falls back to the default for them.
     let theme_id = settings
@@ -286,6 +284,8 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
 
         let config = model::PanelConfig {
             light: start_light,
+            system_light,
+            surface,
             pinned: start_pinned,
             hotkey_label: win32::hotkey_label(combo),
             data_dir: data_dir.display().to_string(),

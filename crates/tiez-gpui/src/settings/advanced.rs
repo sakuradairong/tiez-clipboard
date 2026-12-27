@@ -53,6 +53,7 @@ impl SettingsModel {
             .child(note("仅使用上方数据目录的 exchange 子目录。文件是明文，请妥善保管。每页至多 512 条公开文本、代码或链接（4 MiB）。偏好仅含界面和常用操作（32 KiB），不含凭据、背景文件、同步或隐私配置。", cx));
         if let Some((action, name)) = self.form.import.clone() {
             let warning = match action {
+                Action::ImportTheme => "将应用原版外观配置（AppearanceProfile），保留本机背景文件与原生材质开关。不得包含背景路径、CSS 或脚本。",
                 Action::ImportHistory => "将添加为普通历史，启用云同步时记录也会参与同步。不会替换同类重复条目。",
                 _ => "将覆盖文件中指定的界面和操作偏好，其余配置保持不变。",
             };
@@ -73,13 +74,15 @@ impl SettingsModel {
                 ("import-history", "导入公开历史", Action::ImportHistory),
                 ("export-settings", "导出偏好", Action::ExportSettings),
                 ("import-settings", "导入偏好", Action::ImportSettings),
+                ("export-theme", "导出当前主题", Action::ExportTheme),
+                ("import-theme", "导入主题配置（上限 32 KiB）", Action::ImportTheme),
             ] {
                 group = group.child(nav_card(id, label, "", cx.listener(move |m, _, _, cx| {
                     if m.form.busy { return; }
                     let name = m.value("json", cx).trim().to_owned();
                     if name.is_empty() || name.len() > 69 {
                         m.hint = Some("请填写有效文件名。".into());
-                    } else if matches!(action, Action::ImportHistory | Action::ImportSettings) {
+                    } else if matches!(action, Action::ImportHistory | Action::ImportSettings | Action::ImportTheme) {
                         m.form.import = Some((action, name));
                         m.hint = None;
                     } else {

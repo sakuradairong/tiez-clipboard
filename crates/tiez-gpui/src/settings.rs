@@ -186,6 +186,7 @@ const STEPPERS: [(&str, &str, i32, i32, i32); 3] = [
 ];
 
 pub struct SettingsConfig {
+    pub material_status: &'static str,
     pub ops_tx: std::sync::mpsc::Sender<OpRequest>,
     pub data_dir: String,
     pub hotkey_label: String,
@@ -205,9 +206,14 @@ pub const INITIAL_PREFERENCES: [(&str, &str); 7] = [
     ("app.silent_start", "true"),
 ];
 
-pub fn initial_appearance() -> HashMap<String, String> { profile_to_settings(&serde_json::Value::Null) }
+pub fn initial_appearance() -> HashMap<String, String> {
+    let mut values = profile_to_settings(&serde_json::Value::Null);
+    values.insert(crate::win32::material::KEY.into(), "false".into());
+    values
+}
 
 pub struct SettingsModel {
+    pub(crate) material_status: &'static str,
     desktop_ui: smol::channel::Sender<crate::UiMsg>,
     writes_enabled: Arc<AtomicBool>,
     ops_tx: std::sync::mpsc::Sender<OpRequest>,
@@ -256,6 +262,7 @@ impl SettingsModel {
             cx.new(|cx| InputState::new(window, cx).placeholder("输入预设名称"));
         let backup_input = cx.new(|cx| InputState::new(window, cx).placeholder("备份文件完整路径（.tiez-backup）"));
         let this = Self {
+            material_status: config.material_status,
             desktop_ui: config.desktop_ui,
             writes_enabled: config.writes_enabled,
             ops_tx: config.ops_tx,
@@ -293,7 +300,8 @@ impl SettingsModel {
     }
 
     pub fn theme_id(&self) -> String {
-        theme::normalize(&self.val("app.theme")).to_string()
+        let raw = self.val("app.theme");
+        if theme::is_store_theme(&raw) { raw } else { theme::normalize(&raw).to_string() }
     }
 
     pub fn color_mode(&self) -> String {
@@ -651,15 +659,24 @@ impl Render for SettingsModel {
         root = root
             .child(section_title("外观"))
             .child(self.render_theme_picker(cx))
+            .child(note("在「数据管理 → 本地 JSON 交换」可导入或导出主题配置。", cx))
             .child(self.render_color_mode_picker(cx))
             .child(self.render_toggle_row("app.compact_mode", "悬停显示内容预览", compact, cx));
 
-        // Steppers; surface opacity only applies to material-capable themes.
+        let material = crate::win32::material::KEY;
+        if surface_supported || self.val_bool(material) {
+            root = root.child(self.render_toggle_row(material, "使用 Windows 11 原生材质", self.val_bool(material), cx))
+                .child(note(self.material_status, cx));
+        }
+        // The opacity setting controls tint strength above the DWM layer.
         for (key, label, _min, _max, step) in STEPPERS {
             if key == "app.surface_opacity" && !surface_supported {
                 continue;
             }
-            root = root.child(self.render_stepper(key, if key == "app.surface_opacity" { "材质透明度（暂未启用）" } else { label }, step, cx));
+            root = root.child(self.render_stepper(key, if key == "app.surface_opacity" { "材质遮罩强度" } else { label }, step, cx));
+            if key == "app.surface_opacity" {
+                root = root.child(note("仅在原生材质生效时使用。数值越高，底色越实。最低仍保留文字对比度。", cx));
+            }
         }
         if !surface_supported {
             root = root.child(

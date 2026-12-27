@@ -12,6 +12,7 @@
 
 use std::sync::atomic::Ordering;
 pub mod hotkeys;
+pub mod material;
 pub mod outside;
 
 use windows::core::{w, PCWSTR};

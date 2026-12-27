@@ -202,6 +202,8 @@ pub struct EventCounters {
 
 pub struct PanelConfig {
     pub light: bool,
+    pub system_light: bool,
+    pub surface: win32::material::Surface,
     pub pinned: bool,
     pub hotkey_label: String,
     pub data_dir: String,
@@ -277,6 +279,8 @@ pub struct PanelModel {
     pub(crate) editing_panel: bool,
     paste_cancelled: Option<Arc<std::sync::atomic::AtomicBool>>,
     pub light: bool,
+    system_light: bool,
+    pub surface: win32::material::Surface,
     pub hotkey_label: String,
     pub data_dir: String,
     pub paste_status: Option<String>,
@@ -386,7 +390,10 @@ impl PanelModel {
 
         // Global theme: mode (gpui-component light/dark) + TieZ palette
         // override + user customization for the configured `app.theme`.
-        theme::apply(&config.theme_id, &config.color_mode, &config.customization, Some(window), cx);
+        theme::apply(&config.theme_id, config.light, &config.customization, Some(window), cx);
+        let mut surface = config.surface;
+        surface.set_frame_ready(frame_ready);
+        surface.apply(window, &config.theme_id, config.light);
 
         // The search box drives live filtering (IME-safe via gpui platform
         // input handler; see stage-1 PoC report).
@@ -443,6 +450,8 @@ impl PanelModel {
             editing_panel: false,
             paste_cancelled: None,
             light: config.light,
+            system_light: config.system_light,
+            surface,
             hotkey_label: config.hotkey_label,
             data_dir: config.data_dir,
             paste_status: None,
@@ -1513,8 +1522,8 @@ impl PanelModel {
                     // Optimistic apply; the SettingsChanged event re-syncs
                     // via the full snapshot.
                     self.color_mode = value.clone();
-                    self.light = theme::prefers_light(&value);
-                    theme::apply(&self.theme_id, &self.color_mode, &self.customization, Some(window), cx);
+                    self.light = theme::prefers_light(&value, self.system_light);
+                    self.apply_theme(window, cx);
                 }
                 // Also reconcile failed optimistic edits: failures emit no
                 // SettingsChanged event from the repository.
@@ -1628,8 +1637,9 @@ impl PanelModel {
                 self.color_mode = mode.clone();
             }
         }
-        let want_light = theme::prefers_light(&self.color_mode);
-        self.light = want_light;
+        self.system_light = map.get(win32::material::SYSTEM_LIGHT).is_some_and(|v| v == "true");
+        self.light = theme::prefers_light(&self.color_mode, self.system_light);
+        self.surface.configure(map);
         if let Some(v) = map.get("app.compact_mode") {
             let compact = v == "true";
             if compact != self.compact_mode {
@@ -1662,10 +1672,29 @@ impl PanelModel {
         }
         self.refresh_background_image(cx);
         if old_theme.0 != self.theme_id || old_theme.1 != self.light || old_theme.2 != self.customization {
-            theme::apply(&self.theme_id, &self.color_mode, &self.customization, Some(window), cx);
+            self.apply_theme(window, cx);
+        } else {
+            self.apply_surface(window, cx);
         }
         if old_opacity != self.custom_background_opacity {
             self.refresh_preview_background(cx);
+        }
+    }
+
+    fn apply_theme(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        theme::apply(&self.theme_id, self.light, &self.customization, Some(window), cx);
+        self.apply_surface(window, cx);
+    }
+
+    fn apply_surface(&mut self, window: &Window, cx: &mut Context<Self>) {
+        self.surface.apply(window, &self.theme_id, self.light);
+        if let Some(page) = &self.settings_page {
+            page.update(cx, |m, cx| {
+                if m.material_status != self.surface.status {
+                    m.material_status = self.surface.status;
+                    cx.notify();
+                }
+            });
         }
     }
 
@@ -2012,7 +2041,7 @@ impl PanelModel {
         });
         self.color_mode = next.into();
         self.light = next == "light";
-        theme::apply(&self.theme_id, &self.color_mode, &self.customization, Some(window), cx);
+        self.apply_theme(window, cx);
         cx.notify();
     }
 
@@ -2027,6 +2056,7 @@ impl PanelModel {
         self.pin_drop_target = None;
         if self.settings_page.is_none() {
             let config = settings::SettingsConfig {
+                material_status: self.surface.status,
                 ops_tx: self.ops_tx.clone(), data_dir: self.data_dir.clone(),
                 hotkey_label: self.hotkey_label.clone(), desktop_ui: self.desktop.event_sender(),
                 writes_enabled: self.settings_writes_enabled.clone(),
@@ -2685,11 +2715,10 @@ impl PanelModel {
 
     pub fn show_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.options.temporary_search = false;
-        // Also catch system color-mode changes if native integration failed.
-        let light = theme::prefers_light(&self.color_mode);
-        if light != self.light {
-            self.light = light;
-            theme::apply(&self.theme_id, &self.color_mode, &self.customization, Some(window), cx);
+        // WM_SETTINGCHANGE normally refreshes the cached preference. If the
+        // integration is unavailable, reconcile via ops without delaying show.
+        if self.color_mode == "system" && !self.desktop.can_start_hidden() {
+            let _ = self.ops_tx.send(OpRequest::GetSettings);
         }
         let hwnd = self.shared.hwnd();
         if hwnd == 0 {

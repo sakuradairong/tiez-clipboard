@@ -88,6 +88,7 @@ pub fn ui_settings(core: &Core) -> AppResult<HashMap<String, String>> {
     } else { Vec::new() };
     values.insert(CATALOG.into(), serde_json::to_string(&profiles).map_err(|_| unreadable())?);
     values.insert(crate::mqtt::STATUS_KEY.into(), crate::mqtt::status());
+    values.insert(crate::win32::material::SYSTEM_LIGHT.into(), crate::win32::system_prefers_light().to_string());
     Ok(values)
 }
 

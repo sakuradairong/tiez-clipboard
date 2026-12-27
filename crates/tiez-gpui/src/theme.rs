@@ -2,16 +2,13 @@
 //! GPUI palettes, plus the single `apply` entry point every window uses.
 //!
 //! Palette sources: `src/styles/themes/*.css` of the Tauri frontend (light +
-//! `dark-mode` blocks). Translucent CSS colors are flattened to opaque values
-//! (GPUI windows are opaque here; native material/blur is out of 3B scope).
+//! `dark-mode` blocks). The root tint is applied once above the optional
+//! native backdrop. Preview windows and unsupported surfaces stay opaque.
 //! IDs and the default match the old frontend's `src/shared/config/themes.ts`
 //! and `tiez_core::services::settings::validate_appearance_theme`.
 
 use gpui::{App, Hsla, Window, px, rgb};
 use gpui_component::{Theme, ThemeMode};
-
-#[cfg(windows)]
-use crate::win32;
 
 /// One theme in the registry. `supports_surface_opacity` mirrors the old
 /// `ThemeDefinition` flag (mica / acrylic / sakura).
@@ -344,21 +341,12 @@ fn palette(theme_id: &str, light: bool) -> Palette {
 }
 
 /// Resolve `app.color_mode` ("system" | "light" | "dark") to light/dark.
-/// "system" reads the OS preference at call time (startup and mode changes).
-pub fn prefers_light(color_mode: &str) -> bool {
+/// The registry preference comes from startup/ops, never a render or summon.
+pub fn prefers_light(color_mode: &str, system_light: bool) -> bool {
     match color_mode {
         "light" => true,
         "dark" => false,
-        _ => {
-            #[cfg(windows)]
-            {
-                win32::system_prefers_light()
-            }
-            #[cfg(not(windows))]
-            {
-                true
-            }
-        }
+        _ => system_light,
     }
 }
 
@@ -368,13 +356,12 @@ pub fn prefers_light(color_mode: &str) -> bool {
 /// covers every open window.
 pub fn apply(
     theme_id: &str,
-    color_mode: &str,
+    light: bool,
     customization: &Customization,
     window: Option<&mut Window>,
     cx: &mut App,
 ) {
     let theme_id = normalize(theme_id);
-    let light = prefers_light(color_mode);
     let mode = if light { ThemeMode::Light } else { ThemeMode::Dark };
     if Theme::global(cx).mode != mode {
         Theme::change(mode, window, cx);
@@ -404,8 +391,6 @@ pub fn apply(
             t.colors.ring = rgb(hex).into();
             t.colors.selection = Hsla::from(rgb(hex)).opacity(0.22);
         }
-        if let Some(radius) = customization.corner_radius {
-            t.radius = px(radius);
-        }
+        t.radius = px(customization.corner_radius.unwrap_or(6.0));
     });
 }

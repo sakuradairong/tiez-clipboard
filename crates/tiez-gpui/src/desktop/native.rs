@@ -388,7 +388,7 @@ impl State {
                     let _ = KillTimer(Some(hwnd), TRAY_RETRY);
                 }
             }
-            WM_SETTINGCHANGE | WM_THEMECHANGED => {
+            WM_SETTINGCHANGE | WM_THEMECHANGED | WM_DWMCOMPOSITIONCHANGED => {
                 if let Err(e) = self.refresh_icon(hwnd) { self.emit(UiEvent::Status(e)); }
                 self.emit(UiEvent::SystemThemeChanged);
             }

@@ -99,7 +99,7 @@ fn io(_: std::io::Error) -> AppError {
 }
 
 #[derive(Clone, Copy)]
-pub enum Action { ExportHistory, ImportHistory, ExportSettings, ImportSettings }
+pub enum Action { ExportHistory, ImportHistory, ExportSettings, ImportSettings, ExportTheme, ImportTheme }
 
 #[derive(Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -127,6 +127,85 @@ struct Preferences {
 struct Preference {
     key: String,
     value: String,
+}
+
+// The original AppearanceProfile contract, not the browser's executable CSS
+// store. Machine-local background paths and native material opt-in never travel.
+#[derive(Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThemeProfile {
+    theme: String,
+    color_mode: String,
+    compact_mode: bool,
+    clipboard_item_font_size: u8,
+    clipboard_tag_font_size: u8,
+    surface_opacity: u8,
+    #[serde(default)]
+    custom_background: String,
+    custom_background_opacity: u8,
+    customization: ThemeOptions,
+}
+
+#[derive(Default, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ThemeOptions {
+    accent_color: Option<String>,
+    corner_radius: Option<f32>,
+}
+
+impl ThemeProfile {
+    fn settings(&self) -> AppResult<HashMap<String, String>> {
+        if !self.custom_background.is_empty() {
+            return Err(AppError::Validation("请先移除主题中的背景文件路径，在本机另选图片。".into()));
+        }
+        let mut settings = HashMap::new();
+        for (key, value) in [
+            ("app.theme", self.theme.clone()), ("app.color_mode", self.color_mode.clone()),
+            ("app.compact_mode", self.compact_mode.to_string()),
+            ("app.clipboard_item_font_size", self.clipboard_item_font_size.to_string()),
+            ("app.clipboard_tag_font_size", self.clipboard_tag_font_size.to_string()),
+            ("app.surface_opacity", self.surface_opacity.to_string()),
+            ("app.custom_background_opacity", self.custom_background_opacity.to_string()),
+            ("app.theme_customization", serde_json::to_string(&self.customization).map_err(|_| invalid())?),
+        ] {
+            preference(key, &value)?;
+            settings.insert(key.to_owned(), value);
+        }
+        Ok(settings)
+    }
+}
+
+fn export_theme(core: &Core, folder: &Folder, name: &str) -> AppResult<String> {
+    let settings = core.db.settings_repo.connection_options(&[
+        "app.theme", "app.color_mode", "app.compact_mode", "app.clipboard_item_font_size",
+        "app.clipboard_tag_font_size", "app.surface_opacity", "app.custom_background_opacity",
+        "app.theme_customization",
+    ])?;
+    let number = |key: &str, default| settings.get(key).and_then(|v| v.parse().ok()).unwrap_or(default);
+    let profile = ThemeProfile {
+        theme: settings.get("app.theme").cloned().unwrap_or_else(|| "mica".into()),
+        color_mode: settings.get("app.color_mode").cloned().unwrap_or_else(|| "system".into()),
+        compact_mode: settings.get("app.compact_mode").is_some_and(|v| v == "true"),
+        clipboard_item_font_size: number("app.clipboard_item_font_size", 13),
+        clipboard_tag_font_size: number("app.clipboard_tag_font_size", 10),
+        surface_opacity: number("app.surface_opacity", 50),
+        custom_background: String::new(),
+        custom_background_opacity: number("app.custom_background_opacity", 45),
+        customization: settings.get("app.theme_customization").filter(|s| !s.is_empty())
+            .map(|s| serde_json::from_str(s)).transpose().map_err(|_| invalid())?.unwrap_or_default(),
+    };
+    profile.settings()?;
+    let bytes = serde_json::to_vec_pretty(&profile).map_err(|_| invalid())?;
+    if bytes.len() > PREF_BYTES { return Err(invalid()); }
+    folder.write(name, &bytes, || Ok(()))?;
+    Ok(format!("已导出主题到 exchange/{name}，不含背景文件和本机路径。"))
+}
+
+fn import_theme(core: &Core, folder: &Folder, name: &str) -> AppResult<String> {
+    let bytes = folder.read(name, PREF_BYTES)?;
+    let profile: ThemeProfile = serde_json::from_slice(&bytes).map_err(|_| invalid())?;
+    super::settings::save_appearance_settings(&core.db, profile.settings()?, |_| Err(invalid()))?;
+    Ok("已应用主题，保留本机背景文件与原生材质开关。".into())
 }
 
 // Keep the actual directory open without FILE_SHARE_DELETE for the full
@@ -454,5 +533,7 @@ pub fn execute(core: &Core, action: Action, name: String, before: String) -> App
         Action::ImportHistory => import_history(core, &folder, &name),
         Action::ExportSettings => export_settings(core, &folder, &name),
         Action::ImportSettings => import_settings(core, &folder, &name),
+        Action::ExportTheme => export_theme(core, &folder, &name),
+        Action::ImportTheme => import_theme(core, &folder, &name),
     }
 }
