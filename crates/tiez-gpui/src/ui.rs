@@ -420,6 +420,7 @@ fn render_card(model: &mut PanelModel, row: usize, window: &Window, cx: &mut Con
     let icon = model.source_icon(index, cx);
     let thumbnail = if is_image && !hidden { model.thumbnail(index, window, cx) } else { None };
     let entry = &model.entries[index];
+    let code = entry.is_code_placeholder();
     let theme = cx.theme().clone();
     let selected = row == model.selected && model.selection_ready();
     let layout = for_entry(entry, model.item_font_size, model.tag_font_size);
@@ -431,7 +432,11 @@ fn render_card(model: &mut PanelModel, row: usize, window: &Window, cx: &mut Con
         .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |m, _, w, cx| {
             if m.select_entry(id) { m.paste_selected(true, w, cx); }
         }));
-    if hidden {
+    if code {
+        body = body.child(div().w_full().min_w_0().truncate()
+            .text_size(px(model.item_font_size as f32)).text_color(theme.foreground)
+            .child("验证码 · 点击直接输入"));
+    } else if hidden {
         body = body.child(div().w_full().min_w_0().truncate()
             .text_size(px(model.item_font_size as f32)).text_color(theme.muted_foreground)
             .child(SharedString::from(model.options.mask.preview(entry))));
@@ -457,7 +462,7 @@ fn render_card(model: &mut PanelModel, row: usize, window: &Window, cx: &mut Con
         .track_focus(model.row_focus.get(&id).expect("virtual row focus"))
         .on_mouse_down(gpui::MouseButton::Right, cx.listener(move |m, _, _, cx| {
             cx.stop_propagation();
-            m.open_entry_menu(id, cx);
+            if !code { m.open_entry_menu(id, cx); }
         }))
         .when(pinned, |card| card
             .on_drop(cx.listener(move |m, drag: &PinnedDrag, window, cx| {
@@ -483,6 +488,8 @@ fn render_card(model: &mut PanelModel, row: usize, window: &Window, cx: &mut Con
                         .text_color(theme.muted_foreground).into_any_element(),
                 })
                 .child(div().flex_1().min_w_0())
+                .when(code, |row| row.child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("5 分钟内有效")))
+                .when(!code, |row| row
                 .when(matches!(entry.content_type.as_str(), "text" | "rich_text"), |row| row.child(card_button("act-plain", "copy", "纯文本粘贴 · Shift+Enter", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.paste_selected(false, w, cx); } }))))
                 .child(card_button("act-open", "external-link", "使用默认程序打开 · Alt+D", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.on_open_default(&crate::model::OpenDefaultAct, w, cx); } })))
                 .child(card_button("act-pin", "pin", "置顶 / 取消置顶 · Alt+P", if pinned { theme.accent } else { theme.muted_foreground }, cx.listener(move |m, _, w, cx| {
@@ -490,8 +497,9 @@ fn render_card(model: &mut PanelModel, row: usize, window: &Window, cx: &mut Con
                 })))
                 .child(card_button("act-tag", "tag", "管理条目标签 · Alt+G", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.on_tag_editor(&crate::model::TagEditorAct, w, cx); } })))
                 .when(is_image, |row| row.child(card_button("act-ocr", "scan", "识别图片文字", theme.muted_foreground, cx.listener(move |m, _, _, cx| { if m.select_entry(id) { m.recognize_selected(cx); } }))))
+                )
                 .child(card_button("act-delete", "close", "删除条目（需要确认） · Alt+X", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.on_delete_selected(&crate::model::DeleteSelectedAct, w, cx); } })))
-                .child(card_button("act-more", "more", "更多操作", theme.muted_foreground, cx.listener(move |m, _, _, cx| { m.open_entry_menu(id, cx) })))
+                .when(!code, |row| row.child(card_button("act-more", "more", "更多操作", theme.muted_foreground, cx.listener(move |m, _, _, cx| { m.open_entry_menu(id, cx) }))))
                 .child(div().flex_none().w(px(46.)).text_right().text_size(px(10.)).text_color(theme.muted_foreground).child(SharedString::from(relative_time(entry.timestamp)))))
             .child(div().h(px(4.)).flex_none())
             .child(body)

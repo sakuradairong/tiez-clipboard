@@ -531,6 +531,39 @@ pub(crate) async fn copy_to_clipboard_for_panel(
     Ok(())
 }
 
+/// Read the live slot after waiting for modifiers. Submit all digits as
+/// a single short batch, without touching the clipboard or IME settings.
+#[cfg(windows)]
+pub(crate) fn paste_verification_code(core: &crate::Core, id: i64, destination: PanelPaste) -> AppResult<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::KEYEVENTF_UNICODE;
+    wait_for_modifiers(|| destination.validate_target().map_err(AppError::Validation))?;
+    let expired = || AppError::Validation("验证码已过期或已被替换。".into());
+    let mut inputs = Vec::with_capacity(16);
+    {
+        let session = core.session.0.lock().map_err(|_| expired())?;
+        let (_, code, _) = session.code.as_ref().filter(|(current, _, until)| {
+            id == *current && std::time::Instant::now() < *until && session.iter().any(|entry| entry.id == id)
+        }).ok_or_else(expired)?;
+        for digit in code.bytes() {
+            for flags in [KEYEVENTF_UNICODE, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP] {
+                inputs.push(INPUT {
+                    r#type: INPUT_KEYBOARD,
+                    Anonymous: INPUT_0 { ki: KEYBDINPUT { wScan: digit.into(), dwFlags: flags, ..Default::default() } },
+                });
+            }
+        }
+    }
+    destination.validate_target().map_err(AppError::Validation)?;
+    let mut pending = Vec::new();
+    let result = unsafe { send_paste_inputs(&inputs, &mut pending) };
+    if !pending.is_empty() {
+        let _ = unsafe { send_paste_inputs(&paste_key_cleanup_inputs(&pending), &mut Vec::new()) };
+    }
+    result?;
+    play_paste_sound_if_enabled(core);
+    Ok(())
+}
+
 #[cfg(windows)]
 pub async fn paste_text_directly(
     core: &crate::Core, content: String, destination: PanelPaste,
@@ -1498,6 +1531,23 @@ enum InputGuard<'a> {
     Direct(&'a PanelPaste),
 }
 
+#[cfg(windows)]
+fn wait_for_modifiers(validate: impl Fn() -> AppResult<()>) -> AppResult<()> {
+    use windows::Win32::UI::Input::KeyboardAndMouse::{
+        GetAsyncKeyState, VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN,
+    };
+    // Do not synthesize releases for keys the user still holds.
+    let modifiers = [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN];
+    for delay in [0, 15, 30, 45] {
+        if delay > 0 { std::thread::sleep(std::time::Duration::from_millis(delay)); }
+        validate()?;
+        if !modifiers.iter().any(|key| unsafe { GetAsyncKeyState(i32::from(key.0)) } < 0) {
+            return Ok(());
+        }
+    }
+    Err(AppError::Validation("请松开 Ctrl、Shift、Alt 或 Windows 键，再重试粘贴。".into()))
+}
+
 fn send_paste_keystroke_guarded(
     method: &str,
     content: Option<&str>,
@@ -1511,10 +1561,9 @@ fn send_paste_keystroke_guarded(
     unsafe {
         use windows::Win32::UI::Input::KeyboardAndMouse::{
             MapVirtualKeyW, KEYEVENTF_EXTENDEDKEY, KEYEVENTF_SCANCODE, MAPVK_VK_TO_VSC, VK_CONTROL,
-            VK_INSERT, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_V,
+            VK_INSERT, VK_RETURN, VK_SHIFT, VK_V,
         };
 
-        use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
         // Non-panel entry points must also reject a shell or an unknown
         // foreground process, including changes during a modifier wait.
         let fallback = if destination.is_none() {
@@ -1531,16 +1580,7 @@ fn send_paste_keystroke_guarded(
                 None => Err(AppError::Validation("粘贴目标已改变或无法确认，已停止发送按键。".into())),
             }
         };
-        // Do not synthesize releases for keys the user still holds.
-        let modifiers = [VK_SHIFT, VK_CONTROL, VK_MENU, VK_LWIN, VK_RWIN];
-        for delay in [0, 15, 30, 45] {
-            if delay > 0 { std::thread::sleep(std::time::Duration::from_millis(delay)); }
-            validate()?;
-            if !modifiers.iter().any(|key| GetAsyncKeyState(i32::from(key.0)) < 0) { break; }
-            if delay == 45 {
-                return Err(AppError::Validation("请松开 Ctrl、Shift、Alt 或 Windows 键，再重试粘贴。".into()));
-            }
-        }
+        wait_for_modifiers(validate)?;
         let send = |inputs: &[INPUT], pending: &mut Vec<PasteKey>| {
             validate()?;
             send_paste_inputs(inputs, pending)

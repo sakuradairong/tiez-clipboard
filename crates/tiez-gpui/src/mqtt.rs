@@ -325,7 +325,7 @@ impl Subscriber {
         while current(self.generation) {
             if self.connect(&config, changes, &mut failures).await || !current(self.generation) { break; }
             if let Some((id, _)) = self.live.take() { self.core.expire_code(id); }
-            let seconds = (1u64 << failures.min(6)).min(60);
+            let seconds = (5u64 << failures.min(4)).min(60);
             failures = failures.saturating_add(1);
             self.report(format!("连接或订阅中断，{seconds} 秒后重试。请检查地址、证书、账户和主题权限。"), false);
             for _ in 0..seconds {
@@ -382,19 +382,29 @@ pub fn start(core: Core, runtime: &'static tokio::runtime::Runtime, ui: smol::ch
 fn extract(payload: &[u8]) -> Option<String> {
     if payload.len() > 8192 { return None; }
     let raw = std::str::from_utf8(payload).ok()?.trim();
-    let digits = |s: &str| (4..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
-    if digits(raw) { return Some(raw.into()); }
-    let message = if raw.starts_with(['{', '[', '"']) {
-        let value: serde_json::Value = serde_json::from_str(raw).ok()?;
-        let field = ["code", "otp", "verification_code", "msg", "content", "body", "text", "message"]
-            .iter().find_map(|k| value.get(*k)).unwrap_or(&value);
-        match field {
-            serde_json::Value::String(text) => text.trim().to_owned(),
-            serde_json::Value::Number(n) => n.as_u64()?.to_string(),
-            _ => return None,
+    if !raw.starts_with(['{', '[', '"']) { return message_code(raw); }
+    let value: serde_json::Value = serde_json::from_str(raw).ok()?;
+    if let Some(text) = value.as_str() { return message_code(text.trim()); }
+    // A transport status such as code=200 must not hide an OTP inside msg.
+    // Disagreeing valid fields have no unambiguous value, so discard them.
+    let mut result = None;
+    for field in ["code", "otp", "verification_code", "msg", "content", "body", "text", "message"] {
+        let candidate = match value.get(field) {
+            Some(serde_json::Value::String(text)) => message_code(text.trim()),
+            Some(serde_json::Value::Number(n)) => n.as_u64().and_then(|n| message_code(&n.to_string())),
+            _ => None,
+        };
+        if let Some(code) = candidate {
+            if result.as_ref().is_some_and(|seen| seen != &code) { return None; }
+            result = Some(code);
         }
-    } else { raw.to_owned() };
-    if digits(&message) { return Some(message); }
+    }
+    result
+}
+
+fn message_code(message: &str) -> Option<String> {
+    let digits = |s: &str| (4..=8).contains(&s.len()) && s.bytes().all(|b| b.is_ascii_digit());
+    if digits(message) { return Some(message.to_owned()); }
     let lower = message.to_ascii_lowercase();
     if !["验证码", "校验码", "动态码", "一次性密码", "驗證碼", "otp", "verification code", "one-time", "login code", "security code"]
         .iter().any(|marker| lower.contains(marker)) { return None; }

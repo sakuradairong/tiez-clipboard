@@ -10,8 +10,7 @@ use crate::services::clipboard::{
 use std::collections::HashSet;
 
 pub(crate) fn prepare_panel_entry(mut item: ClipboardEntry) -> ClipboardEntry {
-    if item.id < 0 && item.source_app == super::clipboard::CODE_SOURCE && item.content.is_empty() {
-        item.content.clear();
+    if item.is_code_placeholder() {
         item.preview = "验证码 · 点击粘贴".into();
         return item;
     }

@@ -1639,6 +1639,13 @@ pub(crate) fn import_sync_entry(
 
 pub(crate) const CODE_SOURCE: &str = "MQTT 验证码";
 
+impl crate::database::ClipboardEntry {
+    /// Presentation hint only. Only the private session slot can authorize input.
+    pub fn is_code_placeholder(&self) -> bool {
+        self.id < 0 && self.source_app == CODE_SOURCE && self.content.is_empty()
+    }
+}
+
 /// Deliberately bypass ordinary capture, stale clipboard markers, history
 /// deduplication, sequential queues and sync. Only one code can be live.
 impl crate::Core {

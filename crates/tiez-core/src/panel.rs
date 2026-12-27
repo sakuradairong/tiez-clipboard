@@ -319,20 +319,12 @@ impl Core {
     ) -> AppResult<()> {
         use crate::error::AppError;
         if entry_id < 0 {
-            let digits = {
+            let code = {
                 let session = self.session.0.lock().map_err(|_| AppError::Internal("会话列表不可用。".into()))?;
-                match &session.code {
-                    Some((id, digits, expires)) if *id == entry_id => {
-                        if *expires <= std::time::Instant::now() || !session.iter().any(|e| e.id == *id) {
-                            return Err(AppError::Validation("验证码已过期。".into()));
-                        }
-                        Some(digits.clone())
-                    }
-                    _ => None,
-                }
+                session.code.as_ref().is_some_and(|c| c.0 == entry_id)
             };
-            if let Some(digits) = digits {
-                return clipboard_ops::paste_text_directly(self, digits, destination).await;
+            if code {
+                return clipboard_ops::paste_verification_code(self, entry_id, destination);
             }
         }
         clipboard_ops::copy_to_clipboard_for_panel(
