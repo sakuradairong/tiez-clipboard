@@ -237,6 +237,30 @@ fn resolve_app_info_from_hwnd(hwnd: HWND) -> Option<ActiveAppInfo> {
     })
 }
 
+/// The path is capture metadata, never a command. Only pass a checked
+/// local executable to the host's resource reader while the file is pinned.
+pub fn with_icon_source<T>(raw: &str, name: &str, read: impl FnOnce(&std::ffi::OsStr) -> Option<T>) -> Option<T> {
+    use std::io::Read;
+    use std::path::{Component, Path, Prefix};
+    let path = Path::new(raw);
+    if raw.len() > 4096 || name.is_empty() || raw.chars().any(char::is_control)
+        || !matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
+        || raw[2..].contains([':', '/', '*', '?', '"', '<', '>', '|']) || !path.is_absolute()
+        || crate::managed_file::ambiguous_component(path)
+        || !path.file_name()?.to_str()?.eq_ignore_ascii_case(name)
+        || !path.extension()?.eq_ignore_ascii_case("exe") { return None; }
+    let mut file = crate::services::clipboard::open_local_capture_file(path)?;
+    let actual = crate::managed_file::opened_path(&file).ok()?;
+    if !actual.to_str()?.strip_prefix(r"\\?\")?.eq_ignore_ascii_case(raw)
+        || file.metadata().ok()?.len() > 512 * 1024 * 1024 { return None; }
+    let mut magic = [0u8; 2];
+    file.read_exact(&mut magic).ok()?;
+    if magic != *b"MZ" { return None; }
+    let _parent = crate::managed_file::lease_directory(actual.parent()?).ok()?;
+    if crate::managed_file::opened_path(&file).ok()? != actual { return None; }
+    read(path.as_os_str())
+}
+
 pub fn get_active_app_info() -> ActiveAppInfo {
     let hwnd = unsafe { GetForegroundWindow() };
     if is_system_focus_window(hwnd) { return unknown_app_info(); }

@@ -331,6 +331,7 @@ pub struct PanelModel {
     /// Settings-center window (opened on demand, hidden instead of closed).
     pub settings_page: Option<Entity<settings::SettingsModel>>,
     pub options: crate::panel_options::Options,
+    pub(crate) icons: crate::source_icons::Cache,
     pub ai_enabled: bool,
     pub settings_open: bool,
     pub tools_open: bool,
@@ -489,6 +490,7 @@ impl PanelModel {
             bg_decoding: false,
             settings_page: None,
             options: Default::default(),
+            icons: Default::default(),
             ai_enabled: false,
             settings_open: false,
             tools_open: false,
@@ -1622,6 +1624,7 @@ impl PanelModel {
         cx: &mut Context<Self>,
     ) {
         self.options.apply(map);
+        self.icons.enable(map.get("app.show_source_app_icon").is_none_or(|v| v != "false"), cx);
         let collapsed = map.get("app.pinned_collapsed").is_some_and(|v| v == "true");
         if self.pinned_collapsed != collapsed {
             self.pinned_collapsed = collapsed;

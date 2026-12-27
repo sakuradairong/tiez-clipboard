@@ -31,6 +31,7 @@ mod panel_options;
 mod preview;
 mod settings;
 mod smoke;
+mod source_icons;
 mod theme;
 mod thumbnails;
 mod ui;

@@ -291,7 +291,7 @@ impl SettingsModel {
     fn val_bool(&self, key: &str) -> bool {
         if matches!(key, "app.emoji_panel_enabled" | "app.show_scroll_top_button" | "app.show_search_box"
             | "app.tag_manager_enabled" | "app.sound_paste_enabled" | "app.gpui_list_arrows"
-            | "app.show_app_border") {
+            | "app.show_app_border" | "app.show_source_app_icon") {
             self.val(key) != "false"
         } else { self.val(key) == "true" }
     }
@@ -662,6 +662,7 @@ impl Render for SettingsModel {
             .child(self.render_theme_picker(cx))
             .child(note("在「数据管理 → 本地 JSON 交换」可导入或导出主题配置。", cx))
             .child(self.render_color_mode_picker(cx))
+            .child(self.render_toggle_row("app.show_source_app_icon", "在卡片显示来源应用图标", self.val_bool("app.show_source_app_icon"), cx))
             .child(self.render_toggle_row("app.show_app_border", "显示面板边框", self.val_bool("app.show_app_border"), cx))
             .child(self.render_toggle_row("app.compact_mode", "悬停显示内容预览", compact, cx));
 

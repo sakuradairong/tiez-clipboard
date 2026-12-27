@@ -417,6 +417,7 @@ fn render_card(model: &mut PanelModel, row: usize, window: &Window, cx: &mut Con
     let Some(&index) = model.filtered.get(row) else { return div().into_any_element(); };
     let is_image = model.entries[index].content_type == "image";
     let hidden = tiez_core::database::has_sensitive_tag(&model.entries[index].tags);
+    let icon = model.source_icon(index, cx);
     let thumbnail = if is_image && !hidden { model.thumbnail(index, window, cx) } else { None };
     let entry = &model.entries[index];
     let theme = cx.theme().clone();
@@ -476,7 +477,11 @@ fn render_card(model: &mut PanelModel, row: usize, window: &Window, cx: &mut Con
             .hover(|s| s.bg(theme.secondary_hover))
             .child(h_flex().w_full().h(px(HEADER_HEIGHT)).flex_none().gap_1().items_center()
                 .when(pinned, |header| header.child(pin_grip(id, !model.pin_reorder_pending, cx)))
-                .child(gpui::svg().path(type_icon(&entry.content_type)).size(px(14.)).text_color(theme.muted_foreground))
+                .child(match icon {
+                    Some(image) => img(image).size(px(14.)).flex_none().into_any_element(),
+                    None => gpui::svg().path(type_icon(&entry.content_type)).size(px(14.))
+                        .text_color(theme.muted_foreground).into_any_element(),
+                })
                 .child(div().flex_1().min_w_0())
                 .when(matches!(entry.content_type.as_str(), "text" | "rich_text"), |row| row.child(card_button("act-plain", "copy", "纯文本粘贴 · Shift+Enter", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.paste_selected(false, w, cx); } }))))
                 .child(card_button("act-open", "external-link", "使用默认程序打开 · Alt+D", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.on_open_default(&crate::model::OpenDefaultAct, w, cx); } })))
