@@ -14,6 +14,8 @@ path = "src/main.rs"
 tiez-core = { path = "../tiez-core" }
 tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "io-util", "sync", "macros"] }
 base64 = "0.22"
+bytes = "1"
+http-body = "1"
 gpui = "0.3"
 gpui_platform = "0.3"
 gpui-component = "1"

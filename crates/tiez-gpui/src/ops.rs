@@ -31,6 +31,7 @@ pub enum OpRequest {
     Content { id: i64 },
     CopyEntry { id: i64, epoch: u32 },
     Assistant(crate::assistant::Job),
+    CheckModel(crate::assistant::Profile, std::sync::Arc<std::sync::atomic::AtomicBool>),
     CopyAnswer { output: crate::assistant::Output, epoch: u32, sequence: u32 },
     PasteAnswer { output: crate::assistant::Output, destination: tiez_core::services::clipboard_ops::PanelPaste },
     LoadTextEdit { id: i64, token: u64 },
@@ -187,6 +188,10 @@ fn worker_loop(
     runtime: &'static tokio::runtime::Runtime,
 ) {
     while let Ok(req) = rx.recv() {
+        if let OpRequest::CheckModel(profile, cancel) = req {
+            crate::assistant::check_model(core.clone(), runtime, profile, cancel, ui_tx.clone());
+            continue;
+        }
         if let OpRequest::Assistant(job) = req {
             crate::assistant::start(core.clone(), runtime, job, ui_tx.clone());
             continue;
@@ -215,7 +220,7 @@ fn handle(
     requeue: &Sender<OpRequest>,
 ) -> OpReply {
     match req {
-        OpRequest::Assistant(_) => unreachable!("handled in the worker loop"),
+        OpRequest::Assistant(_) | OpRequest::CheckModel(..) => unreachable!("handled in the worker loop"),
         OpRequest::CopyAnswer { output, epoch, sequence } => OpReply::Copied {
             epoch, result: runtime.block_on(core.copy_assistant_result(&output.origin, &output.text, sequence))
                 .map_err(|e| e.to_string()),

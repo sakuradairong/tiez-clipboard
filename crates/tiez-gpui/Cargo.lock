@@ -6152,10 +6152,12 @@ name = "tiez-gpui"
 version = "0.4.0"
 dependencies = [
  "base64 0.22.1",
+ "bytes",
  "getrandom 0.2.17",
  "gpui",
  "gpui-component",
  "gpui_platform",
+ "http-body",
  "image",
  "keyring",
  "log",

@@ -54,6 +54,8 @@ pub(super) struct Draft {
     pub ai_delete: Option<String>,
     pub ai_thinking: bool,
     pub ai_saved: bool,
+    pub ai_check: Option<(String, Arc<AtomicBool>)>,
+    pub ai_status: HashMap<String, String>,
     pub mqtt_clear: bool,
     pub mqtt_apply: bool,
     pub mqtt_notify: Option<bool>,

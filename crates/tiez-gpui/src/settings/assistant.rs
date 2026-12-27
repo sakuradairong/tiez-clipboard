@@ -20,6 +20,8 @@ impl SettingsModel {
         let accent = cx.theme().accent;
         for profile in &catalog {
             let editing = profile.id.clone();
+            let selected = profile.clone();
+            let checking = self.form.ai_check.as_ref().is_some_and(|(id, _)| id == &profile.id);
             let thinking = profile.enable_thinking;
             let delete = editing.clone();
             let confirming = self.form.ai_delete.as_ref() == Some(&delete);
@@ -39,6 +41,24 @@ impl SettingsModel {
                 .child(note(format!("{} · {}{}\n{}", profile.id, profile.model,
                     if thinking { " · 思考" } else { "" }, profile.base_url), cx))
                 .child(buttons)
+                .when_some(self.form.ai_status.get(&profile.id).cloned(), |row, status| row.child(note(status, cx)))
+                .child(nav_card("check-provider", if checking { "取消检查" } else { "检查模型连接" },
+                    "只发送固定问候 Hi，可能产生少量费用。", cx.listener(move |m, _, _, cx| {
+                        if let Some((id, stop)) = &m.form.ai_check {
+                            if *id == selected.id { stop.store(true, Ordering::Release); }
+                            return;
+                        }
+                        if m.form.busy || !m.writes_enabled.load(Ordering::Acquire) { return; }
+                        let cancel = Arc::new(AtomicBool::new(false));
+                        m.form.ai_status.remove(&selected.id);
+                        m.form.ai_saved = false;
+                        if m.ops_tx.send(OpRequest::CheckModel(selected.clone(), cancel.clone())).is_ok() {
+                            m.form.ai_check = Some((selected.id.clone(), cancel));
+                            m.form.busy = true;
+                            m.hint = None;
+                        } else { m.hint = Some("设置工作线程不可用。".into()); }
+                        cx.notify();
+                    }), cx))
                 .child(nav_card("edit-provider", "编辑此模型", "", cx.listener(move |m, _, _, cx| {
                     if m.form.busy { return; }
                     m.clear_profile();

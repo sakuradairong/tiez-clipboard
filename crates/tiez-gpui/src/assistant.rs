@@ -6,7 +6,7 @@ use crate::UiMsg;
 use serde::{Serialize, Deserialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
-use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
+use std::sync::{Arc, atomic::{AtomicBool, AtomicU8, Ordering}};
 use std::time::Duration;
 use tiez_core::Core;
 use tiez_core::error::{AppError, AppResult};
@@ -279,6 +279,80 @@ fn choose(core: &Core, profiles: &[Value]) -> AppResult<Vec<Choice>> {
 
 fn cancelled(job: &Job) -> bool { shutdown::requested() || job.cancelled.load(Ordering::Acquire) }
 
+const WAITING: u8 = 0;
+const RELEASED: u8 = 1;
+const REJECTED: u8 = 2;
+const CLOSED: u8 = 3;
+
+/// DNS, TLS and server backpressure may outlive the confirmation. Only
+/// supply the body once the transport asks for it and a fresh check passes.
+/// No network future holds a DB guard, and dropping the request cannot
+/// leave an independent task with a copy of the outgoing bytes.
+struct ConfirmedBody {
+    bytes: Option<bytes::Bytes>,
+    authorize: Option<(Core, AssistantText)>,
+    checking: Option<tokio::task::JoinHandle<bool>>,
+    cancelled: Arc<AtomicBool>,
+    state: Arc<AtomicU8>,
+    expires: std::time::Instant,
+}
+
+impl http_body::Body for ConfirmedBody {
+    type Data = bytes::Bytes;
+    type Error = std::io::Error;
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        http_body::SizeHint::with_exact(self.bytes.as_ref().map_or(0, |b| b.len() as u64))
+    }
+
+    fn is_end_stream(&self) -> bool { self.bytes.is_none() }
+
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>, cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        use std::{future::Future, pin::Pin, task::Poll};
+        if self.bytes.is_none() { return Poll::Ready(None); }
+        if let Some((core, origin)) = self.authorize.take() {
+            if let Some(guard) = shutdown::try_enter(shutdown::WriteKind::Other) {
+                self.checking = Some(tokio::task::spawn_blocking(move || {
+                    let _guard = guard;
+                    require_enabled(&core).is_ok() && origin.validate(&core).is_ok()
+                }));
+            }
+        }
+        if let Some(task) = &mut self.checking {
+            let valid = std::task::ready!(Pin::new(task).poll(cx)).unwrap_or(false);
+            self.checking = None;
+            if valid && !shutdown::requested() && !self.cancelled.load(Ordering::Acquire)
+                && std::time::Instant::now() < self.expires
+                && self.state.compare_exchange(WAITING, RELEASED, Ordering::AcqRel, Ordering::Acquire).is_ok()
+            {
+                return Poll::Ready(self.bytes.take().map(|b| Ok(http_body::Frame::data(b))));
+            }
+        }
+        self.bytes = None;
+        let _ = self.state.compare_exchange(WAITING, REJECTED, Ordering::AcqRel, Ordering::Acquire);
+        Poll::Ready(Some(Err(std::io::Error::other("无法再次确认发送条件"))))
+    }
+}
+
+fn authorization<'a>(profiles: &'a [Value], profile: &Profile) -> AppResult<(&'a str, reqwest::header::HeaderValue)> {
+    let key = profiles.iter().find(|row| row["id"] == profile.id)
+        .and_then(|row| row["apiKey"].as_str())
+        .filter(|s| !s.is_empty() && s.len() <= 4096 && s.bytes().all(|b| b.is_ascii_graphic()))
+        .ok_or_else(|| invalid("请重新设置该模型的密钥。"))?;
+    let mut auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
+        .map_err(|_| invalid("模型凭据格式无效。"))?;
+    auth.set_sensitive(true);
+    Ok((key, auth))
+}
+
+fn client(seconds: u64) -> AppResult<reqwest::Client> {
+    reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(8)).timeout(Duration::from_secs(seconds))
+        .build().map_err(|_| network("无法初始化 AI 连接。"))
+}
+
 fn process(core: &Core, runtime: &tokio::runtime::Runtime, job: &Job) -> AppResult<Stage> {
     if cancelled(job) { return Err(invalid("请求已取消。")); }
     require_enabled(core)?;
@@ -290,16 +364,8 @@ fn process(core: &Core, runtime: &tokio::runtime::Runtime, job: &Job) -> AppResu
     let chosen = choices.into_iter().find(|c| c.task.key() == selected.task.key()
         && c.profile == selected.profile && c.language == selected.language && c.budget == selected.budget)
         .ok_or_else(|| invalid("模型配置已更改，请重新确认。"))?;
-    let key = profiles.iter().find(|row| row["id"] == chosen.profile.id)
-        .and_then(|row| row["apiKey"].as_str())
-        .filter(|s| !s.is_empty() && s.len() <= 4096 && s.bytes().all(|b| b.is_ascii_graphic()))
-        .ok_or_else(|| invalid("请重新设置该模型的密钥。"))?;
-    let mut auth = reqwest::header::HeaderValue::from_str(&format!("Bearer {key}"))
-        .map_err(|_| invalid("模型凭据格式无效。"))?;
-    auth.set_sensitive(true);
-    let client = reqwest::Client::builder().no_proxy().redirect(reqwest::redirect::Policy::none())
-        .connect_timeout(Duration::from_secs(8)).timeout(Duration::from_secs(45))
-        .build().map_err(|_| network("无法初始化 AI 连接。"))?;
+    let (key, auth) = authorization(&profiles, &chosen.profile)?;
+    let client = client(45)?;
     let (system, user) = chosen.task.prompt(origin.text(), &chosen.language);
     let mut body = json!({
         "model": chosen.profile.model,
@@ -311,21 +377,36 @@ fn process(core: &Core, runtime: &tokio::runtime::Runtime, job: &Job) -> AppResu
         body["thinking_budget"] = json!(chosen.budget);
         body["max_tokens"] = json!((chosen.budget + 1500).max(4096));
     }
+    let state = Arc::new(AtomicU8::new(WAITING));
+    let confirmed = ConfirmedBody {
+        bytes: Some(serde_json::to_vec(&body).map_err(|_| invalid("无法生成 AI 请求。"))?.into()),
+        authorize: Some((core.clone(), origin.clone())), checking: None,
+        cancelled: job.cancelled.clone(), state: state.clone(),
+        expires: std::time::Instant::now() + Duration::from_secs(45),
+    };
     let request = client.post(endpoint(&chosen.profile.base_url)?)
-        .header(reqwest::header::AUTHORIZATION, auth).json(&body);
+        .header(reqwest::header::AUTHORIZATION, auth)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(reqwest::Body::wrap(confirmed));
     // This worker never carries a storage guard into network code. Re-read
     // immediately before dispatch and again before returning a usable answer.
     require_enabled(core)?;
     origin.validate(core)?;
     if cancelled(job) || origin.id() != job.id { return Err(invalid("请求已取消。")); }
-    let text = runtime.block_on(async {
+    let response = runtime.block_on(async {
         tokio::select! {
             biased;
             _ = async { while !cancelled(job) { tokio::time::sleep(Duration::from_millis(40)).await; } } =>
                 Err(invalid("请求已取消。")),
             answer = receive(request) => answer,
         }
-    })?;
+    });
+    let status = state.swap(CLOSED, Ordering::AcqRel);
+    if status == REJECTED {
+        return Err(invalid("发送前核对失败或请求已取消，未提交正文。请重新选择条目。"));
+    }
+    let text = response?;
+    if status != RELEASED { return Err(invalid("请求未完成，已忽略响应。")); }
     if cancelled(job) || text.contains(key) { return Err(invalid("请求已取消或返回内容无法安全显示。")); }
     require_enabled(core)?;
     origin.validate(core)?;
@@ -359,6 +440,52 @@ async fn receive(request: reqwest::RequestBuilder) -> AppResult<String> {
 }
 
 static ACTIVE: AtomicBool = AtomicBool::new(false);
+
+/// An explicit model check sends a fixed greeting only. It cannot be
+/// triggered by opening settings or by editing a profile.
+pub fn check_model(
+    core: Core, runtime: &'static tokio::runtime::Runtime, profile: Profile,
+    stop: Arc<AtomicBool>, ui: smol::channel::Sender<UiMsg>,
+) {
+    let finish = move |result: AppResult<String>| {
+        let _ = ui.try_send(UiMsg::Op(OpReply::Configured {
+            result: result.map_err(|e| e.to_string()), settings: None,
+        }));
+    };
+    let Some(guard) = shutdown::try_enter(shutdown::WriteKind::Other) else {
+        finish(Err(invalid("正在退出，已停止接收新请求。")));
+        return;
+    };
+    runtime.spawn_blocking(move || {
+        let _guard = guard;
+        let check = || -> AppResult<String> {
+            require_enabled(&core)?;
+            check_profile(&profile)?;
+            let profiles = library(&core)?;
+            if !profiles.iter().any(|p| serde_json::from_value::<Profile>(p.clone()).ok().as_ref() == Some(&profile)) {
+                return Err(invalid("模型配置已变化，请重新选择。"));
+            }
+            let (_, auth) = authorization(&profiles, &profile)?;
+            let request = client(15)?.post(endpoint(&profile.base_url)?)
+                .header(reqwest::header::AUTHORIZATION, auth).json(&json!({
+                    "model": profile.model, "messages": [{"role":"user", "content":"Hi"}],
+                    "stream": false, "max_tokens": 16,
+                }));
+            runtime.block_on(async {
+                tokio::select! {
+                    biased;
+                    _ = async {
+                        while !shutdown::requested() && !stop.load(Ordering::Acquire) {
+                            tokio::time::sleep(Duration::from_millis(40)).await;
+                        }
+                    } => Err(invalid("已取消检查。")),
+                    response = receive(request) => response.map(|_| "模型已返回有效答复。".to_owned()),
+                }
+            })
+        };
+        finish(check());
+    });
+}
 
 pub fn start(core: Core, runtime: &'static tokio::runtime::Runtime, job: Job, ui: smol::channel::Sender<UiMsg>) {
     let token = job.token;

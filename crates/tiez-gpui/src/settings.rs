@@ -526,7 +526,14 @@ impl SettingsModel {
                 if self.form.mqtt_apply && result.is_ok() {
                     self.form = forms::Draft::default();
                 }
-                if self.form.ai_saved && result.is_ok() { self.clear_profile(); }
+                if self.form.ai_saved && result.is_ok() {
+                    self.clear_profile();
+                    self.form.ai_status.clear();
+                }
+                if let Some((id, _)) = self.form.ai_check.take() {
+                    let message = match result { Ok(text) | Err(text) => text.clone() };
+                    self.form.ai_status.insert(id, message);
+                }
                 self.form.busy = false;
                 self.hint = Some(match result { Ok(message) | Err(message) => message.clone() });
                 cx.notify();
