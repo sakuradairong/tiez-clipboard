@@ -1,0 +1,5 @@
+Exact local crate ws_stream_tungstenite 0.15.0. Package declaration in PACKAGE.txt. License section from README.md follows verbatim.
+
+## License
+
+[Unlicence](https://unlicense.org/)

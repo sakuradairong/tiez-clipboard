@@ -1,0 +1,24 @@
+[package]
+edition = "2021"
+rust-version = "1.64.0"
+name = "rumqttc"
+version = "0.25.1"
+authors = ["tekjar <raviteja@bytebeam.io>"]
+build = false
+publish = true
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "An efficient and robust mqtt client for your connected devices"
+readme = "README.md"
+keywords = [
+    "mqtt",
+    "iot",
+    "coap",
+    "http",
+]
+categories = ["network-programming"]
+license = "Apache-2.0"
+repository = "https://github.com/bytebeamio/rumqtt"

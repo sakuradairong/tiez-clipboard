@@ -19,6 +19,10 @@
     {
       "file": "rust-i18n-4.2.4/LICENSE",
       "source": "rust-i18n 4.2.4 monorepo root, same declared VCS revision as macro/support; original Longbridge copyright retained."
+    },
+    {
+      "file": "common/Unlicense.txt",
+      "source": "async_io_stream 0.3.3/LICENSE, standard Unlicense terms from the cached Cargo package. Separate original files for pharos and ws_stream_tungstenite were not recovered."
     }
   ],
   "packages": [
@@ -245,6 +249,54 @@
       "source": "Cargo registry index.crates.io-1949cf8c6b5b557f/taffy-0.16.1",
       "same_declared_monorepo_revision": null,
       "remaining": "Original project license and copyright notice not recovered; standard grant fragment is NOT a complete project-specific notice."
+    },
+    {
+      "name": "pharos",
+      "version": "0.5.3",
+      "declared_license": "Unlicense",
+      "selected_license": "Unlicense",
+      "build_relationship": "target",
+      "dependency_chain": "tiez-gpui -> rumqttc -> ws_stream_tungstenite -> pharos",
+      "terms": "common/Unlicense.txt",
+      "exact_version_files": [
+        "pharos-0.5.3/PACKAGE.txt",
+        "pharos-0.5.3/SOURCE-NOTICES.txt"
+      ],
+      "source": "Cargo registry index.crates.io-1949cf8c6b5b557f/pharos-0.5.3",
+      "same_declared_monorepo_revision": null,
+      "remaining": "The package declares Unlicense and links to the standard text. A separate project-root license file was not recovered."
+    },
+    {
+      "name": "rumqttc",
+      "version": "0.25.1",
+      "declared_license": "Apache-2.0",
+      "selected_license": "Apache-2.0",
+      "build_relationship": "target",
+      "dependency_chain": "tiez-gpui -> rumqttc",
+      "terms": "common/Apache-2.0.txt",
+      "exact_version_files": [
+        "rumqttc-0.25.1/PACKAGE.txt",
+        "rumqttc-0.25.1/SOURCE-NOTICES.txt"
+      ],
+      "source": "Cargo registry index.crates.io-1949cf8c6b5b557f/rumqttc-0.25.1",
+      "same_declared_monorepo_revision": null,
+      "remaining": "Project-root LICENSE and any upstream NOTICE are absent from the package. Review before public distribution."
+    },
+    {
+      "name": "ws_stream_tungstenite",
+      "version": "0.15.0",
+      "declared_license": "Unlicense",
+      "selected_license": "Unlicense",
+      "build_relationship": "target",
+      "dependency_chain": "tiez-gpui -> rumqttc -> ws_stream_tungstenite",
+      "terms": "common/Unlicense.txt",
+      "exact_version_files": [
+        "ws_stream_tungstenite-0.15.0/PACKAGE.txt",
+        "ws_stream_tungstenite-0.15.0/SOURCE-NOTICES.txt"
+      ],
+      "source": "Cargo registry index.crates.io-1949cf8c6b5b557f/ws_stream_tungstenite-0.15.0",
+      "same_declared_monorepo_revision": null,
+      "remaining": "The package declares Unlicense and links to the standard text. A separate project-root license file was not recovered."
     }
   ]
 }

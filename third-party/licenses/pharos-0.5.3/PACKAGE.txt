@@ -1,0 +1,14 @@
+[package]
+edition = "2021"
+name = "pharos"
+version = "0.5.3"
+authors = ["Naja Melan <najamelan@autistici.org>"]
+exclude = ["tests", "examples", "ci", ".travis.yml", "TODO.md", "CONTRIBUTING.md"]
+description = "Observer pattern which generates a futures 0.3 stream of events"
+documentation = "https://docs.rs/pharos"
+readme = "README.md"
+keywords = ["observer", "futures", "stream", "broadcast", "publish_subscribe"]
+categories = ["asynchronous"]
+license = "Unlicense"
+repository = "https://github.com/najamelan/pharos"
+resolver = "2"

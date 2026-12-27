@@ -1,0 +1,5 @@
+Exact local crate pharos 0.5.3. Package declaration in PACKAGE.txt. License section from README.md follows verbatim.
+
+## License
+
+[Unlicence](https://unlicense.org/)

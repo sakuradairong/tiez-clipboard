@@ -1,0 +1,7 @@
+Exact local crate rumqttc 0.25.1. The published Cargo.toml contains the package declaration in PACKAGE.txt. Cargo.toml.orig inherits these fields from its workspace.
+
+repository.workspace = true
+license.workspace = true
+authors.workspace = true
+
+The packaged source does not include a standalone root LICENSE or NOTICE. No copyright holder or year has been inferred.

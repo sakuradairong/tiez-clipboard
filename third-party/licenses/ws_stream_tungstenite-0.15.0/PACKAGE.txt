@@ -1,0 +1,37 @@
+[package]
+edition = "2024"
+name = "ws_stream_tungstenite"
+version = "0.15.0"
+authors = ["Naja Melan <najamelan@autistici.org>"]
+build = "build.rs"
+exclude = [
+    "tests",
+    "examples",
+    "ci",
+    ".travis.yml",
+    "TODO.md",
+    "CONTRIBUTING.md",
+    "ARCHITECTURE.md",
+]
+autolib = false
+autobins = false
+autoexamples = false
+autotests = false
+autobenches = false
+description = "Provide AsyncRead/AsyncWrite over Tungstenite WebSockets"
+homepage = "https://github.com/najamelan/ws_stream_tungstenite"
+documentation = "https://docs.rs/ws_stream_tungstenite"
+readme = "README.md"
+keywords = [
+    "websocket",
+    "tokio",
+    "stream",
+    "async",
+    "futures",
+]
+categories = [
+    "asynchronous",
+    "network-programming",
+]
+license = "Unlicense"
+repository = "https://github.com/najamelan/ws_stream_tungstenite"
