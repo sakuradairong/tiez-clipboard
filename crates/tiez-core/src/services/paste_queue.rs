@@ -21,6 +21,17 @@ fn complete_queue_paste(
     Ok(())
 }
 
+pub(crate) fn revision(entry: &crate::domain::models::ClipboardEntry) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut fingerprint = std::collections::hash_map::DefaultHasher::new();
+    entry.content_type.hash(&mut fingerprint);
+    entry.content.hash(&mut fingerprint);
+    entry.html_content.hash(&mut fingerprint);
+    entry.is_external.hash(&mut fingerprint);
+    entry.source_app.hash(&mut fingerprint);
+    fingerprint.finish()
+}
+
 pub fn get_paste_queue(state: &PasteQueue) -> Vec<i64> {
     state.0.lock().unwrap().items.iter().copied().collect()
 }
@@ -33,6 +44,7 @@ pub fn set_paste_queue(
     if item_ids.is_empty() {
         let mut queue = state.0.lock().unwrap();
         queue.items.clear();
+        queue.revisions.clear();
         queue.last_action_was_paste = false;
         queue.last_pasted_content = None;
         queue.last_pasted_fingerprint = None;
@@ -42,6 +54,7 @@ pub fn set_paste_queue(
 
     let mut queue = state.0.lock().unwrap();
     queue.items.clear();
+    queue.revisions.clear();
     for id in item_ids {
         queue.items.push_back(id);
     }
@@ -155,6 +168,7 @@ pub async fn paste_next_step(core: &crate::Core) {
 
             let queue_result = {
                 let mut queue = state.0.lock().unwrap();
+                if paste_result.is_ok() && queue.items.front() == Some(&id) { queue.revisions.pop_front(); }
                 complete_queue_paste(&mut queue.items, id, paste_result)
             };
             if let Err(err) = queue_result {
@@ -172,6 +186,7 @@ pub async fn paste_next_step(core: &crate::Core) {
         } else {
             // A deleted history item cannot be retried; discard only that item.
             let mut queue = state.0.lock().unwrap();
+            if queue.items.front() == Some(&id) { queue.revisions.pop_front(); }
             let _ = complete_queue_paste(&mut queue.items, id, Ok(()));
         }
     } else {

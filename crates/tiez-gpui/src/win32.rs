@@ -11,8 +11,7 @@
 #![cfg(windows)]
 
 use std::sync::atomic::Ordering;
-use std::sync::OnceLock;
-
+pub mod hotkeys;
 pub mod outside;
 
 use windows::core::{w, PCWSTR};
@@ -32,7 +31,7 @@ use windows::Win32::System::ProcessStatus::{
 use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentProcess, GetCurrentThreadId};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    MapVirtualKeyW, RegisterHotKey, UnregisterHotKey, SendInput, HOT_KEY_MODIFIERS, INPUT, INPUT_0, INPUT_KEYBOARD,
+    MapVirtualKeyW, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD,
     KEYBDINPUT, KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MAPVK_VK_TO_VSC,
     VK_MENU, VK_SHIFT, VK_V,
 };
@@ -50,8 +49,6 @@ use windows::Win32::UI::WindowsAndMessaging::{
 // ---------------------------------------------------------------------------
 // Global hotkey
 // ---------------------------------------------------------------------------
-
-const HOTKEY_ID_TOGGLE: i32 = 1;
 
 /// A parsed hotkey combo: modifier flags plus a virtual-key code.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -150,6 +147,9 @@ pub fn hotkey_label(combo: HotkeyCombo) -> String {
         0x08 => "Backspace".to_string(),
         0x2E => "Del".to_string(),
         0x2D => "Ins".to_string(),
+        0x1B => "Esc".to_string(),
+        0x21..=0x28 => ["PageUp", "PageDown", "End", "Home", "Left", "Up", "Right", "Down"]
+            [(combo.key - 0x21) as usize].to_string(),
         k if (0x70..=0x87).contains(&k) => format!("F{}", k - 0x70 + 1),
         k if (65..=90).contains(&k) || (97..=122).contains(&k) => (k as u8 as char).to_string(),
         k if (48..=57).contains(&k) => (k as u8 as char).to_string(),
@@ -192,7 +192,6 @@ pub fn resolve_hotkey(cli: Option<&str>, setting: Option<&str>) -> HotkeyCombo {
     parse_hotkey(FALLBACK_HOTKEY_STR).expect("fallback hotkey parses")
 }
 
-static REGISTERED_LABEL: OnceLock<String> = OnceLock::new();
 
 // ---------------------------------------------------------------------------
 // Integration thread (hotkey message pump)
@@ -217,8 +216,9 @@ impl Drop for IntegrationRuntime {
 /// its message loop, emitting `UiMsg::Win` events into the UI channel.
 /// gpui's run callback can fire twice on Windows; start it only once.
 pub fn spawn_integration(
-    combo: HotkeyCombo,
+    bindings: Vec<(HotkeyCombo, hotkeys::Action)>,
     fallback: HotkeyCombo,
+    forced: bool,
     tx: smol::channel::Sender<crate::UiMsg>,
 ) -> Option<IntegrationRuntime> {
     if INTEGRATION_STARTED.swap(true, Ordering::SeqCst) {
@@ -233,7 +233,7 @@ pub fn spawn_integration(
             let _ = PeekMessageW(&mut msg, None, 0, 0, PM_NOREMOVE);
             let listener = outside::Listener::init();
             let _ = ready_tx.send(GetCurrentThreadId());
-            integration_thread(combo, fallback, tx, listener);
+            integration_thread(bindings, fallback, forced, tx, listener);
         })
         .expect("spawn win32 integration thread");
     Some(IntegrationRuntime {
@@ -243,47 +243,13 @@ pub fn spawn_integration(
 }
 
 unsafe fn integration_thread(
-    combo: HotkeyCombo,
+    bindings: Vec<(HotkeyCombo, hotkeys::Action)>,
     fallback: HotkeyCombo,
+    forced: bool,
     tx: smol::channel::Sender<crate::UiMsg>,
     mut listener: outside::Listener,
 ) {
-    let register = |combo: HotkeyCombo| {
-        RegisterHotKey(
-            None,
-            HOTKEY_ID_TOGGLE,
-            HOT_KEY_MODIFIERS(combo.modifiers),
-            combo.key,
-        )
-        .is_ok()
-    };
-
-    let (label, ok) = if register(combo) {
-        (hotkey_label(combo), true)
-    } else if register(fallback) {
-        (
-            hotkey_label(fallback),
-            true,
-        )
-    } else {
-        (String::new(), false)
-    };
-
-    if ok {
-        let _ = REGISTERED_LABEL.set(label.clone());
-        println!("[hotkey] registered global hotkey: {label}");
-    } else {
-        println!(
-            "[hotkey] RegisterHotKey failed for {} and fallback {}; showing the panel (tray/second launch can summon it)",
-            hotkey_label(combo),
-            hotkey_label(fallback)
-        );
-    }
-    let _ = tx.send_blocking(crate::UiMsg::Win(crate::WinEvent::HotkeyReady {
-        label: if ok { label } else { FALLBACK_HOTKEY_STR.to_string() },
-        ok,
-    }));
-
+    let mut keys = hotkeys::Pump::new(bindings, fallback, forced, tx.clone());
     let mut msg = MSG::default();
     let mut failures = 0;
     while !outside::stopping() {
@@ -301,20 +267,14 @@ unsafe fn integration_thread(
         if let Some(event) = listener.dispatch(&msg) {
             let _ = tx.try_send(crate::UiMsg::Win(event));
         }
-        if msg.message == WM_HOTKEY && msg.wParam.0 == HOTKEY_ID_TOGGLE as usize {
-            // Never block the message loop; channel is unbounded.
-            let _ = tx.send_blocking(crate::UiMsg::Win(crate::WinEvent::HotkeyToggle));
-        }
+        if msg.message == WM_HOTKEY { keys.press(msg.wParam.0 as i32); }
+        keys.reconcile();
     }
     drop(listener);
     if !outside::stopping() {
         let _ = tx.try_send(crate::UiMsg::Win(crate::WinEvent::MouseUnavailable { epoch: outside::epoch() }));
     }
-    if ok { let _ = UnregisterHotKey(None, HOTKEY_ID_TOGGLE); }
-    let _ = tx.try_send(crate::UiMsg::Win(crate::WinEvent::HotkeyReady {
-        label: REGISTERED_LABEL.get().cloned().unwrap_or_else(|| FALLBACK_HOTKEY_STR.to_owned()),
-        ok: false,
-    }));
+    drop(keys);
 }
 
 // ---------------------------------------------------------------------------

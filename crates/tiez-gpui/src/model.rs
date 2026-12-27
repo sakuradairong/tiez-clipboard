@@ -540,7 +540,7 @@ impl PanelModel {
                     // this reply could leave the echo guard set after recovery.
                     let _ = self.extensions.apply(reply);
                 }
-                UiMsg::Op(reply @ (OpReply::SettingSaved { .. } | OpReply::AppearanceSaved { .. } | OpReply::Settings(_) | OpReply::PreferencesReset { .. } | OpReply::BackupDone { .. })) => {
+                UiMsg::Op(reply @ (OpReply::SettingSaved { .. } | OpReply::AppearanceSaved { .. } | OpReply::Settings(_) | OpReply::PreferencesReset { .. } | OpReply::BackupDone { .. } | OpReply::Configured { .. })) => {
                     self.forward_op_reply(&reply, cx);
                 }
                 _ => {}
@@ -635,6 +635,26 @@ impl PanelModel {
                     && win32::outside::taskbar_at(x, y)).then_some(press);
                 self.hide_without_restore(cx);
             }
+            WinEvent::HotkeyConflict(combo) => {
+                self.status_hint = Some(format!("快捷键 {combo} 不可用，请在设置中更换组合。"));
+                cx.notify();
+            }
+            WinEvent::HotkeySearch => {
+                if !self.visible { self.show_panel(window, cx); }
+                if self.settings_open || self.desktop.open || self.extensions.lane.is_some()
+                    || !matches!(self.overlay, Overlay::None) { return; }
+                self.input.update(cx, |input, cx| input.focus(window, cx));
+                cx.notify();
+            }
+            WinEvent::HotkeyPaste { action, target, sequence } => {
+                if self.settings_open || self.desktop.open || self.extensions.lane.is_some()
+                    || self.picking_images || self.pin_drag_source.is_some() || self.editing_panel
+                    || !matches!(self.overlay, Overlay::None) || self.input_is_composing(window, cx)
+                { return; }
+                self.submit_paste(cx, Some((target, sequence)), |destination| OpRequest::PasteShortcut {
+                    action, destination,
+                });
+            }
             WinEvent::HotkeyToggle => {
                 if self.visible {
                     self.hide_panel(cx);
@@ -650,6 +670,9 @@ impl PanelModel {
                 } else {
                     "全局热键注册失败（可能被生产版 TieZ 占用）".into()
                 });
+                if let Some(page) = &self.settings_page {
+                    page.update(cx, |m, cx| { m.hotkey_label = label.clone(); cx.notify(); });
+                }
                 self.hotkey_label = label;
             }
             WinEvent::ReconcileFrame(pending) => {
@@ -1180,7 +1203,7 @@ impl PanelModel {
                 let _ = self.ops_tx.send(OpRequest::GetSettings);
                 cx.notify();
             }
-            OpReply::BackupDone { .. } => { cx.notify(); }
+            OpReply::BackupDone { .. } | OpReply::Configured { .. } => { cx.notify(); }
             OpReply::History { mut entries, mut limit, mut offset, mut db_rows, epoch, error } => {
                 // Drop replies that predate a newer request: they would wipe
                 // event-driven upserts with an outdated page.
@@ -1539,7 +1562,7 @@ impl PanelModel {
                     .is_some_and(|cancelled| cancelled.load(std::sync::atomic::Ordering::Acquire));
                 match result {
                     Ok(message) => {
-                        if !dismissed && !self.pinned_mode {
+                        if !dismissed && !self.pinned_mode && self.visible {
                             self.hide_panel(cx);
                             self.selected = 0;
                             self.scroll.scroll_to(ListOffset::default());
@@ -1811,7 +1834,7 @@ impl PanelModel {
             || self.pin_drag_source.is_some() || self.input.read(cx).value().as_ref() != self.query.as_str()
             || !self.target_is_current(action) { return; }
         let entry_id = action.id;
-        self.submit_paste(cx, |destination| OpRequest::PasteEntry { entry_id, rich, destination });
+        self.submit_paste(cx, None, |destination| OpRequest::PasteEntry { entry_id, rich, destination });
     }
 
     pub(crate) fn paste_emoji(
@@ -1820,22 +1843,27 @@ impl PanelModel {
     ) {
         if self.extensions.lane != Some(crate::extensions::Lane::Emoji)
             || crate::extensions::shutdown::requested() { return; }
-        self.submit_paste(cx, |destination| OpRequest::PasteEmoji(request(destination)));
+        self.submit_paste(cx, None, |destination| OpRequest::PasteEmoji(request(destination)));
     }
 
-    fn submit_paste(
+    pub(crate) fn submit_paste(
         &mut self, cx: &mut Context<Self>,
+        hotkey: Option<(PasteTarget, u32)>,
         request: impl FnOnce(tiez_core::services::clipboard_ops::PanelPaste) -> OpRequest,
     ) {
-        if !self.visible || self.desktop.quitting || self.desktop.open || self.pasting { return; }
+        if (!self.visible && hotkey.is_none()) || self.desktop.quitting || self.desktop.open || self.pasting { return; }
         if self.status_hint == self.paste_status {
             self.status_hint = None;
         }
         let panel = self.shared.hwnd();
-        let sequence = tiez_core::infrastructure::windows_api::win_clipboard::get_clipboard_sequence_number();
+        let sequence = hotkey.map(|(_, seq)| seq).unwrap_or_else(
+            tiez_core::infrastructure::windows_api::win_clipboard::get_clipboard_sequence_number,
+        );
         self.pasting = true;
         let target = if panel == 0 {
             Err("无法确认面板窗口，已取消粘贴。")
+        } else if let Some((target, _)) = hotkey {
+            target.is_foreground().then_some(target).ok_or("热键粘贴目标已切换。")
         } else if self.editing_panel {
             // Never turn a failed editing handoff into a new passive selection.
             match self.editing_target {

@@ -61,6 +61,8 @@ pub enum OpRequest {
     LoadGlobalTagEdit { name: String, deleting: bool, token: u64 },
     ManageTag { token: u64, expected: Option<tiez_core::services::history::GlobalTagEdit>, name: String },
     DeleteTag { token: u64, expected: tiez_core::services::history::GlobalTagEdit },
+    PasteShortcut { action: crate::win32::hotkeys::Action, destination: tiez_core::services::clipboard_ops::PanelPaste },
+    Configure(crate::settings::Command),
     ResetPreferences,
     Backup { path: String, action: BackupAction },
     /// Stage 3C extension work. UI requests still serialize on this thread.
@@ -115,6 +117,7 @@ pub enum OpReply {
     Injected { kind: &'static str, error: Option<String> },
     PasteDone { result: Result<String, String> },
     TagManaged { token: u64, session_conflict: bool, error: Option<String> },
+    Configured { result: Result<String, String> },
     PreferencesReset { error: Option<String> },
     BackupDone { action: BackupAction, result: Result<tiez_core::services::backup::BackupInfo, String> },
     Ext(crate::extensions::Reply),
@@ -203,6 +206,16 @@ fn handle(
     requeue: &Sender<OpRequest>,
 ) -> OpReply {
     match req {
+        OpRequest::Configure(command) => OpReply::Configured {
+            result: command.execute(core).map_err(|e| e.to_string()),
+        },
+        OpRequest::PasteShortcut { action, destination } => {
+            use crate::win32::hotkeys::Action;
+            let result = runtime.block_on(tiez_core::services::clipboard_ops::paste_shortcut(
+                core, action == Action::Next, action != Action::Plain, destination,
+            ));
+            OpReply::PasteDone { result: result.map(|_| "已发送粘贴按键".to_owned()).map_err(|e| e.to_string()) }
+        }
         OpRequest::CardThumbnail(_) => unreachable!("handled by the worker loop"),
         OpRequest::LoadGlobalTagEdit { name, deleting, token } => OpReply::GlobalTagEditLoaded {
             token, deleting, expected: tiez_core::services::history::global_tag_edit(&core.db, &core.session, &name).map_err(|err| err.to_string()),

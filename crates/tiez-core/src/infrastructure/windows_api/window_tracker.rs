@@ -106,10 +106,16 @@ impl PasteTarget {
         target.is_foreground().then_some(target)
     }
 
+    /// A global paste command binds on WM_HOTKEY, before crossing the UI queue.
+    pub fn capture_for_action() -> Option<Self> {
+        let target = Self::capture()?.at_submission();
+        target.is_foreground().then_some(target)
+    }
+
     // Bind only when an action is submitted, after any explicit panel
     // handoff. Tray tracking and search never freeze a previous edit field.
     pub(crate) fn at_submission(mut self) -> Self {
-        self.native_edit = self.focused_native_edit();
+        self.native_edit = self.native_edit.or_else(|| self.focused_native_edit());
         self
     }
 

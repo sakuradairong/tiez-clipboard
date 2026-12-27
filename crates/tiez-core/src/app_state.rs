@@ -41,6 +41,8 @@ pub struct SettingsState {
 #[derive(Default)]
 pub struct PasteQueueState {
     pub items: VecDeque<i64>,
+    pub(crate) revisions: VecDeque<(i64, u64, u64)>,
+    pub(crate) next_ticket: u64,
     pub last_action_was_paste: bool,
     pub last_pasted_content: Option<String>,
     pub last_pasted_fingerprint: Option<String>,

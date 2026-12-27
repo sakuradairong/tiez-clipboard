@@ -326,6 +326,75 @@ impl crate::Core {
     }
 }
 
+/// A global hotkey has no card to confirm private content. Bind exactly
+/// the public snapshot that was checked, never a replacement row.
+#[cfg(windows)]
+pub async fn paste_shortcut(
+    core: &crate::Core, sequential: bool, rich: bool, destination: PanelPaste,
+) -> AppResult<()> {
+    use super::paste_queue::revision;
+    destination.validate_target().map_err(AppError::Validation)?;
+    let head = if sequential {
+        let queue = core.paste_queue.0.lock().map_err(|_| AppError::Internal("顺序队列不可用。".into()))?;
+        let Some(&ticket) = queue.revisions.front().filter(|(id, _, _)| {
+            core.settings.sequential_mode.load(Ordering::Acquire) && queue.items.front() == Some(id)
+        }) else { return Err(AppError::Validation("顺序粘贴队列为空，请先复制内容。".into())); };
+        Some(ticket)
+    } else {
+        None
+    };
+    let id = if let Some((id, _, _)) = head { id } else {
+        super::history::get_clipboard_history(&core.db, &core.session, 1, 0, None, None)?
+            .first().map(|entry| entry.id).ok_or_else(|| AppError::Validation("暂无可粘贴的历史。".into()))?
+    };
+    let snapshot = core.public_snapshot(id);
+    if let Some(expected) = head {
+        if !snapshot.as_ref().is_ok_and(|s| revision(&s.entry) == expected.1) {
+            // A missing, protected or replaced item must never paste the next one instead.
+            pop_shortcut(core, expected);
+            return Err(AppError::Validation("队首已移除、更改或受保护，已跳过。请重新按键。".into()));
+        }
+    }
+    let entry = snapshot?.entry;
+    if !rich && !is_text_type(&entry.content_type) {
+        return Err(AppError::Validation("首条记录没有可粘贴的纯文本。".into()));
+    }
+    let (mut text, kind, html) = authorize_entry_paste(
+        entry.content, entry.content_type, entry.html_content, &entry.source_app, entry.is_external,
+    )?;
+    if kind == "rich_text" {
+        let plain = super::clipboard::derive_rich_text_content(&text, html.as_deref());
+        if !plain.trim().is_empty() { text = plain; }
+    }
+    if let Some(ticket) = head {
+        let queue = core.paste_queue.0.lock().map_err(|_| AppError::Internal("顺序队列不可用。".into()))?;
+        if queue.revisions.front() != Some(&ticket) {
+            return Err(AppError::Validation("顺序队列已变更，本次未粘贴。".into()));
+        }
+    }
+    destination.validate_target().map_err(AppError::Validation)?;
+    prepare_saved_clipboard_payload(core, &text, &kind, html.as_deref(), rich, Some(&destination)).await?;
+    perform_paste_action(
+        core, &core.db, id, core.settings.delete_after_paste.load(Ordering::Acquire),
+        Some(&text), &kind, html.as_deref(), sequential.then_some(false), Some(&destination),
+    ).await?;
+    if let Some(expected) = head {
+        pop_shortcut(core, expected);
+        core.host.publish(crate::Event::QueueItemPasted(id));
+    }
+    Ok(())
+}
+
+#[cfg(windows)]
+fn pop_shortcut(core: &crate::Core, expected: (i64, u64, u64)) {
+    if let Ok(mut queue) = core.paste_queue.0.lock() {
+        if queue.items.front() == Some(&expected.0) && queue.revisions.front() == Some(&expected) {
+            queue.items.pop_front();
+            queue.revisions.pop_front();
+        }
+    }
+}
+
 pub(crate) fn resolve_entry_paste(
     state: &DbState, session: &SessionHistory, id: i64,
 ) -> AppResult<Option<(String, String, Option<String>)>> {

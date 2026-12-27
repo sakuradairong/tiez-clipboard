@@ -60,6 +60,13 @@ pub enum UiMsg {
 
 pub enum WinEvent {
     HotkeyToggle,
+    HotkeySearch,
+    HotkeyConflict(String),
+    HotkeyPaste {
+        action: win32::hotkeys::Action,
+        target: tiez_core::infrastructure::windows_api::window_tracker::PasteTarget,
+        sequence: u32,
+    },
     MousePress { epoch: u32, press: win32::outside::Press },
     MouseUnavailable { epoch: u32 },
     HotkeyReady { label: String, ok: bool },
@@ -234,7 +241,8 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
     } else {
         win32::resolve_hotkey(hotkey_arg.as_deref(), hotkey_setting.as_deref())
     };
-    let _hotkey_runtime = win32::spawn_integration(combo, fallback, ui_tx.clone());
+    let bindings = win32::hotkeys::startup(&settings, combo, smoke);
+    let _hotkey_runtime = win32::spawn_integration(bindings, fallback, hotkey_arg.is_some() || smoke, ui_tx.clone());
 
     let (_desktop_runtime, desktop_state) = desktop::start(
         &instance, ui_tx.clone(), &settings, explicit_data_dir,

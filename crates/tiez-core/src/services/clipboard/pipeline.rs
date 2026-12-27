@@ -665,16 +665,27 @@ impl PipelineStage for DistributionStage {
 
         // Sequential Queue updates
         if settings.sequential_mode.load(Ordering::Relaxed) {
+            let revision = crate::services::paste_queue::revision(entry);
             let queue_state = &ctx.core.paste_queue;
             let mut queue = queue_state.0.lock().unwrap();
             if queue.last_action_was_paste && ctx.timestamp as u64 >= queue.last_paste_timestamp_ms {
                 queue.items.clear();
+                queue.revisions.clear();
                 queue.last_action_was_paste = false;
                 queue.last_pasted_content = None;
                 queue.last_pasted_fingerprint = None;
                 queue.last_paste_timestamp_ms = 0;
             }
-            queue.items.push_back(entry.id);
+            if settings.sequential_mode.load(Ordering::Acquire) && !ctx.privacy_pending {
+                queue.items.push_back(entry.id);
+                let ticket = queue.next_ticket;
+                queue.next_ticket = ticket.wrapping_add(1);
+                queue.revisions.push_back((entry.id, revision, ticket));
+                if queue.items.len() > 4096 {
+                    queue.items.pop_front();
+                    queue.revisions.pop_front();
+                }
+            }
         }
 
         // Sound

@@ -6,6 +6,9 @@
 //! Home mirrors the original order and explicitly explains missing features. Navigation never
 //! moves or activates another HWND; writes retain the existing ops bridge.
 
+mod forms;
+pub(crate) use forms::Command;
+use forms::note;
 use std::collections::HashMap;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 
@@ -206,7 +209,8 @@ pub struct SettingsModel {
     writes_enabled: Arc<AtomicBool>,
     ops_tx: std::sync::mpsc::Sender<OpRequest>,
     data_dir: String,
-    hotkey_label: String,
+    pub(crate) hotkey_label: String,
+    form: forms::Draft,
     /// Mirror of the persisted settings (reconciled by `OpReply::Settings`).
     vals: HashMap<String, String>,
     focus_handle: gpui::FocusHandle,
@@ -226,7 +230,8 @@ pub struct SettingsModel {
 
 impl SettingsModel {
     pub(crate) fn input_is_composing(&self, window: &Window, cx: &gpui::App) -> bool {
-        [&self.accent_input, &self.preset_input, &self.backup_input].into_iter().any(|input| {
+        [&self.accent_input, &self.preset_input, &self.backup_input].into_iter()
+            .chain(self.form.fields.values()).any(|input| {
             let input = input.read(cx);
             input.focus_handle(cx).is_focused(window) && input.is_composing()
         })
@@ -251,6 +256,7 @@ impl SettingsModel {
             data_dir: config.data_dir,
             hotkey_label: config.hotkey_label,
             vals: HashMap::new(),
+            form: forms::Draft::default(),
             focus_handle: cx.focus_handle(),
             section: None,
             accent_input,
@@ -493,6 +499,12 @@ impl SettingsModel {
 
     pub fn on_op_reply(&mut self, reply: &OpReply, cx: &mut Context<Self>) {
         match reply {
+            OpReply::Configured { result } => {
+                self.form.busy = false;
+                self.hint = Some(match result { Ok(message) | Err(message) => message.clone() });
+                let _ = self.ops_tx.send(OpRequest::GetSettings);
+                cx.notify();
+            }
             OpReply::PreferencesReset { error } => {
                 self.reset_pending = false;
                 self.hint = Some(match error { Some(e) => format!("部分设置可能已恢复，未全部完成：{e}"), None => "已恢复本机常规、剪贴板与界面初始设置。历史、凭据、连接配置及外观预设均保留。".into() });
@@ -544,7 +556,13 @@ impl SettingsModel {
     pub fn go_back(&mut self, cx: &mut Context<Self>) -> bool {
         if self.confirm_reset { self.confirm_reset = false; cx.notify(); return true; }
         if self.restore_candidate.take().is_some() { cx.notify(); return true; }
-        if self.section.take().is_some() { cx.notify(); true } else { false }
+        if self.form.busy { return true; }
+        if self.section.take().is_some() {
+            self.form = forms::Draft::default();
+            self.hint = None;
+            cx.notify();
+            true
+        } else { false }
     }
 
 }
@@ -556,7 +574,7 @@ impl Focusable for SettingsModel {
 }
 
 impl Render for SettingsModel {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme_id = self.theme_id();
         let compact = self.val_bool("app.compact_mode");
         let surface_supported = theme::supports_surface_opacity(&theme_id);
@@ -586,7 +604,7 @@ impl Render for SettingsModel {
                     }), cx));
             }
             for (id, title, detail, section) in [
-                ("nav-general", "常规设置", "", Section::General),
+                ("nav-general", "常规设置", "快捷键、桌面与更新", Section::General),
                 ("nav-clipboard", "剪贴板设置", "", Section::Clipboard),
                 ("nav-appearance", "界面设置", "", Section::Appearance),
                 ("nav-mqtt", "验证码同步（MQTT）", "", Section::Mqtt),
@@ -612,6 +630,7 @@ impl Render for SettingsModel {
             if let Some(hint) = &self.hint { root = root.child(div().text_size(px(11.)).child(SharedString::from(hint.clone()))); }
             return root;
         }
+        if self.vals.is_empty() { return root.child(note("正在读取设置…", cx)); }
         if self.section == Some(Section::Appearance) {
         root = root
             .child(section_title("外观"))
@@ -700,7 +719,7 @@ impl Render for SettingsModel {
             );
         }
         if self.section == Some(Section::General) {
-            root = root.child(nav_card("settings-desktop", "桌面与更新", "", cx.listener(|m, _, _, _| {
+            root = root.child(self.hotkeys(window, cx)).child(nav_card("settings-desktop", "桌面与更新", "", cx.listener(|m, _, _, _| {
                 let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenDesktopSettings));
             }), cx));
         }
