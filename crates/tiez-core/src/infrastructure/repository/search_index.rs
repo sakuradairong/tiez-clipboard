@@ -175,7 +175,7 @@ impl Cache {
         for (id, data) in pending {
             let bytes = self.erasure.encode(id, &data.text, &data.app)?;
             remember.execute(params![id, bytes])?;
-            insert.execute(params![id, data.text, data.app])?;
+            insert.execute(params![id, self.erasure.trigrams(&data.text), self.erasure.trigrams(&data.app)])?;
         }
         drop((insert, mark, unmark, forget, excluded, prior, remove, remember));
         let mut cursor = self.cursor;
@@ -198,7 +198,7 @@ impl Cache {
     fn candidates(&self, term: &str, tag_only: bool, serial: u64) -> Result<Option<Candidates>> {
         if !self.ready || !self.hydrated { return Ok(None); }
         let mut hits = Vec::new();
-        let expression = (!tag_only).then(|| match_expression(term)).flatten();
+        let expression = (!tag_only).then(|| match_expression(term, &self.erasure)).flatten();
         if let Some(expr) = &expression {
             let mut query = self.conn.prepare_cached(
                 "SELECT rowid FROM postings WHERE postings MATCH ?1 LIMIT 4097",
@@ -268,6 +268,9 @@ impl Index {
             Err(_) => return Err("数据库锁不可用".into()),
         };
         let Some(version) = tracking::version(&conn)? else {
+            // Invalidate outstanding snapshots *before* clearing the dirty
+            // set. Lookups can be waiting for this very connection.
+            self.serial.fetch_add(1, Ordering::Release);
             tracking::reset(&conn)?;
             drop(conn);
             self.forget(&mut slot)?;
@@ -463,7 +466,7 @@ pub(super) fn prunable_count(conn: &Connection) -> Option<i32> {
 
 /// SQLite LIKE uses '%' and '_' as wildcards. Only trigrams guaranteed to
 /// appear in a true LIKE match enter MATCH. The original LIKE rechecks them.
-fn match_expression(term: &str) -> Option<String> {
+fn match_expression(term: &str, key: &erasure::Erasure) -> Option<String> {
     if term.contains('\0') { return None; }
     let chars: Vec<_> = term.split(['%', '_']).max_by_key(|part| part.chars().count())?.chars().collect();
     if chars.len() < 3 { return None; }
@@ -472,8 +475,8 @@ fn match_expression(term: &str) -> Option<String> {
     let mut grams = Vec::new();
     for offset in offsets {
         let gram: String = chars[offset..offset + 3].iter().collect();
-        let escaped = format!("\"{}\"", gram.replace('"', "\"\""));
-        if !grams.contains(&escaped) { grams.push(escaped); }
+        let token = key.trigrams(&gram);
+        if !grams.contains(&token) { grams.push(token); }
     }
     Some(grams.join(" AND "))
 }

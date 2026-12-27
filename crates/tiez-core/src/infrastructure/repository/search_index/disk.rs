@@ -11,10 +11,12 @@ use super::{erasure::Erasure, Cache, Privacy, Result};
 
 pub(crate) const DIRECTORY: &str = "search-cache";
 const FILE: &str = "history.fts5";
-const FORMAT: i64 = 4;
+const FORMAT: i64 = 5;
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
+// The trigram window is formed before SQLite sees it. Each keyed gram is
+// exactly one ASCII token, including grams made from punctuation or spaces.
 const FTS: &str = "CREATE VIRTUAL TABLE postings USING fts5(
-    content, source_app, tokenize='trigram', detail=none, content='erase_source', content_rowid='id'
+    content, source_app, tokenize='ascii', detail=none, content='erase_source', content_rowid='id'
 )";
 const META: &str = "CREATE TABLE stamp(
     singleton INTEGER PRIMARY KEY CHECK(singleton=1), format INTEGER NOT NULL,

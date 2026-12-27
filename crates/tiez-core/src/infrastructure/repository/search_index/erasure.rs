@@ -6,10 +6,10 @@ use crate::infrastructure::encryption;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use ring::{
     aead::{self, Aad, LessSafeKey, Nonce, UnboundKey},
-    rand::{SecureRandom, SystemRandom},
+    hmac, rand::{SecureRandom, SystemRandom},
 };
 
-const PREFIX: &str = "tiez-search-erasure-v2:";
+const PREFIX: &str = "tiez-search-erasure-v3:";
 const ERROR: &str = "无法确认索引删除材料";
 const KEY_BYTES: usize = 32;
 const NONCE_BYTES: usize = 12;
@@ -17,13 +17,14 @@ pub(super) const MAX_RECORD: usize = 32768 + 8192 + 1 + NONCE_BYTES + 16;
 
 pub(super) struct Erasure {
     cipher: LessSafeKey,
+    terms: hmac::Key,
     rng: SystemRandom,
     sealed: String,
 }
 
 impl Erasure {
     pub fn create() -> Result<Self> {
-        let mut secret = [0u8; KEY_BYTES];
+        let mut secret = [0u8; 2 * KEY_BYTES];
         SystemRandom::new().fill(&mut secret).map_err(|_| ERROR)?;
         let protected = encryption::encrypt_value(&format!("{PREFIX}{}", STANDARD.encode(secret)))
             .filter(|s| s.starts_with(encryption::ENCRYPT_PREFIX)).ok_or(ERROR)?;
@@ -43,8 +44,34 @@ impl Erasure {
     }
 
     fn from_key(secret: &[u8], sealed: String) -> Result<Self> {
-        let key = UnboundKey::new(&aead::AES_256_GCM, secret).map_err(|_| ERROR)?;
-        Ok(Self { cipher: LessSafeKey::new(key), rng: SystemRandom::new(), sealed })
+        if secret.len() != KEY_BYTES * 2 { return Err(ERROR.into()); }
+        let (data, terms) = secret.split_at(KEY_BYTES);
+        let key = UnboundKey::new(&aead::AES_256_GCM, data).map_err(|_| ERROR)?;
+        Ok(Self {
+            cipher: LessSafeKey::new(key), terms: hmac::Key::new(hmac::HMAC_SHA256, terms),
+            rng: SystemRandom::new(), sealed,
+        })
+    }
+
+    /// Do not write readable trigrams, even during a crash between the main
+    /// commit and garbage collection. Match SQLite LIKE's ASCII-only case
+    /// folding. A collision can only add a candidate: SQL checks every hit.
+    pub fn trigrams(&self, text: &str) -> String {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut output = String::with_capacity(text.len().saturating_sub(2) * 25);
+        let mut window = [0u8; 12];
+        for (n, ch) in text.chars().enumerate() {
+            window.copy_within(4.., 0);
+            window[8..].copy_from_slice(&(ch.to_ascii_lowercase() as u32).to_le_bytes());
+            if n < 2 { continue; }
+            if n > 2 { output.push(' '); }
+            let tag = hmac::sign(&self.terms, &window);
+            for byte in &tag.as_ref()[..12] {
+                output.push(HEX[usize::from(byte >> 4)] as char);
+                output.push(HEX[usize::from(byte & 15)] as char);
+            }
+        }
+        output
     }
 
     pub fn proof(&self, context: &str) -> Result<String> {
@@ -71,8 +98,8 @@ impl Erasure {
                 let mut bytes = input.to_vec();
                 let (text, app) = cipher.decode(id, &mut bytes).map_err(Error::UserFunctionError)?;
                 match ctx.get::<i64>(2)? {
-                    0 => Ok(text.to_owned()),
-                    1 => Ok(app.to_owned()),
+                    0 => Ok(cipher.trigrams(text)),
+                    1 => Ok(cipher.trigrams(app)),
                     _ => Err(Error::InvalidQuery),
                 }
             },
