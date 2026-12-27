@@ -21,6 +21,7 @@ http-body = "1"
 gpui = "0.3"
 gpui_platform = "0.3"
 gpui-component = "1"
+html5ever = "=0.27.0"
 raw-window-handle = "0.6"
 image = { version = "0.25", default-features = false, features = ["png", "jpeg", "bmp", "gif", "webp"] }
 smol = "2"

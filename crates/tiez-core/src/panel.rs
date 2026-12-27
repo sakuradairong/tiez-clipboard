@@ -67,12 +67,24 @@ impl Core {
     }
 
     pub fn preview_content(&self, id: i64) -> AppResult<String> {
+        self.preview_parts(id, false).map(|(text, _)| text)
+    }
+
+    /// The worker can derive a native layout from this same public
+    /// snapshot. Never pass private format markers, bitmaps or paths
+    /// from rich fallbacks to the layout parser.
+    pub fn preview_parts(&self, id: i64, layout: bool) -> AppResult<(String, Option<String>)> {
         let mut entry = self.public_snapshot(id)?.entry;
+        let mut markup = None;
         if entry.content_type == "rich_text" {
             let plain = crate::services::clipboard::derive_rich_text_content(&entry.content, entry.html_content.as_deref());
             if !plain.trim().is_empty() { entry.content = plain; }
+            if layout && entry.content.len() <= 32 * 1024 {
+                markup = entry.html_content.as_deref().filter(|s| s.len() <= 128 * 1024)
+                    .and_then(crate::services::clipboard::strip_sync_rich_markers);
+            }
         }
-        Ok(entry.content)
+        Ok((entry.content, markup))
     }
 
     fn persistent_snapshot(&self, conn: &rusqlite::Connection, id: i64) -> AppResult<(ClipboardEntry, crate::infrastructure::repository::tag_repo::TagRevision)> {

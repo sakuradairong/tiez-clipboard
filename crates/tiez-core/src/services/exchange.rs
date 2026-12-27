@@ -433,7 +433,7 @@ const PREFS: &[&str] = &[
     "app.custom_background_opacity", "app.move_to_top_after_paste", "app.paste_method",
     "app.emoji_panel_enabled", "app.tag_manager_enabled", "app.show_scroll_top_button", "app.show_search_box",
     "app.show_source_app_icon", "app.show_app_border", "app.gpui_list_arrows", "app.pinned_collapsed",
-    "app.sound_enabled", "app.sound_paste_enabled", "app.sound_volume",
+    "app.sound_enabled", "app.sound_paste_enabled", "app.sound_volume", "app.rich_text_snapshot_preview",
 ];
 
 fn preference(key: &str, value: &str) -> AppResult<()> {

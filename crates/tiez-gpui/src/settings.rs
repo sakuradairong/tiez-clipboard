@@ -168,13 +168,14 @@ fn parse_hex_color(text: &str) -> Option<u32> {
 }
 
 /// Settings the GPUI host exposes. Tuples: (setting key, human label).
-const TOGGLES_GENERAL: [(&str, &str); 7] = [
+const TOGGLES_GENERAL: [(&str, &str); 8] = [
     ("app.persistent", "保存剪贴板历史"),
     ("app.deduplicate", "剪贴板去重"),
     ("app.delete_after_paste", "粘贴后提示确认并手动删除"),
     ("app.move_to_top_after_paste", "粘贴后移动到顶部"),
     ("app.capture_files", "捕获文件"),
     ("app.capture_rich_text", "捕获富文本"),
+    ("app.rich_text_snapshot_preview", "悬停预览富文本表格与段落排版"),
     ("app.silent_start", "静默启动"),
 ];
 
@@ -199,12 +200,13 @@ enum Section { General, Clipboard, Appearance, Mqtt, Ai, DefaultApps, Data, Adva
 
 /// Defaults are taken from database::seed_defaults. Only settings actively
 /// owned by this host are reset; connection details and user assets survive.
-pub const INITIAL_PREFERENCES: [(&str, &str); 9] = [
+pub const INITIAL_PREFERENCES: [(&str, &str); 10] = [
     ("app.persistent", "false"), ("app.deduplicate", "true"),
     ("app.delete_after_paste", "false"), ("app.move_to_top_after_paste", "true"),
     ("app.capture_files", "false"), ("app.capture_rich_text", "false"),
     ("app.silent_start", "true"),
     ("app.edge_docking", "false"), ("app.gpui_parked_digits", "false"),
+    ("app.rich_text_snapshot_preview", "true"),
 ];
 
 pub fn initial_appearance() -> HashMap<String, String> {
@@ -769,7 +771,8 @@ impl Render for SettingsModel {
             }), cx));
         }
         if self.section == Some(Section::Clipboard) {
-            root = root.child(self.clipboard_options(window, cx));
+            root = root.child(note("在界面设置开启悬停预览后，富文本可显示原生表格、标题和列表。不会加载网页或链接图片。", cx))
+                .child(self.clipboard_options(window, cx));
         }
         if self.section == Some(Section::Mqtt) {
             root = root.child(self.mqtt_settings(window, cx));

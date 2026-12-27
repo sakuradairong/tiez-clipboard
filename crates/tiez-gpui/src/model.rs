@@ -602,6 +602,7 @@ impl PanelModel {
                 cx.notify();
             }
             E::SettingsChanged { appearance } => {
+                self.hover_preview_ended(cx);
                 if appearance {
                     self.counters.settings_appearance += 1;
                     // Event carries no value: read settings, apply if changed.

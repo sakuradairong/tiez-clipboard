@@ -28,7 +28,7 @@ pub enum OpRequest {
     },
     Search { term: String, limit: i32, tag_only: bool, epoch: u64 },
     TagItems { tag: String, epoch: u64 },
-    Content { id: i64 },
+    Content { id: i64, ticket: u64, rich: bool },
     CopyEntry { id: i64, epoch: u32 },
     Assistant(crate::assistant::Job),
     CheckModel(crate::assistant::Profile, std::sync::Arc<std::sync::atomic::AtomicBool>),
@@ -102,7 +102,7 @@ pub enum OpReply {
         incomplete: bool,
     },
     TagItemsDone { tag: String, entries: Vec<ClipboardEntry>, epoch: u64, error: Option<String> },
-    ContentDone { id: i64, text: String, error: Option<String> },
+    ContentDone { id: i64, ticket: u64, result: Result<std::sync::Arc<crate::preview::Content>, String> },
     Copied { epoch: u32, result: Result<(), String> },
     Assistant(crate::assistant::Response),
     Mqtt { generation: u64, text: String, notify: bool },
@@ -367,9 +367,9 @@ fn handle(
                 Err(e) => OpReply::TagItemsDone { tag, entries: Vec::new(), epoch, error: Some(e.to_string()) },
             }
         }
-        OpRequest::Content { id } => match core.preview_content(id) {
-            Ok(text) => OpReply::ContentDone { id, text, error: None },
-            Err(e) => OpReply::ContentDone { id, text: String::new(), error: Some(e.to_string()) },
+        OpRequest::Content { id, ticket, rich } => OpReply::ContentDone {
+            id, ticket,
+            result: crate::preview::Content::read(core, id, rich).map_err(|e| e.to_string()),
         },
         OpRequest::CopyEntry { id, epoch } => OpReply::Copied {
             epoch, result: runtime.block_on(core.copy_public_entry(id))

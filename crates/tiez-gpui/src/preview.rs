@@ -5,8 +5,8 @@
 //! hover an entry for ~1s → popup near the panel; leave → hide immediately.
 //! Differences (recorded in the stage-3B report): positioned relative to the
 //! panel rectangle instead of the cursor, fixed 360×280 size (the old window
-//! resizes by content), and rich-text entries render their plain text with an
-//! HTML note instead of a live HTML render.
+//! resizes by content). Rich text can use inert native blocks derived from
+//! the public text. No browser or external resource loader is involved.
 //!
 //! Data flow: the panel forwards op replies here; full text arrives via
 //! `OpRequest::Content`. The window is opened lazily
@@ -23,6 +23,8 @@ use tiez_core::domain::models::ClipboardEntry;
 use crate::ops::{OpReply, OpRequest};
 use crate::ui;
 use crate::win32;
+mod content;
+pub use content::Content;
 
 const PREVIEW_W: i32 = 360;
 const PREVIEW_H: i32 = 280;
@@ -32,7 +34,8 @@ pub struct PreviewModel {
     panel_hwnd: usize,
     hwnd: usize,
     entry: Option<ClipboardEntry>,
-    text: String,
+    ticket: u64,
+    content: Option<Result<Arc<Content>, String>>,
     loading: bool,
     image: Option<Arc<gpui::RenderImage>>,
     decoding: bool,
@@ -67,7 +70,8 @@ impl PreviewModel {
             panel_hwnd,
             hwnd,
             entry: None,
-            text: String::new(),
+            ticket: 0,
+            content: None,
             loading: false,
             image: None,
             decoding: false,
@@ -82,7 +86,7 @@ impl PreviewModel {
     /// custom background (cloned Arc) when the current theme supports one.
     pub fn show_entry(
         &mut self,
-        entry: ClipboardEntry,
+        mut entry: ClipboardEntry,
         bg: Option<Arc<gpui::RenderImage>>,
         bg_opacity: f32,
         window: &mut Window,
@@ -90,18 +94,26 @@ impl PreviewModel {
     ) {
         self.bg_image = bg;
         self.bg_opacity = bg_opacity;
-        let same = self.entry.as_ref().is_some_and(|e| e.id == entry.id && e.content == entry.content && e.source_app == entry.source_app);
+        // Only the worker needs the markup, and it must read a fresh public
+        // snapshot before preparing a preview. Keep the popup model small.
+        entry.html_content = None;
+        let same = self.entry.as_ref() == Some(&entry);
         if !same {
             let is_image = entry.content_type == "image";
+            let rich = entry.content_type == "rich_text";
             let id = entry.id;
             self.entry = Some(entry);
-            self.text.clear();
+            self.ticket = self.ticket.wrapping_add(1);
+            self.content = None;
             if let Some(image) = self.image.take() { cx.drop_image(image, None); }
             self.loading = !is_image;
             if is_image {
                 self.decode_image(cx);
             } else {
-                let _ = self.ops_tx.send(OpRequest::Content { id });
+                if self.ops_tx.send(OpRequest::Content { id, ticket: self.ticket, rich }).is_err() {
+                    self.loading = false;
+                    self.content = Some(Err("预览服务不可用。".into()));
+                }
             }
         }
         self.place_and_show(window, cx);
@@ -114,7 +126,8 @@ impl PreviewModel {
         }
         self.visible = false;
         self.entry = None;
-        self.text.clear();
+        self.content = None;
+        self.ticket = self.ticket.wrapping_add(1);
         if let Some(image) = self.image.take() { cx.drop_image(image, None); }
         self.loading = false;
         if self.hwnd != 0 {
@@ -192,14 +205,10 @@ impl PreviewModel {
 
     pub fn on_op_reply(&mut self, reply: &OpReply, cx: &mut Context<Self>) {
         match reply {
-            OpReply::ContentDone { id, text, error } => {
+            OpReply::ContentDone { id, ticket, result } => {
                 let current = self.entry.as_ref().map(|e| e.id);
-                if current == Some(*id) {
-                    self.text = if let Some(e) = error {
-                        format!("读取全文失败: {e}")
-                    } else {
-                        text.clone()
-                    };
+                if current == Some(*id) && self.ticket == *ticket {
+                    self.content = Some(result.clone());
                     self.loading = false;
                     cx.notify();
                 }
@@ -294,19 +303,20 @@ impl Render for PreviewModel {
                     .text_size(px(12.))
                     .line_height(relative(1.4))
                     .text_color(fg)
-                    .child(SharedString::from(if self.text.is_empty() {
-                        entry.preview.clone()
-                    } else {
-                        self.text.clone()
-                    })),
+                    .child(match &self.content {
+                        Some(Ok(content)) => content.view(cx),
+                        Some(Err(error)) => div().child(SharedString::from(error.clone())).into_any_element(),
+                        None => div().into_any_element(),
+                    }),
             );
         }
-        if entry.content_type == "rich_text" {
+        if let (true, Some(Ok(content))) = (entry.content_type == "rich_text", &self.content) {
             body = body.child(
                 div()
                     .text_size(px(10.))
                     .text_color(accent)
-                    .child("富文本：粘贴时保留 HTML 格式（预览为纯文本）"),
+                    .child(if content.formatted() { "富文本排版预览 · 仅显示开头的内容" }
+                        else { "纯文本预览 · 粘贴时保留原格式" }),
             );
         }
 
