@@ -816,6 +816,7 @@ impl Render for SettingsModel {
         }
         if self.section == Some(Section::About) {
             root = root.child(section_title("关于 TieZ"))
+                .child(self.update_settings(window, cx))
                 .child(div().text_size(px(13.)).child(SharedString::from(format!("TieZ GPUI v{}", env!("CARGO_PKG_VERSION")))))
                 .child(div().text_size(px(12.)).line_height(relative(1.7)).child(SharedString::from(format!(
                     "呼出面板：{}\n↑ ↓ 选择 · Enter 粘贴\nShift+Enter 纯文本粘贴\nAlt+P 置顶 · Alt+G 标签\nAlt+D 使用默认程序打开 · Alt+X 删除\nAlt+↑ ↓ 调整置顶顺序\nAlt+S 设置 · Esc 返回\nCtrl+Shift+Del 清空历史", self.hotkey_label))))

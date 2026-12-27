@@ -256,7 +256,7 @@ pub(crate) fn remove_identical(root: &Path, path: &Path, expected: u128) -> io::
 }
 
 #[cfg(windows)]
-fn mark_deletion(file: &File) -> io::Result<()> {
+pub(crate) fn mark_deletion(file: &File) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{
         FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,

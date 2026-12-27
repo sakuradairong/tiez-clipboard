@@ -1990,6 +1990,7 @@ impl PanelModel {
             cx.notify(); return;
         }
         if self.desktop.open {
+            self.desktop.dismiss_confirmation();
             self.desktop.open = false;
             cx.notify();
             return;
@@ -2773,6 +2774,7 @@ impl PanelModel {
     }
 
     pub fn hide_panel(&mut self, cx: &mut Context<Self>) {
+        self.desktop.dismiss_confirmation();
         self.invalidate_list_actions();
         if !self.desktop.can_hide_panel() && !self.desktop.quitting {
             self.status_hint = Some("托盘和全局热键均不可用，面板将保持可见；可从桌面设置退出".into());

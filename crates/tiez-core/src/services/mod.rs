@@ -8,6 +8,8 @@ pub mod exchange;
 pub mod entries;
 pub mod history;
 pub mod image_analysis;
+#[cfg(windows)]
+pub mod installer;
 pub mod local_image_resource;
 pub mod paste_queue;
 pub mod sensitive_align;

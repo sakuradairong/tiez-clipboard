@@ -11,6 +11,7 @@ pub(crate) enum Command {
     OpenFolder { exchange: bool },
     Ai(crate::assistant::Change),
     Mqtt(crate::mqtt::Command),
+    Updates(crate::desktop::updater::Change),
 }
 
 // Configuration drafts may contain credentials. Don't derive Debug here.
@@ -26,6 +27,7 @@ impl Command {
             Self::Hotkeys(draft) => crate::win32::hotkeys::save(core, draft),
             Self::Ai(change) => crate::assistant::save(core, change),
             Self::Mqtt(action) => crate::mqtt::configure(core, action),
+            Self::Updates(change) => crate::desktop::updater::configure(core, change),
             Self::Exchange(action, name, cursor) => tiez_core::services::exchange::execute(core, action, name, cursor),
             Self::OpenFolder { exchange } => {
                 tiez_core::services::exchange::open_folder(core, exchange, crate::win32::open_default)?;
@@ -55,6 +57,7 @@ pub(super) struct Draft {
     pub mqtt_clear: bool,
     pub mqtt_apply: bool,
     pub mqtt_notify: Option<bool>,
+    pub automatic_check: Option<bool>,
     pub busy: bool,
 }
 
@@ -109,6 +112,35 @@ impl SettingsModel {
         self.form.fields.get(key).map(|f| f.read(cx).value().to_string())
             .or_else(|| self.form.areas.get(key).map(|f| f.read(cx).value().to_string()))
             .unwrap_or_default()
+    }
+
+    pub(super) fn update_settings(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
+        use crate::desktop::updater::{Change, AUTO, ENABLED, ENDPOINT, RELEASES};
+        let automatic = self.form.automatic_check.unwrap_or_else(|| self.val_bool(AUTO));
+        let enabled = self.val_bool(ENABLED);
+        v_flex().w_full().flex_none().gap_2()
+            .child(section_title("GPUI 版本更新"))
+            .child(note(crate::desktop::updater::policy_hint(), cx))
+            .child(note("仅填写维护者提供的 GPUI 专用 HTTPS 地址，不含凭据、查询参数或片段。不要使用旧版 Tauri 更新源。", cx))
+            .child(self.field(ENDPOINT, "版本清单地址", self.val(ENDPOINT), false, window, cx))
+            .child(self.field(RELEASES, "发布页地址", self.val(RELEASES), false, window, cx))
+            .child(nav_card("updates-startup", if automatic { "启动检查 ✓" } else { "启动检查已关闭" },
+                "点击切换，保存后生效。仅检查一次，不自动下载或打开面板。", cx.listener(move |m, _, _, cx| {
+                    if !m.form.busy { m.form.automatic_check = Some(!automatic); cx.notify(); }
+                }), cx))
+            .child(nav_card("updates-save", "保存地址并启用检查", "", cx.listener(move |m, _, _, cx| {
+                let change = Change::Save { endpoint: m.value(ENDPOINT, cx), releases: m.value(RELEASES, cx), automatic };
+                m.submit(Command::Updates(change), cx);
+            }), cx))
+            .when(enabled, |group| group.child(nav_card("updates-disable", "关闭更新检查", "保留地址，放弃未安装的更新。",
+                cx.listener(|m, _, _, cx| {
+                    m.form.automatic_check = Some(false);
+                    m.submit(Command::Updates(Change::Disable), cx);
+                }), cx)))
+            .when_some(self.hint.clone(), |group, hint| group.child(note(hint, cx)))
+            .child(nav_card("updates-open", "桌面与更新", "查看检查结果和下载进度。", cx.listener(|m, _, _, _| {
+                let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenDesktopSettings));
+            }), cx)).into_any_element()
     }
 
     pub(super) fn hotkeys(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {

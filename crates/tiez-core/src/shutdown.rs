@@ -40,6 +40,16 @@ impl crate::Core {
     /// checks SQLite's transaction state and attempts a nonblocking WAL checkpoint.
     /// Success is not a guarantee about separately spawned host services.
     pub fn flush_pending_writes(&self, timeout: Duration) -> Result<(), String> {
+        self.drain_writes(timeout, false)
+    }
+
+    /// An installer must not proceed if an outside reader or a checkpoint
+    /// error prevented a confirmed WAL flush. Ordinary exit retains WAL safety.
+    pub fn flush_for_update(&self, timeout: Duration) -> Result<(), String> {
+        self.drain_writes(timeout, true)
+    }
+
+    fn drain_writes(&self, timeout: Duration, require_checkpoint: bool) -> Result<(), String> {
         self.shutdown.closing.store(true, Ordering::SeqCst);
         let deadline = Instant::now() + timeout;
         while self.shutdown.active.load(Ordering::SeqCst) != 0
@@ -67,6 +77,9 @@ impl crate::Core {
                     drop(conn);
                     if self.db.repo.index.close(&self.db, checkpointed).is_err() {
                         return Err("搜索缓存未能安全关闭，请稍后重试".into());
+                    }
+                    if require_checkpoint && !checkpointed {
+                        return Err("无法确认主数据库已完成检查点，已取消安装。".into());
                     }
                     if Instant::now() >= deadline { return Err("等待数据库写入收尾超时".into()); }
                     return Ok(());

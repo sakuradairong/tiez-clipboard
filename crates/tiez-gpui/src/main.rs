@@ -246,7 +246,7 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
     let _hotkey_runtime = win32::spawn_integration(bindings, fallback, hotkey_arg.is_some() || smoke, ui_tx.clone());
 
     let (_desktop_runtime, desktop_state) = desktop::start(
-        &instance, ui_tx.clone(), &settings, explicit_data_dir,
+        &instance, ui_tx.clone(), &settings, explicit_data_dir, runtime, !smoke,
     );
     let start_hidden = !smoke && desktop_state.can_start_hidden()
         && (minimized || desktop::Preferences::from_settings(&settings).silent);

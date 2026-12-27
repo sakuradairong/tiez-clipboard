@@ -18,7 +18,7 @@ use crate::UiMsg;
 #[derive(Debug, Clone)]
 pub enum OpRequest {
     /// FIFO shutdown barrier: complete queued operations before exiting.
-    Shutdown { attempt: u64, deadline: std::time::Instant },
+    Shutdown { attempt: u64, deadline: std::time::Instant, install: Option<crate::desktop::updater::UpdateConfig> },
     CancelShutdown { attempt: u64 },
     /// Paged history load. `offset` counts persistent DB rows only.
     /// `epoch` lets the model drop replies that predate a newer request.
@@ -276,10 +276,14 @@ fn handle(
             };
             OpReply::BackupDone { action, result }
         }
-        OpRequest::Shutdown { attempt, deadline } => {
+        OpRequest::Shutdown { attempt, deadline, install } => {
             let remaining = deadline.saturating_duration_since(std::time::Instant::now());
             let error = if !crate::extensions::shutdown::is_current(attempt) || remaining.is_zero() {
                 Some("退出已取消或等待时间已用完，未启动 Core 写入屏障".into())
+            } else if install.as_ref().is_some_and(|config| !config.current_for_install(core)) {
+                Some("更新设置已更改或安装授权不可用，请重新检查。".into())
+            } else if install.is_some() {
+                core.flush_for_update(deadline.saturating_duration_since(std::time::Instant::now())).err()
             } else {
                 core.flush_pending_writes(remaining).err()
             };
