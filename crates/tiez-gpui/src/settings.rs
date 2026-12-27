@@ -588,6 +588,7 @@ impl SettingsModel {
         if self.confirm_reset { self.confirm_reset = false; cx.notify(); return true; }
         if self.restore_candidate.take().is_some() { cx.notify(); return true; }
         if self.form.import.take().is_some() { cx.notify(); return true; }
+        if self.form.location.take().is_some() { cx.notify(); return true; }
         if self.form.busy { return true; }
         if self.section.take().is_some() {
             self.form = forms::Draft::default();

@@ -102,7 +102,7 @@ impl SettingsModel {
             let warning = match action {
                 Action::ImportTheme => "将应用原版外观配置（AppearanceProfile），保留本机背景文件与原生材质开关。不得包含背景路径、CSS 或脚本。",
                 Action::ImportHistory => "将添加为普通历史，启用云同步时记录也会参与同步。不会替换同类重复条目。",
-                _ => "将覆盖文件中指定的界面和操作偏好，其余配置保持不变。",
+                _ => "将更新文件中指定的界面、声音和粘贴偏好。保留热键、遮罩、账户、网络、隐私和原生材质开关。",
             };
             group = group.child(note(format!("准备从 exchange/{name} 导入。{warning}"), cx))
                 .child(nav_card("cancel-import", "取消", "", cx.listener(|m, _, _, cx| {
@@ -204,6 +204,17 @@ impl SettingsModel {
             .child(nav_card("clean-process", "添加独立清洗策略", "", cx.listener(|m, _, w, cx| m.add_policy(false, w, cx)), cx))
             .child(self.area(POLICIES, "应用策略列表（JSON）", if policies.trim().is_empty() { "[]".into() } else { policies }, 162., window, cx))
             .child(self.save_field(POLICIES, "保存应用策略", cx))
+            .child(section_title("按来源预览"))
+            .child(note("使用上方样本，按应用策略顺序清洗，再应用全局规则。名称和路径仅用于本机匹配，不会打开文件。", cx))
+            .child(self.field("preview-app", "模拟的来源应用，如 editor.exe", String::new(), false, window, cx))
+            .child(self.field("preview-path", "模拟的应用路径（可空）", String::new(), false, window, cx))
+            .child(nav_card("preview-source", "预览此来源的清洗结果", "不会修改已保存的规则。", cx.listener(|m, _, _, cx| {
+                m.submit(Command::PreviewSource {
+                    global: m.value(RULES, cx), policies: m.value(POLICIES, cx),
+                    app: m.value("preview-app", cx), path: m.value("preview-path", cx),
+                    sample: m.value("sample", cx),
+                }, cx);
+            }), cx))
             .when_some(self.hint.clone(), |root, hint| root.child(note(hint, cx)))
             .into_any_element()
     }

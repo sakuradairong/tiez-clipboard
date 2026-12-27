@@ -14,7 +14,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use utils::*;
 pub(super) use utils::truncate_entry_for_ui;
 
-pub use utils::{is_animated_webp_payload, validate_rules, AppCleanupPolicy};
+pub use utils::{is_animated_webp_payload, preview_for_source, validate_rules, AppCleanupPolicy};
 
 const SNIPPING_TOOL_SETTLE_DELAY_MS: u64 = 1200;
 const RICH_TEXT_RETRY_DELAYS_MS: [u64; 7] = [0, 40, 80, 140, 220, 360, 560];

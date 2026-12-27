@@ -2031,6 +2031,44 @@ pub fn validate_rules(raw: &str, sample: Option<&str>) -> crate::error::AppResul
         if output.chars().nth(512).is_some() { "…" } else { "" }))
 }
 
+/// Only the user-entered draft is used here. Match the capture stage's order
+/// and normalization, without reading files, the clipboard or any saved rows.
+pub fn preview_for_source(
+    global: &str, policies: &str, app: &str, path: &str, sample: &str,
+) -> crate::error::AppResult<String> {
+    use crate::error::AppError;
+    if sample.len() > 8192 || [app, path].iter().any(|s| s.len() > 1024 || s.chars().any(char::is_control)) {
+        return Err(AppError::Validation("样本限 8 KiB，来源名称和路径各限 1 KiB。".into()));
+    }
+    validate_rules(global, None)?;
+    let policies = crate::services::settings::checked_app_policies(policies)?;
+    let kind = detect_content_type(sample);
+    let normalize = |s: &str| s.replace("\r\n", "\n").replace('\r', "\n");
+    let mut text = normalize(sample);
+    let mut matched = 0;
+    let mut apply = |raw: &str| -> crate::error::AppResult<bool> {
+        let rules = parse_cleanup_rules(raw);
+        if rules.is_empty() { return Ok(true); }
+        let output = bounded_cleanup(&text, &rules, 32768)
+            .ok_or_else(|| AppError::Validation("替换结果过大，已停止预览。".into()))?;
+        if output.trim().is_empty() || output == "__IGNORE_CAPTURE__" { return Ok(false); }
+        text = normalize(&output);
+        Ok(true)
+    };
+    for (i, policy) in policies.iter().enumerate() {
+        if !policy.enabled || !app_cleanup_policy_matches(policy, app, Some(path), &kind) { continue; }
+        matched += 1;
+        if policy.action == "ignore" || !apply(&policy.cleanup_rules)? {
+            return Ok(format!("第 {} 条应用策略会忽略此样本。", i + 1));
+        }
+    }
+    if !apply(global)? { return Ok("经过应用策略后，全局规则会忽略此样本。".into()); }
+    let label = match kind.as_str() { "code" => "代码", "url" => "链接", _ => "文本" };
+    let preview: String = text.chars().take(512).collect();
+    Ok(format!("{label}样本 · 命中 {matched} 条应用策略，再应用全局清洗（未保存）\n{preview}{}",
+        if preview.len() == text.len() { "" } else { "…" }))
+}
+
 #[derive(Debug, Clone, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AppCleanupPolicy {

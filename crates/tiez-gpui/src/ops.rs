@@ -236,10 +236,14 @@ fn handle(
                 .map(|()| "AI 结果已发送粘贴按键。".into()).map_err(|e| e.to_string());
             OpReply::PasteDone { result }
         }
-        OpRequest::Configure(command) => OpReply::Configured {
-            result: command.execute(core).map_err(|e| e.to_string()),
-            settings: crate::assistant::ui_settings(core).ok(),
-        },
+        OpRequest::Configure(command) => {
+            use crate::settings::Command;
+            let preview = matches!(command, Command::Preview(..) | Command::PreviewSource { .. });
+            OpReply::Configured {
+                result: command.execute(core).map_err(|e| e.to_string()),
+                settings: if preview { None } else { crate::assistant::ui_settings(core).ok() },
+            }
+        }
         OpRequest::PasteShortcut { action, destination } => {
             use crate::win32::hotkeys::Action;
             let result = runtime.block_on(tiez_core::services::clipboard_ops::paste_shortcut(

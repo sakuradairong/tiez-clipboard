@@ -494,12 +494,20 @@ pub fn set_app_cleanup_policies(
     db_state: &DbState,
     policies: String,
 ) -> AppResult<()> {
+    checked_app_policies(&policies)?;
+    let serialized = policies.clone();
+    save_capture_policy(state, db_state, "app.app_cleanup_policies", &serialized, || {
+        *state.app_cleanup_policies.lock().unwrap() = policies;
+    })
+}
+
+pub(crate) fn checked_app_policies(policies: &str) -> AppResult<Vec<super::clipboard::AppCleanupPolicy>> {
     let invalid = || AppError::Validation("应用策略格式无效或超出限制，已保留原配置。".into());
     if policies.len() > 256 * 1024 { return Err(invalid()); }
     let parsed: Vec<super::clipboard::AppCleanupPolicy> =
-        serde_json::from_str(&policies).map_err(|_| invalid())?;
+        serde_json::from_str(policies).map_err(|_| invalid())?;
     if parsed.len() > 128 { return Err(invalid()); }
-    for policy in parsed {
+    for policy in &parsed {
         if (policy.app_name.trim().is_empty() && policy.app_path.trim().is_empty())
             || !matches!(policy.action.as_str(), "clean" | "ignore")
             || policy.content_types.len() > 16 || policy.content_types.iter().any(|kind| !matches!(
@@ -515,10 +523,7 @@ pub fn set_app_cleanup_policies(
         }
         super::clipboard::validate_rules(&policy.cleanup_rules, None)?;
     }
-    let serialized = policies.clone();
-    save_capture_policy(state, db_state, "app.app_cleanup_policies", &serialized, || {
-        *state.app_cleanup_policies.lock().unwrap() = policies;
-    })
+    Ok(parsed)
 }
 
 pub fn set_sound_enabled(

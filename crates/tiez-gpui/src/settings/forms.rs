@@ -6,6 +6,7 @@ use tiez_core::error::AppResult;
 pub(crate) enum Command {
     Hotkeys(HashMap<String, String>),
     Preview(String, String),
+    PreviewSource { global: String, policies: String, app: String, path: String, sample: String },
     Preference(&'static str, String),
     Exchange(tiez_core::services::exchange::Action, String, String),
     OpenFolder { exchange: bool },
@@ -39,6 +40,9 @@ impl Command {
             }
             Self::Preview(rules, sample) => {
                 tiez_core::services::clipboard::validate_rules(&rules, Some(&sample))
+            }
+            Self::PreviewSource { global, policies, app, path, sample } => {
+                tiez_core::services::clipboard::preview_for_source(&global, &policies, &app, &path, &sample)
             }
             Self::Preference("app.quick_paste_modifier", value) => crate::win32::hotkeys::save_quick(core, value),
             Self::Preference(key, value) => {

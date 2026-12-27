@@ -384,6 +384,8 @@ const PREFS: &[&str] = &[
     "app.clipboard_tag_font_size", "app.surface_opacity", "app.theme_customization",
     "app.custom_background_opacity", "app.move_to_top_after_paste", "app.paste_method",
     "app.emoji_panel_enabled", "app.tag_manager_enabled", "app.show_scroll_top_button", "app.show_search_box",
+    "app.show_source_app_icon", "app.show_app_border", "app.gpui_list_arrows", "app.pinned_collapsed",
+    "app.sound_enabled", "app.sound_paste_enabled", "app.sound_volume",
 ];
 
 fn preference(key: &str, value: &str) -> AppResult<()> {
@@ -393,6 +395,13 @@ fn preference(key: &str, value: &str) -> AppResult<()> {
             "shift_insert" | "ctrl_v" | "game_mode" => Ok(()),
             _ => Err(invalid()),
         },
+        "app.sound_volume" => {
+            if value.len() > 16 || !value.bytes().all(|c| c.is_ascii_digit() || c == b'.')
+                || !value.parse::<f32>().is_ok_and(|v| v.is_finite() && (0.0..=1.0).contains(&v)) {
+                return Err(invalid());
+            }
+            Ok(())
+        }
         "app.theme_customization" => {
             let data: serde_json::Value = serde_json::from_str(value).map_err(|_| invalid())?;
             if !data.as_object().is_some_and(|map| map.keys().all(|k| matches!(k.as_str(), "accentColor" | "cornerRadius"))) {
@@ -437,6 +446,11 @@ fn import_settings(core: &Core, folder: &Folder, name: &str) -> AppResult<String
         if values.insert(key, value).is_some() { return Err(invalid()); }
     }
     core.db.settings_repo.set_many(&values)?;
+    // Only change live state after the entire whitelist transaction succeeds.
+    for (key, flag) in [("app.sound_enabled", &core.settings.sound_enabled),
+                        ("app.sound_paste_enabled", &core.settings.sound_paste_enabled)] {
+        if let Some(value) = values.get(key) { flag.store(value == "true", Ordering::Release); }
+    }
     Ok(format!("已导入 {} 项偏好，其余配置保留。", values.len()))
 }
 
