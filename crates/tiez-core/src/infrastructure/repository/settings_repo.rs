@@ -101,29 +101,23 @@ impl SqliteSettingsRepository {
         }
     }
 
+    /// For non-secret policy/limit fields read inside a history transaction.
+    /// Credential reads must use protected() or connection_options() so
+    /// Windows credential operations cannot run under the writer lock.
     pub fn get_raw(conn: &Connection, key: &str) -> Result<Option<String>> {
-        let mut stmt = conn.prepare_cached("SELECT value FROM settings WHERE key = ?")?;
-        let mut rows = stmt.query(params![key])?;
-
-        if let Some(row) = rows.next()? {
-            let value: String = row.get(0)?;
-            if let Some(decrypted) = Self::try_decrypt_legacy_or_sensitive(key, &value) {
-                return Ok(Some(decrypted));
-            }
-            if Self::should_try_decrypt(key, &value) {
-                return Ok(Some(String::new()));
-            }
-            Ok(Some(value))
-        } else {
-            Ok(None)
+        use rusqlite::OptionalExtension;
+        if is_sensitive_key(key) || key.eq_ignore_ascii_case("clipboard_relay_shared_key") {
+            return Err(rusqlite::Error::InvalidQuery);
         }
+        conn.prepare_cached("SELECT value FROM settings WHERE key = ?")?
+            .query_row([key], |row| row.get(0)).optional()
     }
 
     pub(crate) fn set_capture_value(
         &self, key: &str, value: &str, publish: impl FnOnce() -> Result<()>,
     ) -> Result<()> {
-        let conn = self.conn.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
         let value = self.maybe_encrypt(key, value)?;
+        let conn = self.conn.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
         conn.execute("INSERT OR REPLACE INTO settings(key, value) VALUES (?1, ?2)", params![key, value])?;
         // Publish after the SQL statement commits and before another capture
         // can take the database connection for its own transaction.

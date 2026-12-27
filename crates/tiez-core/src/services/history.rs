@@ -217,13 +217,20 @@ pub fn delete_clipboard_entry(
     }
 
     if id > 0 {
-        let data_dir = app_data.0.lock().unwrap();
+        let data_dir = deletion_directory(app_data)?;
         state.repo.delete(id, Some(&data_dir))?;
     }
     core.host.publish(crate::Event::ClipboardChanged);
     core.host.publish(crate::Event::SyncRequested);
     crate::services::clipboard::invalidate_capture_dedup();
     Ok(())
+}
+
+fn deletion_directory(app_data: &AppDataDir) -> AppResult<std::path::PathBuf> {
+    // The directory is fixed for the lifetime of this Core. Release its
+    // mutex before acquiring any repository locks or inspecting attachments.
+    app_data.0.lock().map(|path| path.clone())
+        .map_err(|_| AppError::Internal("无法读取当前数据目录。".into()))
 }
 
 pub fn clear_clipboard_history(
@@ -237,7 +244,7 @@ pub fn clear_clipboard_history(
         let code = session_items.code.as_ref().map(|c| c.id);
         session_items.retain(|item| code != Some(item.id) && (item.is_pinned || !item.tags.is_empty()));
     }
-    let data_dir = app_data.0.lock().unwrap();
+    let data_dir = deletion_directory(app_data)?;
     state.repo.clear(Some(&data_dir)).map_err(AppError::from)?;
     crate::services::clipboard::invalidate_capture_dedup();
     core.host.publish(crate::Event::ClipboardChanged);
@@ -399,7 +406,7 @@ pub fn delete_tag_from_all(
     app_data: &AppDataDir,
     tag_name: String,
 ) -> AppResult<()> {
-    let data_dir = app_data.0.lock().unwrap();
+    let data_dir = deletion_directory(app_data)?;
     delete_tag_then_update_session(session, &tag_name, || {
         state.tag_repo.delete_globally(&tag_name, Some(&data_dir)).map_err(AppError::from)
     })?;
