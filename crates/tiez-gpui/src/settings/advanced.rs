@@ -129,6 +129,16 @@ impl SettingsModel {
                     m.submit(Command::Preference(KINDS, list.join(",")), cx);
                 })));
         }
+        use crate::panel_options::{PREFIX, SUFFIX, DOMAIN};
+        root = root.child(section_title("敏感条目遮罩"))
+            .child(note("仅影响卡片和删除确认，敏感内容不显示悬停全文。前后各可保留 0 至 20 个字符，至少遮住两个字符。", cx));
+        for (id, label, key) in [("mask-prefix", "显示开头字符数", PREFIX), ("mask-suffix", "显示末尾字符数", SUFFIX)] {
+            let count = self.val_i32(key, 3).clamp(0, 20);
+            root = root.child(self.render_counter_row(id, label, count, "",
+                cx.listener(move |m, _, _, cx| m.set_key(key, (count - 1).max(0).to_string(), cx)),
+                cx.listener(move |m, _, _, cx| m.set_key(key, (count + 1).min(20).to_string(), cx)), cx));
+        }
+        root = root.child(self.render_toggle_row(DOMAIN, "同时遮住邮箱域名", self.val_bool(DOMAIN), cx));
         let policies = self.val(POLICIES);
         root.child(self.area(CUSTOM, "额外隐私正则，每行一条", self.val(CUSTOM), 84., window, cx))
             .child(self.save_field(CUSTOM, "保存隐私正则", cx))

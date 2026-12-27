@@ -1622,6 +1622,11 @@ impl PanelModel {
         cx: &mut Context<Self>,
     ) {
         self.options.apply(map);
+        let collapsed = map.get("app.pinned_collapsed").is_some_and(|v| v == "true");
+        if self.pinned_collapsed != collapsed {
+            self.pinned_collapsed = collapsed;
+            self.recompute_filtered(cx);
+        }
         self.ai_enabled = map.get("ai_enabled").is_some_and(|v| v == "true");
         if !self.ai_enabled && matches!(&self.overlay, Overlay::Assistant(_)) { self.overlay = Overlay::None; }
         let old_theme = (self.theme_id.clone(), self.light, self.customization.clone());
@@ -2932,6 +2937,10 @@ impl PanelModel {
         else {
             return;
         };
+        if tiez_core::database::has_sensitive_tag(&entry.tags) {
+            self.hover_preview_ended(cx);
+            return;
+        }
         self.hover_epoch += 1;
         let epoch = self.hover_epoch;
         self.hover_entry_id = Some(entry.id);

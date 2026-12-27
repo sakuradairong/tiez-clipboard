@@ -349,7 +349,7 @@ fn handle(
                 Err(e) => OpReply::TagItemsDone { tag, entries: Vec::new(), epoch, error: Some(e.to_string()) },
             }
         }
-        OpRequest::Content { id } => match core.content(id) {
+        OpRequest::Content { id } => match core.preview_content(id) {
             Ok(text) => OpReply::ContentDone { id, text, error: None },
             Err(e) => OpReply::ContentDone { id, text: String::new(), error: Some(e.to_string()) },
         },

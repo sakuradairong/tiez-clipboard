@@ -60,7 +60,7 @@ pub fn render_panel(
         .text_color(foreground)
         .font_family("Microsoft YaHei UI")
         .border_1()
-        .border_color(border)
+        .border_color(if model.options.border { border } else { border.opacity(0.) })
         .rounded(px(10.))
         // Reserve the native resize rim outside every page, scrollbar and list.
         .p(px(crate::win32::PANEL_RESIZE_BORDER))
@@ -178,7 +178,10 @@ fn render_pinned_toggle(model: &mut PanelModel, cx: &mut Context<PanelModel>) ->
         .border_1().border_color(color.opacity(0.0))
         .hover(|s| s.bg(cx.theme().secondary.opacity(0.5))), cx.theme().accent,
         cx.listener(|m, _, _, cx| {
-            m.pinned_collapsed = !m.pinned_collapsed; m.recompute_filtered(cx); cx.notify();
+            m.pinned_collapsed = !m.pinned_collapsed;
+            m.save_flag("app.pinned_collapsed", m.pinned_collapsed, cx);
+            m.recompute_filtered(cx);
+            cx.notify();
         }))
         .child(gpui::svg().path(if model.pinned_collapsed { "ui/chevron-right.svg" } else { "ui/chevron-down.svg" }).size(px(12.)).text_color(color))
         .child("置顶")
@@ -413,7 +416,8 @@ fn render_list(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> impl Int
 fn render_card(model: &mut PanelModel, row: usize, window: &Window, cx: &mut Context<PanelModel>) -> AnyElement {
     let Some(&index) = model.filtered.get(row) else { return div().into_any_element(); };
     let is_image = model.entries[index].content_type == "image";
-    let thumbnail = if is_image { model.thumbnail(index, window, cx) } else { None };
+    let hidden = tiez_core::database::has_sensitive_tag(&model.entries[index].tags);
+    let thumbnail = if is_image && !hidden { model.thumbnail(index, window, cx) } else { None };
     let entry = &model.entries[index];
     let theme = cx.theme().clone();
     let selected = row == model.selected && model.selection_ready();
@@ -426,7 +430,11 @@ fn render_card(model: &mut PanelModel, row: usize, window: &Window, cx: &mut Con
         .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |m, _, w, cx| {
             if m.select_entry(id) { m.paste_selected(true, w, cx); }
         }));
-    if is_image {
+    if hidden {
+        body = body.child(div().w_full().min_w_0().truncate()
+            .text_size(px(model.item_font_size as f32)).text_color(theme.muted_foreground)
+            .child(SharedString::from(model.options.mask.preview(entry))));
+    } else if is_image {
         body = body.child(div().w_full().h_full().max_h(px(IMAGE_HEIGHT)).overflow_hidden().flex().items_center()
             .when_some(thumbnail.clone().flatten(), |d, image| {
                 let size = image.size(0);
@@ -730,7 +738,8 @@ fn render_confirm_delete(model: &mut PanelModel, cx: &mut Context<PanelModel>) -
         return root.child(div().text_size(px(12.)).child("正在核对待删除条目…")).into_any_element();
     };
     let entry = &snapshot.entry;
-    let preview: String = entry.preview.chars().take(100).collect();
+    let preview: String = if snapshot.protected() { model.options.mask.preview(entry) }
+        else { entry.preview.chars().take(100).collect() };
     let summary = if preview.trim().is_empty() { type_name(&entry.content_type).to_string() } else { preview };
     let protected = entry.is_pinned || !entry.tags.is_empty();
     root.child(div().text_size(px(12.)).truncate().child(SharedString::from(summary)))

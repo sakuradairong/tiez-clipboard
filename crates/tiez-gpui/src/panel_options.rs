@@ -10,12 +10,14 @@ pub(crate) struct Options {
     pub quick: String,
     pub volume: f32,
     pub arrows: bool,
+    pub border: bool,
+    pub mask: Mask,
 }
 
 impl Default for Options {
     fn default() -> Self {
         Self { search: true, temporary_search: false, to_top: true, tags: true,
-            quick: String::new(), volume: 1.0, arrows: true }
+            quick: String::new(), volume: 1.0, arrows: true, border: true, mask: Mask::default() }
     }
 }
 
@@ -24,6 +26,8 @@ impl Options {
         let enabled = |k| map.get(k).is_none_or(|v| v != "false");
         self.search = enabled("app.show_search_box");
         self.to_top = enabled("app.show_scroll_top_button");
+        self.border = enabled("app.show_app_border");
+        self.mask = Mask::from_settings(map);
         self.tags = enabled("app.tag_manager_enabled");
         // The old switch controlled system-wide arrow interception. This
         // preference only applies inside the active panel.
@@ -41,6 +45,64 @@ impl Options {
             "win" => modifiers.platform,
             _ => false,
         }
+    }
+}
+
+pub const PREFIX: &str = "app.sensitive_mask_prefix_visible";
+pub const SUFFIX: &str = "app.sensitive_mask_suffix_visible";
+pub const DOMAIN: &str = "app.sensitive_mask_email_domain";
+
+pub struct Mask {
+    prefix: usize,
+    suffix: usize,
+    domain: bool,
+}
+
+impl Default for Mask {
+    fn default() -> Self { Self { prefix: 3, suffix: 3, domain: false } }
+}
+
+impl Mask {
+    fn from_settings(map: &HashMap<String, String>) -> Self {
+        let count = |key| map.get(key).and_then(|v| v.parse::<usize>().ok()).filter(|n| *n <= 20).unwrap_or(3);
+        Self { prefix: count(PREFIX), suffix: count(SUFFIX), domain: map.get(DOMAIN).is_some_and(|v| v == "true") }
+    }
+
+    fn middle(&self, text: &str) -> String {
+        // Keep at least two Unicode scalar values concealed, even on a
+        // very short card. Allocate only the visible prefix and suffix.
+        let requested = self.prefix + self.suffix;
+        let available = text.chars().take(requested + 2).count().saturating_sub(2);
+        let first = if requested == 0 { 0 } else { available * self.prefix / requested };
+        let last = self.suffix.min(available - first);
+        let mut result = text.chars().take(first).collect::<String>();
+        result.push_str("•••");
+        result.extend(text.chars().rev().take(last).collect::<Vec<_>>().into_iter().rev());
+        result
+    }
+
+    pub fn preview(&self, entry: &tiez_core::database::ClipboardEntry) -> String {
+        if !tiez_core::database::is_text_type(&entry.content_type) {
+            return "已隐藏敏感内容".into();
+        }
+        let value = entry.preview.trim();
+        if entry.content_type == "url" {
+            if let Some((scheme, rest)) = value.split_once("://") {
+                if matches!(scheme.to_ascii_lowercase().as_str(), "http" | "https" | "ftp") {
+                    return format!("{scheme}://{}", self.middle(rest));
+                }
+            }
+        }
+        if let Some((local, domain)) = value.split_once('@') {
+            if !local.is_empty() && !local.chars().any(char::is_whitespace)
+                && domain.len() <= 253 && domain.contains('.')
+                && domain.split('.').all(|s| !s.is_empty() && s.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'-'))
+            {
+                let host = if self.domain { self.middle(domain) } else { domain.to_owned() };
+                return format!("{}@{host}", self.middle(local));
+            }
+        }
+        self.middle(value)
     }
 }
 

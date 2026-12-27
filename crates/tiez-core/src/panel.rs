@@ -13,7 +13,7 @@ pub struct EntrySnapshot {
 }
 
 impl EntrySnapshot {
-    fn protected(&self) -> bool {
+    pub fn protected(&self) -> bool {
         crate::database::has_sensitive_tag(&self.entry.tags)
             || crate::domain::models::reserved_payload(&self.entry.content, &self.entry.preview, self.entry.html_content.as_deref())
             || self.revision.as_ref().is_some_and(|revision| revision.encrypted)
@@ -64,6 +64,15 @@ impl Core {
 
     pub fn content(&self, id: i64) -> AppResult<String> {
         history::get_clipboard_content(&self.db, &self.session, id)
+    }
+
+    pub fn preview_content(&self, id: i64) -> AppResult<String> {
+        let mut entry = self.public_snapshot(id)?.entry;
+        if entry.content_type == "rich_text" {
+            let plain = crate::services::clipboard::derive_rich_text_content(&entry.content, entry.html_content.as_deref());
+            if !plain.trim().is_empty() { entry.content = plain; }
+        }
+        Ok(entry.content)
     }
 
     fn persistent_snapshot(&self, conn: &rusqlite::Connection, id: i64) -> AppResult<(ClipboardEntry, crate::infrastructure::repository::tag_repo::TagRevision)> {

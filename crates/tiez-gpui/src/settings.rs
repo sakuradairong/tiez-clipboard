@@ -290,7 +290,8 @@ impl SettingsModel {
 
     fn val_bool(&self, key: &str) -> bool {
         if matches!(key, "app.emoji_panel_enabled" | "app.show_scroll_top_button" | "app.show_search_box"
-            | "app.tag_manager_enabled" | "app.sound_paste_enabled" | "app.gpui_list_arrows") {
+            | "app.tag_manager_enabled" | "app.sound_paste_enabled" | "app.gpui_list_arrows"
+            | "app.show_app_border") {
             self.val(key) != "false"
         } else { self.val(key) == "true" }
     }
@@ -661,6 +662,7 @@ impl Render for SettingsModel {
             .child(self.render_theme_picker(cx))
             .child(note("在「数据管理 → 本地 JSON 交换」可导入或导出主题配置。", cx))
             .child(self.render_color_mode_picker(cx))
+            .child(self.render_toggle_row("app.show_app_border", "显示面板边框", self.val_bool("app.show_app_border"), cx))
             .child(self.render_toggle_row("app.compact_mode", "悬停显示内容预览", compact, cx));
 
         let material = crate::win32::material::KEY;
@@ -1044,7 +1046,9 @@ impl SettingsModel {
                             .text_size(px(12.))
                             .child(SharedString::from(format!("{value}{suffix}"))),
                     )
-                    .child(stepper_btn(format!("up-{id}"), "+", border, value < if id == "radius" { 24 } else { 100 }, on_up)),
+                    .child(stepper_btn(format!("up-{id}"), "+", border, value < match id {
+                        "radius" => 24, "mask-prefix" | "mask-suffix" => 20, _ => 100,
+                    }, on_up)),
             )
             .into_any_element()
     }
@@ -1061,11 +1065,9 @@ impl SettingsModel {
             .unwrap_or_default();
         let (status, has) = if path.is_empty() {
             ("未设置".to_string(), false)
-        } else if std::path::Path::new(&path).is_file() {
-            (format!("已设置: {file_name}"), true)
         } else {
-            // Missing resource: keep the config, show the fallback notice.
-            (format!("文件缺失（回退默认）: {path}"), true)
+            // The decoder reports failures from the background executor.
+            (format!("已选择 {file_name}，加载失败时使用默认背景"), true)
         };
         h_flex()
             .w_full().items_center().gap_2()
@@ -1162,13 +1164,6 @@ impl SettingsModel {
                 });
                 return;
             }
-            if !std::path::Path::new(&path).is_file() {
-                let _ = this.update(cx, |this, cx| {
-                    this.hint = Some("所选路径不是文件，已保留原配置".into());
-                    cx.notify();
-                });
-                return;
-            }
             let _ = this.update(cx, |this, cx| {
                 this.hint = Some("正在校验所选图片…".into());
                 cx.notify();
@@ -1181,7 +1176,11 @@ impl SettingsModel {
             let decode_path = path.clone();
             let decoded = cx
                 .background_executor()
-                .spawn(async move { crate::thumbnails::decode(&decode_path, None) })
+                .spawn(async move {
+                    if std::path::Path::new(&decode_path).is_file() {
+                        crate::thumbnails::decode(&decode_path, None)
+                    } else { None }
+                })
                 .await;
             let _ = this.update(cx, |this, cx| {
                 if !this.writes_enabled.load(Ordering::SeqCst) { return; }
