@@ -42,6 +42,24 @@ pub(crate) fn directory(path: &Path) -> io::Result<PathBuf> {
 }
 
 #[cfg(windows)]
+pub(crate) fn lease_directory(path: &Path) -> io::Result<File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use windows::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_READ_ATTRIBUTES,
+        FILE_SHARE_READ, FILE_SHARE_WRITE,
+    };
+    let handle = OpenOptions::new().access_mode(FILE_READ_ATTRIBUTES.0)
+        .share_mode(FILE_SHARE_READ.0 | FILE_SHARE_WRITE.0)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS.0 | FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path)?;
+    let metadata = handle.metadata()?;
+    if !metadata.is_dir() || is_reparse(&metadata) || opened_path(&handle)? != path {
+        return Err(invalid_path());
+    }
+    Ok(handle)
+}
+
+#[cfg(windows)]
 pub(crate) fn opened_path(file: &File) -> io::Result<PathBuf> {
     use std::os::windows::{ffi::OsStringExt, io::AsRawHandle};
     use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{GetFinalPathNameByHandleW, FILE_NAME_NORMALIZED}};

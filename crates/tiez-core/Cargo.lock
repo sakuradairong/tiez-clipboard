@@ -1756,6 +1756,7 @@ dependencies = [
  "objc2-foundation",
  "regex",
  "reqwest",
+ "ring",
  "rqrr",
  "rusqlite",
  "serde",

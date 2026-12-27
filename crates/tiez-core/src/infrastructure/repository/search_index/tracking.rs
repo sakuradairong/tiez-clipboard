@@ -18,8 +18,8 @@ pub(super) fn install(conn: &Connection, wake: SyncSender<()>) -> Result<()> {
         "CREATE TEMP TABLE tiez_scan(id INTEGER PRIMARY KEY, protected INTEGER NOT NULL);
          CREATE TEMP TABLE tiez_dirty(id INTEGER PRIMARY KEY, revision INTEGER NOT NULL);
          CREATE TEMP TABLE tiez_state(revision INTEGER, policy INTEGER,
-             prunable INTEGER, phase INTEGER, bound INTEGER);
-         INSERT INTO temp.tiez_state VALUES(0, 0, 0, 0, NULL);",
+             prunable INTEGER, phase INTEGER, bound INTEGER, remaining INTEGER, data_version INTEGER);
+         INSERT INTO temp.tiez_state VALUES(0, 0, 0, 0, NULL, 16384, NULL);",
     )?;
     // The revision is transactional. An edit while another batch is being
     // tokenized cannot be acknowledged by that batch, even if an ID is reused.
@@ -39,11 +39,11 @@ pub(super) fn install(conn: &Connection, wake: SyncSender<()>) -> Result<()> {
         tx.execute_batch(&format!(
             "CREATE TEMP TRIGGER tiez_search_{name} AFTER {event} ON main.{table}
              WHEN ({when}) BEGIN
-                UPDATE tiez_state SET revision = revision + 1;
+                UPDATE tiez_state SET revision=revision+1, remaining=remaining-1 WHERE remaining>0;
                 INSERT INTO tiez_dirty(id, revision)
-                    VALUES ({id}, (SELECT revision FROM tiez_state))
+                    SELECT {id}, revision FROM tiez_state WHERE remaining>0
                     ON CONFLICT(id) DO UPDATE SET revision = excluded.revision;
-                SELECT tiez_search_wake();
+                SELECT tiez_search_wake() FROM tiez_state WHERE remaining>0;
              END;"
         ))?;
     }
@@ -88,14 +88,26 @@ pub(super) fn policy(conn: &Connection) -> Result<(i64, [String; 3])> {
     )
 }
 
-pub(super) fn version(conn: &Connection) -> Result<(i64, i64)> {
+// Bound trigger work even if the cache is offline during a bulk operation.
+// Exhaustion disables lookup synchronously, before the worker can reset it.
+pub(super) fn version(conn: &Connection) -> Result<Option<(i64, i64)>> {
     let changes = conn.pragma_query_value(None, "data_version", |r| r.get(0))?;
-    let policy = conn.query_row("SELECT policy FROM temp.tiez_state", [], |r| r.get(0))?;
-    Ok((policy, changes))
+    let (policy, remaining): (i64, i64) = conn.query_row(
+        "SELECT policy, remaining FROM temp.tiez_state", [], |r| Ok((r.get(0)?, r.get(1)?)),
+    )?;
+    Ok((remaining > 0).then_some((policy, changes)))
 }
 
-pub(super) fn count_start(conn: &Connection, saved: Option<i64>) -> Result<()> {
+pub(super) fn reset(conn: &Connection) -> Result<()> {
+    let tx = conn.unchecked_transaction()?;
+    tx.execute("DELETE FROM temp.tiez_dirty", [])?;
+    tx.execute("UPDATE temp.tiez_state SET remaining=16384, phase=0, prunable=0, bound=NULL", [])?;
+    tx.commit()
+}
+
+pub(super) fn count_start(conn: &Connection, saved: Option<i64>, data_version: i64) -> Result<()> {
     conn.execute("DELETE FROM temp.tiez_scan", [])?;
+    conn.execute("UPDATE temp.tiez_state SET data_version=?1", [data_version])?;
     if let Some(count) = saved {
         conn.execute(
             "UPDATE temp.tiez_state SET phase=2, prunable=prunable+?1 WHERE phase=0", [count],
@@ -205,6 +217,10 @@ pub(super) fn publish(conn: &Connection, scan: &[(i64, Option<bool>)], dirty: &[
     }
     for (id, revision, _) in dirty {
         clear.execute(params![id, revision])?;
+    }
+    if !dirty.is_empty() {
+        tx.execute("UPDATE temp.tiez_state SET remaining=16384 WHERE remaining>0
+                    AND NOT EXISTS (SELECT 1 FROM temp.tiez_dirty)", [])?;
     }
     drop((clear, add, remove));
     tx.commit()

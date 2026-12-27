@@ -2,6 +2,7 @@
 //! lists before locking the history connection. After locking it must validate
 //! both epochs and union the dirty rows before applying the original filters.
 mod disk;
+mod erasure;
 mod tracking;
 
 use crate::database::DbState;
@@ -64,15 +65,20 @@ impl Privacy {
     fn parse(raw: [String; 3]) -> Result<Self> {
         let key = crate::database::calc_text_hash(&serde_json::to_string(&raw)?) as i64;
         let [enabled, kinds, rules] = raw;
-        if !matches!(enabled.as_str(), "true" | "false") || rules.len() > 65536 {
+        if !matches!(enabled.as_str(), "true" | "false") || rules.len() > 65536 || kinds.len() > 1024 {
             return Err("无法确认搜索隐私策略".into());
         }
-        let custom = rules.lines().map(str::trim).filter(|p| !p.is_empty())
-            .map(regex::Regex::new).collect::<std::result::Result<Vec<_>, _>>()?;
+        let mut custom = Vec::new();
+        for pattern in rules.lines().map(str::trim).filter(|p| !p.is_empty()) {
+            if custom.len() == 32 || pattern.len() > 512 { return Err("搜索隐私规则超限".into()); }
+            custom.push(regex::RegexBuilder::new(pattern).size_limit(512 * 1024).build()?);
+        }
+        let kinds = kinds.split(',').map(str::trim).filter(|s| !s.is_empty()).map(String::from).collect::<Vec<_>>();
+        if kinds.iter().any(|k| !matches!(k.as_str(), "phone" | "idcard" | "email" | "secret" | "password" | "url")) {
+            return Err("无法确认搜索隐私类型".into());
+        }
         Ok(Self {
-            key, enabled: enabled == "true",
-            kinds: kinds.split(',').map(|v| v.trim().to_owned()).collect(),
-            custom,
+            key, enabled: enabled == "true", kinds, custom,
         })
     }
 
@@ -90,6 +96,7 @@ impl Privacy {
 struct Cache {
     conn: Connection,
     lease: disk::Lease,
+    erasure: Arc<erasure::Erasure>,
     version: (i64, i64),
     privacy: Privacy,
     watermark: i64,
@@ -117,11 +124,16 @@ impl Cache {
     fn apply(&mut self, dirty: bool, changes: &[(i64, i64, Change)]) -> Result<Vec<(i64, Option<bool>)>> {
         let mut scan = Vec::new();
         let tx = self.conn.unchecked_transaction()?;
+        let mut prior = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM postings_docsize WHERE id=?1)")?;
         let mut forget = tx.prepare_cached("DELETE FROM postings WHERE rowid=?1")?;
+        let mut remove = tx.prepare_cached("DELETE FROM erasure WHERE id=?1")?;
+        let mut remember = tx.prepare_cached("INSERT INTO erasure(id,payload) VALUES(?1,?2)")?;
         let mut unmark = tx.prepare_cached("DELETE FROM scan WHERE id=?1")?;
         let mut mark = tx.prepare_cached("INSERT INTO scan(id, protected) VALUES(?1,?2)")?;
         let mut insert = tx.prepare_cached("INSERT INTO postings(rowid, content, source_app) VALUES(?1,?2,?3)")?;
         let mut excluded = tx.prepare_cached("SELECT EXISTS(SELECT 1 FROM scan WHERE id=?1)")?;
+        let mut pending = Vec::new();
+        let mut removed = false;
         for (id, _, item) in changes {
             let eligible = matches!(item, Change::Index(data) if self.privacy.accepts(data));
             if self.reviewing && !dirty {
@@ -132,7 +144,12 @@ impl Cache {
                 if was_eligible == eligible { continue; }
             }
             if dirty || self.reviewing {
-                forget.execute([id])?;
+                let indexed = prior.query_row([id], |r| r.get::<_, bool>(0))?;
+                let deleted = forget.execute([id])?;
+                if deleted != usize::from(indexed) || remove.execute([id])? != deleted {
+                    return Err("无法确认待删除索引".into());
+                }
+                removed |= deleted != 0;
                 unmark.execute([id])?;
                 scan.push((*id, None));
                 if !self.ready && !self.reviewing && self.cursor.is_none_or(|cursor| *id > cursor) {
@@ -141,9 +158,7 @@ impl Cache {
             }
             match item {
                 Change::Deleted => {}
-                Change::Index(data) if eligible => {
-                    insert.execute(params![id, data.text, data.app])?;
-                }
+                Change::Index(data) if eligible => pending.push((*id, data)),
                 _ => {
                     let protected = matches!(item, Change::Scan(true));
                     mark.execute(params![id, protected])?;
@@ -151,7 +166,18 @@ impl Cache {
                 }
             }
         }
-        drop((insert, mark, unmark, forget, excluded));
+        // With detail=none the bundled FTS5 packs a delete/reinsert pair
+        // specially. Finish the delete list before any replacement can share
+        // its trigrams, while keeping the entire change atomic.
+        if removed && !pending.is_empty() {
+            tx.execute("INSERT INTO postings(postings) VALUES('flush')", [])?;
+        }
+        for (id, data) in pending {
+            let bytes = self.erasure.encode(id, &data.text, &data.app)?;
+            remember.execute(params![id, bytes])?;
+            insert.execute(params![id, data.text, data.app])?;
+        }
+        drop((insert, mark, unmark, forget, excluded, prior, remove, remember));
         let mut cursor = self.cursor;
         let mut ready = self.ready;
         if !dirty {
@@ -217,12 +243,17 @@ impl Index {
     pub(super) fn valid(&self, conn: &Connection, ids: &Candidates) -> bool {
         self.serial.load(Ordering::Acquire) == ids.serial
             && !self.broken.load(Ordering::Acquire)
-            && tracking::version(conn).ok() == Some(ids.version)
+            && tracking::version(conn).ok().flatten() == Some(ids.version)
     }
 
     fn forget(&self, slot: &mut Option<Cache>) -> Result<()> {
         self.serial.fetch_add(1, Ordering::Release);
-        if let Some(cache) = slot.take() { disk::discard(cache)?; }
+        self.initial.lock().map_err(|_| "搜索缓存状态不可用")?.take();
+        if let Some(cache) = slot.take() {
+            disk::discard(cache)?;
+        } else if let Some(dir) = self.dir.get() {
+            disk::invalidate(dir)?;
+        }
         Ok(())
     }
 
@@ -236,7 +267,12 @@ impl Index {
             Err(TryLockError::WouldBlock) => return Ok(false),
             Err(_) => return Err("数据库锁不可用".into()),
         };
-        let version = tracking::version(&conn)?;
+        let Some(version) = tracking::version(&conn)? else {
+            tracking::reset(&conn)?;
+            drop(conn);
+            self.forget(&mut slot)?;
+            return Ok(finishing);
+        };
         if (self.broken.swap(false, Ordering::AcqRel) && slot.is_some())
             || slot.as_ref().is_some_and(|cache| cache.version.1 != version.1)
         {
@@ -245,7 +281,11 @@ impl Index {
             return Ok(finishing);
         }
         let Some(cache) = slot.as_mut() else {
-            if finishing { return Ok(true); }
+            if finishing {
+                drop(conn);
+                self.forget(&mut slot)?;
+                return Ok(true);
+            }
             let (_, raw) = tracking::policy(&conn)?;
             drop(conn);
             let initial = self.initial.lock().map_err(|_| "搜索缓存状态不可用")?.take();
@@ -253,7 +293,7 @@ impl Index {
                 self.dir.get().ok_or("缺少索引目录")?, initial.as_deref(), version, Privacy::parse(raw)?,
             )?;
             let conn = db.conn.lock().map_err(|_| "数据库锁不可用")?;
-            tracking::count_start(&conn, count)?;
+            tracking::count_start(&conn, count, version.1)?;
             drop(conn);
             *slot = Some(cache);
             return Ok(false);
@@ -332,7 +372,7 @@ impl Index {
         let Some(cache) = slot.as_ref() else { return Ok(()); };
         let (unchanged, count) = {
             let conn = db.conn.lock().map_err(|_| "数据库锁不可用")?;
-            let valid = checkpointed && !cache.reviewing && tracking::version(&conn)? == cache.version
+            let valid = checkpointed && !cache.reviewing && tracking::version(&conn)? == Some(cache.version)
                 && !tracking::has_dirty(&conn)? && !self.broken.load(Ordering::Acquire);
             (valid, prunable_count(&conn))
         };
@@ -355,7 +395,10 @@ pub(crate) fn spawn(
     let (wake, requests) = mpsc::sync_channel(1);
     let index = &db.repo.index;
     // Install before alignment, capture or extensions can make a first edit.
-    if !db.conn.lock().is_ok_and(|conn| tracking::install(&conn, wake).is_ok()) { return; }
+    if !db.conn.lock().is_ok_and(|conn| tracking::install(&conn, wake).is_ok()) {
+        let _ = disk::invalidate(dir);
+        return;
+    }
     if let Ok(mut initial) = index.initial.lock() { *initial = stamp; }
     if index.dir.set(dir.to_owned()).is_err() { return; }
     let db = Arc::downgrade(db);
@@ -389,8 +432,16 @@ pub(crate) fn spawn(
                     failures = 0;
                     if idle { Duration::from_millis(500) } else { Duration::ZERO }
                 }
-                Err(_) => {
+                Err(error) => {
                     index.failed();
+                    // A deterministic max_page_count failure must not rebuild
+                    // the same large cache over and over on a busy machine.
+                    if error.downcast_ref::<rusqlite::Error>().and_then(|e| e.sqlite_error_code())
+                        == Some(rusqlite::ErrorCode::DiskFull)
+                    {
+                        eprintln!("搜索缓存达到容量上限或磁盘空间不足，本次运行使用数据库搜索。");
+                        return;
+                    }
                     failures = failures.saturating_add(1);
                     if failures == 1 { eprintln!("本地全文索引不可用，已回退到数据库搜索。"); }
                     Duration::from_secs(1 << failures.min(6))
@@ -398,12 +449,16 @@ pub(crate) fn spawn(
             };
         }
     });
-    if task.is_err() { eprintln!("无法启动索引任务，已回退到数据库搜索。"); }
+    if task.is_err() {
+        index.failed();
+        eprintln!("无法启动索引任务，已回退到数据库搜索。");
+    }
 }
 
 pub(super) fn prunable_count(conn: &Connection) -> Option<i32> {
-    conn.prepare_cached("SELECT prunable FROM temp.tiez_state WHERE phase=2 AND prunable>=0")
-        .and_then(|mut statement| statement.query_row([], |row| row.get(0))).ok()
+    let (_, version) = tracking::version(conn).ok()??;
+    conn.prepare_cached("SELECT prunable FROM temp.tiez_state WHERE phase=2 AND prunable>=0 AND data_version=?1")
+        .and_then(|mut statement| statement.query_row([version], |row| row.get(0))).ok()
 }
 
 /// SQLite LIKE uses '%' and '_' as wildcards. Only trigrams guaranteed to
