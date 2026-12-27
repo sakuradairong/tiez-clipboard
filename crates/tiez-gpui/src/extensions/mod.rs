@@ -6,6 +6,7 @@
 
 mod cloud;
 mod cloud_protocol;
+pub(crate) use cloud_protocol::normalize_id as normalize_device_id;
 mod emoji;
 mod emoji_view;
 mod ocr;

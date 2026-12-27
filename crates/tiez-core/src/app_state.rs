@@ -58,11 +58,13 @@ pub struct SessionHistory(pub Mutex<SessionEntries>);
 pub struct SessionEntries {
     entries: VecDeque<ClipboardEntry>,
     privacy_pending: std::collections::HashSet<i64>,
+    // Never copy a code into a card, tag revision, clipboard snapshot or UI event.
+    pub(crate) code: Option<(i64, String, std::time::Instant)>,
 }
 
 impl From<VecDeque<ClipboardEntry>> for SessionEntries {
     fn from(entries: VecDeque<ClipboardEntry>) -> Self {
-        Self { entries, privacy_pending: Default::default() }
+        Self { entries, ..Self::default() }
     }
 }
 
@@ -87,6 +89,7 @@ impl SessionEntries {
     pub(crate) fn remove(&mut self, index: usize) -> Option<ClipboardEntry> {
         let removed = self.entries.remove(index)?;
         self.privacy_pending.remove(&removed.id);
+        if self.code.as_ref().is_some_and(|c| c.0 == removed.id) { self.code = None; }
         Some(removed)
     }
 
@@ -100,9 +103,11 @@ impl SessionEntries {
 
     pub(crate) fn retain_mut(&mut self, mut keep: impl FnMut(&mut ClipboardEntry) -> bool) {
         let privacy = &mut self.privacy_pending;
+        let code = &mut self.code;
         self.entries.retain_mut(|entry| {
             if keep(entry) { return true; }
             privacy.remove(&entry.id);
+            if code.as_ref().is_some_and(|c| c.0 == entry.id) { *code = None; }
             false
         });
     }

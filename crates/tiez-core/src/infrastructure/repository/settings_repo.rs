@@ -163,6 +163,30 @@ impl SqliteSettingsRepository {
     pub fn protected(&self, key: &str) -> Result<Option<String>> {
         if !is_sensitive_key(key) { return Err(rusqlite::Error::InvalidQuery); }
         let value = self.read_stored(key)?;
+        Self::decode_protected(key, value)
+    }
+
+    /// Bind endpoints and credentials to one settings snapshot. Decrypt only
+    /// after releasing SQLite and reject an unreadable protected value.
+    pub fn connection_options(&self, keys: &[&str]) -> Result<HashMap<String, String>> {
+        let entries = {
+            use rusqlite::OptionalExtension;
+            let conn = self.conn.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let mut stmt = conn.prepare_cached("SELECT value FROM settings WHERE key=?1")?;
+            keys.iter().map(|&key| {
+                let value: Option<String> = stmt.query_row([key], |row| row.get(0)).optional()?;
+                Ok((key, value))
+            }).collect::<Result<Vec<_>>>()?
+        };
+        let mut values = HashMap::new();
+        for (key, stored) in entries {
+            let value = if is_sensitive_key(key) { Self::decode_protected(key, stored)? } else { stored };
+            if let Some(value) = value { values.insert(key.to_owned(), value); }
+        }
+        Ok(values)
+    }
+
+    fn decode_protected(key: &str, value: Option<String>) -> Result<Option<String>> {
         value.map(|s| {
             if Self::should_try_decrypt(key, &s) {
                 Self::try_decrypt_legacy_or_sensitive(key, &s).ok_or(rusqlite::Error::InvalidQuery)

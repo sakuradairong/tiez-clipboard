@@ -429,6 +429,9 @@ pub(crate) fn resolve_entry_paste(
         )).transpose();
     }
     let entries = session.0.lock().map_err(|err| AppError::Internal(err.to_string()))?;
+    if entries.code.as_ref().is_some_and(|c| c.0 == id) {
+        return Err(AppError::Validation("请点击验证码卡片直接输入。".into()));
+    }
     let entry = entries.iter().find(|entry| entry.id == id).cloned();
     drop(entries);
     entry.map(|entry| authorize_entry_paste(

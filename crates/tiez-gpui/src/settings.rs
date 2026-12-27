@@ -9,6 +9,7 @@
 mod forms;
 mod advanced;
 mod assistant;
+mod mqtt;
 pub(crate) use forms::Command;
 use forms::note;
 use std::collections::HashMap;
@@ -507,8 +508,15 @@ impl SettingsModel {
 
     pub fn on_op_reply(&mut self, reply: &OpReply, cx: &mut Context<Self>) {
         match reply {
+            OpReply::Mqtt { generation, text, .. } if crate::mqtt::current(*generation) => {
+                self.vals.insert(crate::mqtt::STATUS_KEY.into(), text.clone());
+                cx.notify();
+            }
             OpReply::Configured { result, settings } => {
                 if let Some(values) = settings { self.vals = values.clone(); }
+                if self.form.mqtt_apply && result.is_ok() {
+                    self.form = forms::Draft::default();
+                }
                 if self.form.ai_saved && result.is_ok() { self.clear_profile(); }
                 self.form.busy = false;
                 self.hint = Some(match result { Ok(message) | Err(message) => message.clone() });
@@ -735,8 +743,7 @@ impl Render for SettingsModel {
             root = root.child(self.clipboard_options(window, cx));
         }
         if self.section == Some(Section::Mqtt) {
-            root = root.child(section_title("验证码同步（MQTT）"))
-                .child(div().text_size(px(12.)).child("此 GPUI 版本尚未迁移 MQTT 连接、订阅和验证码通知。原连接配置已保留；这里不提供无法生效的开关。"));
+            root = root.child(self.mqtt_settings(window, cx));
         }
         if self.section == Some(Section::Ai) {
             root = root.child(self.ai_settings(window, cx))

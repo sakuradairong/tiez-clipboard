@@ -465,6 +465,9 @@ impl PipelineStage for ValidationStage {
                     None
                 };
                 for item in session.iter() {
+                    // A notification code is never a candidate for capture
+                    // deduplication, promotion or replacement.
+                    if session.code.as_ref().is_some_and(|c| c.0 == item.id) { continue; }
                     let hash_matches = || calc_text_hash(&item.content) as i64 == normalized_content_hash;
                     let image_match = entry.content_type == "image"
                         && item.content_type == "image"
@@ -521,6 +524,11 @@ mod tests {
             "hello\n"
         );
     }
+}
+
+pub(super) fn session_id(timestamp: i64) -> i64 {
+    static SESSION_ID: std::sync::OnceLock<AtomicI64> = std::sync::OnceLock::new();
+    SESSION_ID.get_or_init(|| AtomicI64::new((-timestamp).min(-1))).fetch_sub(1, Ordering::Relaxed)
 }
 
 // Stage 4: Persistence
@@ -618,9 +626,7 @@ impl PipelineStage for PersistenceStage {
             }
 
             // Multiple captures can land in the same millisecond.
-            static SESSION_ID: std::sync::OnceLock<AtomicI64> = std::sync::OnceLock::new();
-            let id = SESSION_ID.get_or_init(|| AtomicI64::new((-ctx.timestamp).min(-1)))
-                .fetch_sub(1, Ordering::Relaxed);
+            let id = session_id(ctx.timestamp);
             entry.id = id;
             let session_history = &ctx.core.session;
             let mut session = session_history.0.lock().unwrap();

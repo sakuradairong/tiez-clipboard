@@ -10,6 +10,11 @@ use crate::services::clipboard::{
 use std::collections::HashSet;
 
 pub(crate) fn prepare_panel_entry(mut item: ClipboardEntry) -> ClipboardEntry {
+    if item.id < 0 && item.source_app == super::clipboard::CODE_SOURCE && item.content.is_empty() {
+        item.content.clear();
+        item.preview = "验证码 · 点击粘贴".into();
+        return item;
+    }
     normalize_rich_text_item_content(&mut item);
     let mut item = truncate_entry_for_ui(item);
     if matches!(item.content_type.as_str(), "text" | "code" | "url" | "rich_text") {
@@ -177,6 +182,7 @@ pub fn search_clipboard_history_with_status(
         seen.extend(history.iter().map(|item| item.id));
     }
     for item in session_items.iter().rev() {
+        if item.source_app == super::clipboard::CODE_SOURCE && session_items.is_privacy_pending(item.id) { continue; }
         let matches = if is_tag_only {
             item.tags.iter().any(|t| t.to_lowercase().contains(&term))
         } else {
@@ -229,7 +235,8 @@ pub fn clear_clipboard_history(
 ) -> AppResult<()> {
     {
         let mut session_items = session.0.lock().unwrap();
-        session_items.retain(|item| item.is_pinned || !item.tags.is_empty());
+        let code = session_items.code.as_ref().map(|c| c.0);
+        session_items.retain(|item| code != Some(item.id) && (item.is_pinned || !item.tags.is_empty()));
     }
     let data_dir = app_data.0.lock().unwrap();
     state.repo.clear(Some(&data_dir)).map_err(AppError::from)?;
@@ -413,6 +420,9 @@ pub fn get_clipboard_content(
     {
         let session_items = session.0.lock().unwrap();
         if let Some(item) = session_items.iter().find(|i| i.id == id) {
+            if item.source_app == super::clipboard::CODE_SOURCE && session_items.is_privacy_pending(id) {
+                return Ok(item.preview.clone());
+            }
             if item.content_type == "rich_text" {
                 let normalized =
                     derive_rich_text_content(&item.content, item.html_content.as_deref());

@@ -10,6 +10,7 @@ pub(crate) enum Command {
     Exchange(tiez_core::services::exchange::Action, String, String),
     OpenFolder { exchange: bool },
     Ai(crate::assistant::Change),
+    Mqtt(crate::mqtt::Command),
 }
 
 // Configuration drafts may contain credentials. Don't derive Debug here.
@@ -24,6 +25,7 @@ impl Command {
         match self {
             Self::Hotkeys(draft) => crate::win32::hotkeys::save(core, draft),
             Self::Ai(change) => crate::assistant::save(core, change),
+            Self::Mqtt(action) => crate::mqtt::configure(core, action),
             Self::Exchange(action, name, cursor) => tiez_core::services::exchange::execute(core, action, name, cursor),
             Self::OpenFolder { exchange } => {
                 tiez_core::services::exchange::open_folder(core, exchange, crate::win32::open_default)?;
@@ -50,6 +52,9 @@ pub(super) struct Draft {
     pub ai_delete: Option<String>,
     pub ai_thinking: bool,
     pub ai_saved: bool,
+    pub mqtt_clear: bool,
+    pub mqtt_apply: bool,
+    pub mqtt_notify: Option<bool>,
     pub busy: bool,
 }
 
@@ -58,6 +63,11 @@ impl SettingsModel {
         if self.form.busy || self.reset_pending || !self.writes_enabled.load(Ordering::SeqCst) { return; }
         self.form.ai_saved = matches!(&command, Command::Ai(crate::assistant::Change::Save { .. } | crate::assistant::Change::Delete(_)));
         if self.form.ai_saved { self.form.fields.remove("ai-key"); }
+        self.form.mqtt_apply = matches!(&command, Command::Mqtt(crate::mqtt::Command::Connect(_)));
+        if self.form.mqtt_apply {
+            self.form.fields.remove("mqtt-password");
+            self.form.fields.remove("mqtt-user");
+        }
         self.form.busy = self.ops_tx.send(OpRequest::Configure(command)).is_ok();
         self.hint = Some(if self.form.busy { "正在处理…".into() } else { "设置工作线程不可用。".into() });
         cx.notify();

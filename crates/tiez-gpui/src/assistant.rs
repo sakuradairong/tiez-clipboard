@@ -87,6 +87,7 @@ pub fn ui_settings(core: &Core) -> AppResult<HashMap<String, String>> {
             .filter(|p| check_profile(p).is_ok()).collect::<Vec<_>>()
     } else { Vec::new() };
     values.insert(CATALOG.into(), serde_json::to_string(&profiles).map_err(|_| unreadable())?);
+    values.insert(crate::mqtt::STATUS_KEY.into(), crate::mqtt::status());
     Ok(values)
 }
 

@@ -1306,6 +1306,11 @@ impl PanelModel {
                 self.apply_entries(entries, keep, cx);
             }
             OpReply::ContentDone { .. } => {}
+            OpReply::Mqtt { generation, notify, .. } => {
+                if notify && crate::mqtt::current(generation) && !self.desktop.quitting {
+                    self.desktop.notify("TieZ 验证码", "已收到验证码，五分钟内可在面板点击粘贴。");
+                }
+            }
             OpReply::Assistant(response) => {
                 let Overlay::Assistant(view) = &mut self.overlay else { return; };
                 if response.token == view.token && view.stage.is_none() {

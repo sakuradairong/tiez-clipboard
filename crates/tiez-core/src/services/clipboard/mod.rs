@@ -1637,6 +1637,50 @@ pub(crate) fn import_sync_entry(
     Ok(Some((hash, true)))
 }
 
+pub(crate) const CODE_SOURCE: &str = "MQTT 验证码";
+
+/// Deliberately bypass ordinary capture, stale clipboard markers, history
+/// deduplication, sequential queues and sync. Only one code can be live.
+impl crate::Core {
+    pub fn receive_code(&self, code: String) -> crate::error::AppResult<i64> {
+        use crate::error::AppError;
+        let _write = self.begin_capture().ok_or_else(|| AppError::Validation("正在退出。".into()))?;
+        if !(4..=8).contains(&code.len()) || !code.bytes().all(|v| v.is_ascii_digit()) {
+            return Err(AppError::Validation("验证码格式无效。".into()));
+        }
+        let timestamp = chrono::Utc::now().timestamp_millis();
+        let id = pipeline::session_id(timestamp);
+        let entry = crate::database::ClipboardEntry {
+            id, content_type: "text".into(), content: String::new(), html_content: None, timestamp,
+            preview: "验证码 · 点击粘贴".into(), source_app: CODE_SOURCE.into(), source_app_path: None,
+            tags: vec!["sensitive".into()], is_external: false, is_pinned: false,
+            use_count: 0, pinned_order: 0, file_preview_exists: false,
+        };
+        {
+            let mut session = self.session.0.lock().map_err(|_| AppError::Internal("会话列表不可用。".into()))?;
+            if let Some(index) = session.iter().position(|e| session.code.as_ref().is_some_and(|c| c.0 == e.id)) {
+                if let Some(old) = session.remove(index) { self.host.publish(crate::Event::ClipboardRemoved(old.id)); }
+            }
+            if session.len() >= 500 { return Err(AppError::Validation("会话列表已满，未接收验证码。".into())); }
+            session.push_back(entry.clone());
+            session.mark_privacy_pending(id);
+            session.code = Some((id, code, std::time::Instant::now() + std::time::Duration::from_secs(300)));
+            self.host.publish(crate::Event::ClipboardUpdated(entry));
+        }
+        Ok(id)
+    }
+
+    pub fn expire_code(&self, id: i64) {
+        if let Ok(mut session) = self.session.0.lock() {
+            if !session.code.as_ref().is_some_and(|c| c.0 == id) { return; }
+            if let Some(index) = session.iter().position(|e| e.id == id) {
+                session.remove(index);
+                self.host.publish(crate::Event::ClipboardRemoved(id));
+            }
+        }
+    }
+}
+
 pub fn process_new_entry(
     core: &crate::Core,
     data: ClipboardData,

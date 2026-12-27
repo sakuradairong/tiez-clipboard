@@ -25,6 +25,7 @@ mod card_layout;
 mod extensions;
 mod host;
 mod model;
+mod mqtt;
 mod ops;
 mod panel_options;
 mod preview;
@@ -256,6 +257,7 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
     // connection lock. Paste runs on Tokio.
     let (ops_tx, ops_rx) = ops::channel();
     ops::spawn_worker(core.clone(), ops_tx.clone(), ops_rx, ui_tx.clone(), runtime);
+    if !smoke { mqtt::start(core.clone(), runtime, ui_tx.clone()); }
 
     win32::log_memory("startup");
 

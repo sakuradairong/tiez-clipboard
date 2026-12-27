@@ -308,6 +308,24 @@ impl Core {
         rich: bool,
         destination: clipboard_ops::PanelPaste,
     ) -> AppResult<()> {
+        use crate::error::AppError;
+        if entry_id < 0 {
+            let digits = {
+                let session = self.session.0.lock().map_err(|_| AppError::Internal("会话列表不可用。".into()))?;
+                match &session.code {
+                    Some((id, digits, expires)) if *id == entry_id => {
+                        if *expires <= std::time::Instant::now() || !session.iter().any(|e| e.id == *id) {
+                            return Err(AppError::Validation("验证码已过期。".into()));
+                        }
+                        Some(digits.clone())
+                    }
+                    _ => None,
+                }
+            };
+            if let Some(digits) = digits {
+                return clipboard_ops::paste_text_directly(self, digits, destination).await;
+            }
+        }
         clipboard_ops::copy_to_clipboard_for_panel(
             self, &self.db, &self.session, String::new(), String::new(), true, entry_id,
             self.settings.delete_after_paste.load(Ordering::Relaxed), Some(rich), None,

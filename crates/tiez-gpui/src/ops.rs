@@ -99,6 +99,7 @@ pub enum OpReply {
     ContentDone { id: i64, text: String, error: Option<String> },
     Copied { epoch: u32, result: Result<(), String> },
     Assistant(crate::assistant::Response),
+    Mqtt { generation: u64, text: String, notify: bool },
     TextEditLoaded { token: u64, result: Result<tiez_core::EntrySnapshot, String> },
     TextEditSaved { token: u64, result: Result<(), String> },
     Opened { epoch: u32, active: bool, result: Result<(), String> },

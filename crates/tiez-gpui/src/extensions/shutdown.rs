@@ -83,6 +83,7 @@ pub fn requested() -> bool {
 pub fn begin_shutdown() -> u64 {
     let attempt = ATTEMPT.fetch_add(1, Ordering::SeqCst) + 1;
     REQUESTED.store(true, Ordering::SeqCst);
+    crate::mqtt::reload();
     attempt
 }
 
@@ -95,6 +96,7 @@ pub fn is_current(attempt: u64) -> bool {
 pub fn resume_after_shutdown(attempt: u64) {
     if ATTEMPT.load(Ordering::SeqCst) == attempt {
         REQUESTED.store(false, Ordering::SeqCst);
+        crate::mqtt::reload();
     }
 }
 
