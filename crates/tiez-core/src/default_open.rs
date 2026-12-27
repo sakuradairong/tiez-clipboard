@@ -45,6 +45,8 @@ impl Core {
             return Err(invalid("同步的文件路径不能作为本地文件打开。"));
         }
         if image {
+            managed_file::local_volume(Path::new(&entry.content))
+                .map_err(|_| invalid("图片附件不在本地磁盘。"))?;
             let root = self.data_dir.0.lock().map_err(|_| invalid("无法读取附件目录。"))?.join("attachments");
             crate::services::local_image_resource::read_attachment(
                 Path::new(&entry.content), &root, database::MAX_ENCODED_IMAGE_BYTES,
@@ -192,6 +194,7 @@ fn local_path(content: &str, image: bool) -> AppResult<PathBuf> {
         return Err(invalid("请选择有效的本地绝对路径。"));
     }
     let missing = |_| invalid("文件或文件夹不存在，或没有读取权限。");
+    managed_file::local_volume(path).map_err(|_| invalid("仅支持本机磁盘上的文件和目录。"))?;
     if let Some(parent) = path.parent() {
         managed_file::directory(parent)
             .map_err(|_| invalid("文件所在目录不可读或包含重解析点。"))?;
@@ -353,9 +356,19 @@ fn open_temp(
     if bytes.len() > MAX_BYTES || !EXTENSIONS.contains(&ext) {
         return Err(invalid("临时文件格式无效或超过 16 MiB。"));
     }
-    let dir = std::env::temp_dir().join("TieZ-GPUI-Open");
-    fs::create_dir_all(&dir).map_err(|_| invalid("无法创建临时打开目录。"))?;
-    managed_file::directory(&dir).map_err(|_| invalid("无法确认临时打开目录的安全性。"))?;
+    let temp = std::env::temp_dir();
+    managed_file::local_volume(&temp).map_err(|_| invalid("临时目录必须位于本机磁盘。"))?;
+    let root = managed_file::directory(&temp).map_err(|_| invalid("无法确认临时目录。"))?;
+    let _lease = managed_file::lease_directory(&root).map_err(|_| invalid("无法固定临时目录。"))?;
+    let dir = temp.join("TieZ-GPUI-Open");
+    match fs::create_dir(root.join("TieZ-GPUI-Open")) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+        Err(_) => return Err(invalid("无法创建临时打开目录。")),
+    }
+    let verified = managed_file::directory(&dir).map_err(|_| invalid("无法确认临时打开目录的安全性。"))?;
+    if verified != root.join("TieZ-GPUI-Open") { return Err(invalid("临时打开目录已改变。")); }
+    let _folder = managed_file::lease_directory(&verified).map_err(|_| invalid("无法固定临时打开目录。"))?;
     trim_temp(&dir).map_err(|err| invalid(if err.kind() == std::io::ErrorKind::StorageFull {
         "临时副本已达上限，有身份不符、无法核对或被占用的旧副本，请检查后重试。"
     } else {

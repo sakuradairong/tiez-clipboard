@@ -93,6 +93,8 @@ impl History {
 /// Called before the main connection can modify the database, and after a
 /// complete checkpoint. Uncheckpointed history must never reuse a seal.
 pub(crate) fn source_stamp(dir: &Path) -> Option<String> {
+    #[cfg(windows)]
+    managed_file::local_volume(dir).ok()?;
     let root = managed_file::directory(dir).ok()?;
     for name in ["clipboard.db-wal", "clipboard.db-journal"] {
         match fs::symlink_metadata(root.join(name)) {
@@ -102,6 +104,7 @@ pub(crate) fn source_stamp(dir: &Path) -> Option<String> {
         }
     }
     let mut file = managed_file::open(&root, &root.join("clipboard.db"), OpenOptions::new().read(true)).ok()?;
+    managed_file::require_single_link(&file).ok()?;
     let mut header = [0u8; 100];
     file.read_exact(&mut header).ok()?;
     if !header.starts_with(b"SQLite format 3\0") { return None; }
@@ -307,13 +310,12 @@ fn store_proof(root: &Path, proof: &str) -> Result<()> {
 }
 
 fn cache_path(dir: &Path, create: bool) -> Result<PathBuf> {
+    #[cfg(windows)]
+    managed_file::local_volume(dir)?;
     let parent = managed_file::directory(dir)?;
     let root = parent.join(DIRECTORY);
     #[cfg(windows)]
-    if !matches!(root.components().next(), Some(std::path::Component::Prefix(p))
-        if matches!(p.kind(), std::path::Prefix::Disk(_) | std::path::Prefix::VerbatimDisk(_))) {
-        return Err(invalid().into());
-    }
+    managed_file::local_volume(&root)?;
     if create {
         match fs::create_dir(&root) {
             Ok(()) => {}

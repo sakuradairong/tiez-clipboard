@@ -338,7 +338,9 @@ struct Folder {
 impl Folder {
     fn open(core: &Core) -> AppResult<Self> {
         let data = core.data_dir.0.lock().map_err(|_| changed())?.clone();
+        managed_file::local_volume(&data).map_err(io)?;
         let root = managed_file::directory(&data).map_err(io)?;
+        managed_file::local_volume(&root).map_err(io)?;
         let keep_root = managed_file::lease_directory(&root).map_err(io)?;
         let path = root.join("exchange");
         match fs::create_dir(&path) {

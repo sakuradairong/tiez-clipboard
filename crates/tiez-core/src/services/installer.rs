@@ -4,7 +4,7 @@ use crate::managed_file::{self as managed, OwnedFile};
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Write};
 use std::os::windows::fs::OpenOptionsExt;
-use std::path::{Component, Path, PathBuf, Prefix};
+use std::path::{Path, PathBuf};
 use windows::Win32::Storage::FileSystem::{
     DELETE, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
     FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
@@ -38,11 +38,9 @@ pub struct Package {
 impl Package {
     pub fn create() -> io::Result<Self> {
         let temp = std::env::temp_dir();
-        if !matches!(temp.components().next(), Some(Component::Prefix(p))
-            if matches!(p.kind(), Prefix::Disk(_) | Prefix::VerbatimDisk(_))) {
-            return Err(invalid());
-        }
+        managed::local_volume(&temp)?;
         let parent = managed::directory(&temp)?;
+        managed::local_volume(&parent)?;
         let mut parents = Vec::new();
         let ancestors = parent.ancestors().take_while(|path| path.file_name().is_some()).collect::<Vec<_>>();
         for path in ancestors.into_iter().rev() { parents.push(lease(path, false)?); }

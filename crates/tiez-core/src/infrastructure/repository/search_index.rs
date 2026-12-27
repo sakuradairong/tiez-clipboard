@@ -444,6 +444,11 @@ pub(crate) fn spawn(
     let (wake, requests) = mpsc::sync_channel(1);
     let index = &db.repo.index;
     if let Some(history) = disk::History::bind(dir) { let _ = index.history.set(history); }
+    #[cfg(windows)]
+    if crate::managed_file::local_volume(dir).is_err() {
+        eprintln!("当前数据目录不在本机磁盘，已停用本地搜索缓存。");
+        return;
+    }
     // Install before alignment, capture or extensions can make a first edit.
     if !db.conn.lock().is_ok_and(|conn| tracking::install(&conn, wake).is_ok()) {
         let _ = disk::invalidate(dir);

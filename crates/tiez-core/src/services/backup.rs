@@ -461,6 +461,8 @@ pub fn create_backup(
         return Err(AppError::Validation("备份文件不能保存在 TieZ 管理的缓存、交换或附件目录内。".into()));
     }
 
+    #[cfg(windows)]
+    managed_file::local_volume(&std::env::temp_dir()).map_err(|_| AppError::IO("临时快照只能在本机磁盘生成。".into()))?;
     let temp_root = managed_file::directory(&std::env::temp_dir()).map_err(|_| AppError::IO("临时目录无法确认。".into()))?
         .join(format!("tiez-backup-{}", uuid::Uuid::new_v4()));
     fs::create_dir(&temp_root).map_err(|err| io_error("无法创建备份暂存目录", err))?;

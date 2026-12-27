@@ -28,13 +28,36 @@ pub(crate) fn ambiguous_component(path: &Path) -> bool {
     path.to_string_lossy().split(['/', '\\']).any(|part| part.ends_with([' ', '.']))
 }
 
+/// A drive letter can also denote an SMB/WebDAV mapping. Reject those
+/// before any file lookup, while allowing portable data on removable disks.
+#[cfg(windows)]
+pub(crate) fn local_volume(path: &Path) -> io::Result<()> {
+    use std::path::Prefix;
+    use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+    let mut parts = path.components();
+    let Some(Component::Prefix(prefix)) = parts.next() else { return Err(invalid_path()); };
+    let (Prefix::Disk(disk) | Prefix::VerbatimDisk(disk)) = prefix.kind() else {
+        return Err(invalid_path());
+    };
+    if parts.next() != Some(Component::RootDir) { return Err(invalid_path()); }
+    let drive = [u16::from(disk), 58, 92, 0];
+    // DRIVE_REMOVABLE, DRIVE_FIXED
+    if !matches!(unsafe { GetDriveTypeW(windows::core::PCWSTR(drive.as_ptr())) }, 2 | 3) {
+        return Err(invalid_path());
+    }
+    Ok(())
+}
+
 pub(crate) fn directory(path: &Path) -> io::Result<PathBuf> {
     if ambiguous_component(path) || !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
         return Err(invalid_path());
     }
     // Check each directory itself. A canonical target alone would also
     // accept a junction that happens to lead to another readable directory.
-    for ancestor in path.ancestors().filter(|path| path.has_root()) {
+    // In particular, do not look up a child through a network junction
+    // before inspecting the junction itself.
+    let ancestors = path.ancestors().filter(|path| path.has_root()).collect::<Vec<_>>();
+    for ancestor in ancestors.into_iter().rev() {
         let metadata = fs::symlink_metadata(ancestor)?;
         if !metadata.is_dir() || is_reparse(&metadata) { return Err(invalid_path()); }
     }
