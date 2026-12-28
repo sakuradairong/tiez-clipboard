@@ -119,6 +119,8 @@ pub enum Request {
     CloudNow,
     TransferToggle { enabled: bool, port: u16 },
     TransferIp { ip: String },
+    TransferRefresh,
+    TransferCopy { id: u64 },
     TransferLocation { id: Option<u64> },
     TransferSend { text: String },
     TransferShare { path: String },
@@ -184,6 +186,7 @@ pub struct Hub {
     pub transfer_auto_close: bool,
     pub transfer_auto_copy: bool,
     pub transfer: TransferStatus,
+    pub chat_page: Option<usize>,
     pub emoji_enabled: bool,
     pub emoji_tab: String,
     pub favorites: Vec<String>,
@@ -227,6 +230,7 @@ impl Hub {
             transfer_auto_open: false,
             transfer_auto_close: false,
             transfer_auto_copy: false,
+            chat_page: None,
             transfer: TransferStatus {
                 enabled: false,
                 port: 0,
@@ -234,6 +238,7 @@ impl Hub {
                 ips: Vec::new(),
                 path: String::new(),
                 messages: Vec::new(),
+                devices: 0,
                 error: String::new(),
             },
             emoji_enabled: true,
@@ -251,11 +256,13 @@ impl Hub {
 
     pub fn open(&mut self, lane: Lane) {
         self.editing = None;
+        self.chat_page = None;
         self.lane = Some(lane);
     }
 
     pub fn close(&mut self) {
         self.lane = None;
+        self.chat_page = None;
         self.remove_target = None;
         self.editing = None;
     }
@@ -335,7 +342,8 @@ impl Hub {
             }
         }
         if let Some(status) = reply.transfer {
-            self.transfer_enabled = status.enabled;
+            // transfer_enabled is the persisted boot/retry preference, while
+            // transfer.enabled reflects the listener actually bound now.
             if status.port > 0 {
                 self.transfer_port = status.port.to_string();
             }
@@ -504,6 +512,17 @@ pub fn perform(
             transfer::set_display_ip(ip);
             reply.transfer = Some(transfer::snapshot(core));
         }
+        Request::TransferRefresh => {
+            reply.refresh_settings = false;
+            reply.transfer = Some(transfer::snapshot(core));
+        }
+        Request::TransferCopy { id } => {
+            reply.refresh_settings = false;
+            reply.hint = Some(match transfer::copy_text(runtime, id) {
+                Ok(()) => "已复制完整传输文字。".into(),
+                Err(error) => format!("复制失败：{error}"),
+            });
+        }
         Request::TransferLocation { id } => {
             reply.refresh_settings = false;
             if let Err(error) = transfer::locate(core, id) { reply.hint = Some(format!("定位失败：{error}")); }
@@ -602,6 +621,8 @@ fn write_kind(request: &Request) -> shutdown::WriteKind {
         Request::Boot
         | Request::TransferToggle { .. }
         | Request::TransferIp { .. }
+        | Request::TransferRefresh
+        | Request::TransferCopy { .. }
         | Request::TransferLocation { .. }
         | Request::TransferSend { .. }
         | Request::TransferShare { .. } => shutdown::WriteKind::Transfer,

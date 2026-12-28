@@ -2091,6 +2091,13 @@ impl PanelModel {
             self.tools_open = false; self.action_menu = None; cx.notify(); return;
         }
         if self.settings_open { self.settings_back(window, cx); return; }
+        if self.extensions.lane == Some(crate::extensions::Lane::Transfer) {
+            if self.extensions.editing.take().is_some() { cx.notify(); return; }
+            if !self.transfer_from_emoji && self.extensions.chat_page.take().is_some() {
+                cx.notify();
+                return;
+            }
+        }
         if self.transfer_from_emoji && self.extensions.lane == Some(crate::extensions::Lane::Transfer) {
             self.extensions.close();
             self.toggle_lane(crate::extensions::Lane::Emoji, cx);
@@ -2609,6 +2616,10 @@ impl PanelModel {
             self.extensions.close();
         } else {
             self.extensions.open(lane);
+            if lane == crate::extensions::Lane::Transfer {
+                if self.transfer_from_emoji { self.extensions.chat_page = Some(0); }
+                self.post_ext(crate::extensions::Request::TransferRefresh);
+            }
             if lane == crate::extensions::Lane::Emoji {
                 self.extensions.remove_target = None;
                 self.post_ext(crate::extensions::Request::EmojiRefresh);
@@ -2652,6 +2663,39 @@ impl PanelModel {
         let port = self.extensions.transfer_port.parse().unwrap_or(12345);
         self.post_ext(crate::extensions::Request::TransferToggle { enabled, port });
         cx.notify();
+    }
+
+    pub(crate) fn choose_transfer_path(&mut self, folder: bool, cx: &mut Context<Self>) {
+        use crate::extensions::{Field, Lane};
+        if self.file_picker_active || self.desktop.quitting || self.extensions.editing.is_some()
+            || self.extensions.lane != Some(Lane::Transfer) { return; }
+        self.activate_for_input(cx);
+        self.file_picker_active = true;
+        let epoch = self.panel_epoch;
+        let chat = self.extensions.chat_page;
+        let rx = cx.prompt_for_paths(gpui::PathPromptOptions {
+            files: !folder, directories: folder, multiple: false,
+            prompt: Some(if folder { tr("选择接收目录") } else { tr("选择共享文件") }.into()),
+        });
+        cx.spawn(async move |this, cx| {
+            let result = rx.await;
+            let _ = this.update_in(cx, |m, window, cx| {
+                m.file_picker_active = false;
+                if m.desktop.quitting || !m.visible || m.settings_open || m.desktop.open || m.panel_epoch != epoch
+                    || m.extensions.lane != Some(Lane::Transfer) || m.extensions.chat_page != chat
+                    || m.extensions.editing.is_some() { return; }
+                match result {
+                    Ok(Ok(Some(paths))) if paths.len() == 1 && paths[0].to_str().is_some() => {
+                        let field = if folder { Field::TransferPath } else { Field::TransferFile };
+                        m.edit_extension(field, paths[0].display().to_string(), false, window, cx);
+                        m.status_hint = Some(tr("请核对路径，按 Enter 确认。").into());
+                    }
+                    Ok(Ok(None)) => {}
+                    _ => m.status_hint = Some(tiez_core::error::AppError::IO("未能选择有效路径，请重新选择。".into()).to_string()),
+                }
+                cx.notify();
+            });
+        }).detach();
     }
 
     pub fn set_emoji_tab(&mut self, tab: &str, cx: &mut Context<Self>) {

@@ -58,6 +58,7 @@ pub struct Status {
     pub ips: Vec<String>,
     pub path: String,
     pub messages: Vec<Preview>,
+    pub devices: usize,
     pub error: String,
 }
 
@@ -148,6 +149,7 @@ pub fn snapshot(core: &Core) -> Status {
         ips,
         path,
         messages: previews(),
+        devices: if port == 0 { 0 } else { state.devices.lock().map(|d| d.len()).unwrap_or(0) },
         error,
     }
 }
@@ -228,6 +230,14 @@ pub fn send_text(text: String) -> AppResult<()> {
     }
     push_message("out", "text", text, "pc", "电脑", None);
     Ok(())
+}
+
+pub fn copy_text(runtime: &'static tokio::runtime::Runtime, id: u64) -> AppResult<()> {
+    let text = server().messages.lock()?.iter().find(|row| row.id == id && row.file.is_none())
+        .map(|row| row.content.clone())
+        .ok_or_else(|| AppError::Validation("传输文字不存在或已过期。".into()))?;
+    runtime.block_on(tiez_core::services::clipboard_ops::set_plain_text_from_app(&text))
+        .map_err(|_| AppError::IO("无法写入剪贴板，请稍后重试。".into()))
 }
 
 pub fn share_file(core: &Core, path: String) -> AppResult<()> {
@@ -393,7 +403,6 @@ async fn handle_client(mut stream: TcpStream, core: Core, mut lifetime: tokio::s
             write_response(&mut stream, 200, "text/html; charset=utf-8", PAGE.as_bytes()).await?;
         }
         ("GET", "/poll") => {
-            touch_activity();
             let last = query_value(query, "last_id").and_then(|v| v.parse().ok()).unwrap_or(0);
             let body = serde_json::to_vec(&poll_messages(last)).unwrap_or_else(|_| b"[]".to_vec());
             write_response(&mut stream, 200, "application/json", &body).await?;
@@ -544,7 +553,10 @@ async fn handle_ws(stream: &mut TcpStream, head: &str, mut lifetime: tokio::sync
                         touch_activity();
                         let Ok(text) = String::from_utf8(frame.payload) else { continue };
                         if let Ok(WsIncoming::Identity { device_id, device_name }) = serde_json::from_str(&text) {
-                            remember_device(&device_id, &device_name);
+                            if device_id.is_empty() || device_id.len() > 128 || device_name.len() > 256
+                                || device_id.contains(char::is_control) || device_name.contains(char::is_control)
+                                || current.as_ref().is_some_and(|id| id != &device_id) { break; }
+                            if !remember_device(&device_id, &device_name, current.is_some()) { break; }
                             current = Some(device_id);
                         }
                     }
@@ -629,11 +641,14 @@ fn ws_accept(key: &str) -> String {
     base64::Engine::encode(&base64::engine::general_purpose::STANDARD, digest)
 }
 
-fn remember_device(id: &str, name: &str) {
+fn remember_device(id: &str, name: &str, existing: bool) -> bool {
     if let Ok(mut devices) = server().devices.lock() {
+        if !existing && (devices.len() >= 64 || devices.contains_key(id)) { return false; }
         devices.insert(id.to_string(), OnlineDevice { id: id.to_string(), name: name.to_string(), last_seen: now_ms() });
         publish_devices(&devices);
+        return true;
     }
+    false
 }
 
 fn forget_device(id: &str) {
@@ -887,6 +902,7 @@ fn poll_messages(last_id: u64) -> Vec<ChatMessage> {
 }
 
 fn push_message(direction: &str, kind: &str, content: String, sender_id: &str, sender_name: &str, file: Option<SharedFile>) {
+    touch_activity();
     let state = server();
     let Ok(mut messages) = state.messages.lock() else { return };
     let id = {
@@ -1133,27 +1149,82 @@ button{background:#6ea8fe;color:#111;border:0;border-radius:8px;padding:8px 12px
 #log div{padding:8px 0;border-bottom:1px solid #333;word-break:break-all}
 </style></head><body><main>
 <h1>局域网文件传输</h1>
-<p>把文字或文件发到这台电脑。大文件请一次传完，此页不使用分片。</p>
+<p>同一网络的设备可以读取传输内容。仅在可信网络使用。单个文件最大 256 MiB。</p>
 <form id="text"><textarea id="content" rows="3" placeholder="要发送的文字"></textarea><button>发送文字</button></form>
 <form id="file"><input id="pick" type="file"><button>发送文件</button></form>
+<p id="status" role="status"></p>
 <section><h2>记录</h2><div id="log">等待消息…</div></section>
 <script>
-let last=0;
-document.getElementById('text').onsubmit=async(e)=>{e.preventDefault();
- const content=document.getElementById('content').value;
- if(!content.trim())return;
- await fetch('/send_text',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({content,sender_id:'phone',sender_name:'手机'})});
- document.getElementById('content').value='';};
-document.getElementById('file').onsubmit=async(e)=>{e.preventDefault();
- const file=document.getElementById('pick').files[0]; if(!file)return;
- const body=new FormData(); body.append('sender_id','phone'); body.append('sender_name','手机'); body.append('file',file,file.name);
- await fetch('/upload',{method:'POST',body});};
-async function poll(){try{const res=await fetch('/poll?last_id='+last); const rows=await res.json();
- if(rows.length){last=rows[rows.length-1].id; const log=document.getElementById('log'); log.innerHTML='';
-  for(const row of rows){const div=document.createElement('div');
-   div.textContent=(row.direction==='out'?'电脑':'对方')+' · '+(row.msg_type)+' · '+(row.content.startsWith('/download/')?row.content:row.content.slice(0,180));
-   if(row.content.startsWith('/download/')){const a=document.createElement('a'); a.href=row.content; a.textContent=' 下载'; a.style.color='#9cf'; div.appendChild(a);} log.appendChild(div);}}}catch(e){}
- setTimeout(poll,2000);} poll();
+const nonce=()=>crypto.getRandomValues(new Uint32Array(4)).join('-');
+const sender_id=nonce(),sender_name='手机';
+const statusLine=document.getElementById('status');
+const ws=new WebSocket('ws://'+location.host+'/ws');
+ws.onopen=()=>ws.send(JSON.stringify({type:'identity',device_id:sender_id,device_name:sender_name}));
+window.addEventListener('pagehide',()=>ws.close());
+async function post(target,body,headers){
+ const response=await fetch(target,{method:'POST',body,headers});
+ if(!response.ok)throw new Error();
+}
+document.getElementById('text').onsubmit=async e=>{
+ e.preventDefault();
+ const input=document.getElementById('content'),button=e.target.querySelector('button'),content=input.value;
+ if(!content.trim()||button.disabled)return;
+ button.disabled=true;
+ try{
+  await post('/send_text',JSON.stringify({content,sender_id,sender_name}),{'Content-Type':'application/json'});
+  if(input.value===content)input.value='';
+  statusLine.textContent='文字已送达';
+ }catch{statusLine.textContent='发送失败，请检查连接和内容长度。'}
+ finally{button.disabled=false;}
+};
+document.getElementById('file').onsubmit=async e=>{
+ e.preventDefault();
+ const file=document.getElementById('pick').files[0],button=e.target.querySelector('button');
+ if(!file||button.disabled)return;
+ if(file.size>256*1024*1024){statusLine.textContent='文件超过 256 MiB。';return;}
+ const upload_id=nonce(),partSize=4*1024*1024,total_chunks=Math.max(1,Math.ceil(file.size/partSize));
+ button.disabled=true;
+ try{
+  for(let chunk_index=0;chunk_index<total_chunks;chunk_index++){
+   statusLine.textContent='正在发送 '+(chunk_index+1)+' / '+total_chunks;
+   const body=new FormData();
+   body.append('metadata',JSON.stringify({upload_id,chunk_index,total_chunks,file_name:file.name,
+    sender_id,sender_name,total_size:file.size,content_type:file.type}));
+   body.append('data',file.slice(chunk_index*partSize,(chunk_index+1)*partSize),'part');
+   await post('/upload_chunk',body);
+  }
+  statusLine.textContent='文件已送达';
+ }catch{statusLine.textContent='发送失败，请检查连接、文件名和电脑上的接收目录。'}
+ finally{button.disabled=false;}
+};
+let last=0,failures=0;
+async function poll(){
+ try{
+  const response=await fetch('/poll?last_id='+last,{cache:'no-store'});
+  if(!response.ok)throw new Error();
+  const rows=await response.json(),log=document.getElementById('log');
+  if(!last&&rows.length)log.replaceChildren();
+  for(const row of rows){
+   const div=document.createElement('div');
+   const prefix=(row.direction==='out'?'电脑':'对方')+' · ';
+   if(row.msg_type!=='text'&&row.content.startsWith('/download/dl_')){
+    const link=document.createElement('a');
+    const url=new URL(row.content,location.origin);
+    link.href=url.href;
+    link.textContent='下载 '+(url.searchParams.get('name')||'文件');link.style.color='#9cf';
+    div.append(prefix,link);
+   }else{div.textContent=prefix+row.content.slice(0,2048);}
+   log.prepend(div);
+   if(log.childElementCount>300)log.lastElementChild.remove();
+   last=row.id;
+  }
+  failures=0;
+ }catch{
+  if(++failures>=3){statusLine.textContent='已断开。请重新打开服务后刷新本页。';ws.close();return;}
+ }
+ setTimeout(poll,2000);
+}
+poll();
 </script></main></body></html>"#;
 
 fn copy_received_text(text: &str) {

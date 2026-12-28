@@ -341,13 +341,9 @@ pub fn set_file_server_auto_close(
     db_state: &DbState,
     enabled: bool,
 ) -> AppResult<()> {
-    state
-        .file_server_auto_close
-        .store(enabled, Ordering::Relaxed);
-    db_state
-        .settings_repo
-        .set("file_transfer_auto_close", &enabled.to_string())
-        .map_err(AppError::from)
+    db_state.settings_repo.set("file_transfer_auto_close", &enabled.to_string())?;
+    state.file_server_auto_close.store(enabled, Ordering::Relaxed);
+    Ok(())
 }
 
 pub fn set_file_transfer_auto_open(db_state: &DbState, enabled: bool) -> AppResult<()> {
@@ -406,14 +402,9 @@ pub fn set_auto_copy_file(
     db_state: &DbState,
     enabled: bool,
 ) -> AppResult<()> {
+    db_state.settings_repo.set("file_transfer_auto_copy", &enabled.to_string())?;
     state.auto_copy_file.store(enabled, Ordering::Relaxed);
-    db_state
-        .settings_repo
-        .set(
-            "file_transfer_auto_copy",
-            if enabled { "true" } else { "false" },
-        )
-        .map_err(AppError::from)
+    Ok(())
 }
 
 pub fn set_silent_start(state: &SettingsState, db_state: &DbState, enabled: bool) -> AppResult<()> {

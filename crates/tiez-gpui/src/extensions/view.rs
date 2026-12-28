@@ -98,6 +98,9 @@ fn render_cloud(model: &mut PanelModel, window: &mut Window, cx: &mut Context<Pa
 }
 
 fn render_transfer(model: &mut PanelModel, window: &mut Window, cx: &mut Context<PanelModel>) -> gpui::Div {
+    if let Some(page) = model.extensions.chat_page {
+        return render_chat(model, page, window, cx);
+    }
     let running = model.extensions.transfer.enabled;
     let auto_open = model.extensions.transfer_auto_open;
     let auto_close = model.extensions.transfer_auto_close;
@@ -145,12 +148,24 @@ fn render_transfer(model: &mut PanelModel, window: &mut Window, cx: &mut Context
                 this.save_flag("file_transfer_auto_close", next, cx);
             }))),
     );
+    let accent = cx.theme().accent;
+    body = body.child(h_flex().gap_1().flex_wrap()
+        .child(relay_button("open-chat", tr("打开传输会话"), accent, cx.listener(|m, _, _, cx| {
+            if m.extensions.editing.is_some() || m.file_picker_active { return; }
+            m.extensions.chat_page = Some(0);
+            m.post_ext(crate::extensions::Request::TransferRefresh);
+            cx.notify();
+        })))
+        .when(!running && model.extensions.transfer_enabled, |row| row.child(
+            relay_button("disable-retry", tr("取消自动重试"), accent, cx.listener(|m, _, _, cx| m.toggle_transfer(false, cx))))));
     body = body.child(field_row(model, Field::TransferPort, cx));
     body = body.child(field_row(model, Field::TransferPath, cx));
     body = body.child(note(&format!("{} · {path}", tr("保存目录"))));
-    body = body.child(relay_button("open-transfer", tr("打开保存文件夹"), cx.theme().accent, cx.listener(|m, _, _, _| {
-        m.post_ext(crate::extensions::Request::TransferLocation { id: None });
-    })));
+    body = body.child(h_flex().gap_1().flex_wrap()
+        .child(relay_button("pick-folder", tr("选择接收目录"), accent, cx.listener(|m, _, _, cx| m.choose_transfer_path(true, cx))))
+        .child(relay_button("open-transfer", tr("打开保存文件夹"), accent, cx.listener(|m, _, _, _| {
+            m.post_ext(crate::extensions::Request::TransferLocation { id: None });
+        }))));
     body = body.child(note(&page));
     if auto_close {
         body = body.child(note(tr("开启后，5 分钟没有活动会自动关闭接收服务。")));
@@ -186,9 +201,7 @@ fn render_transfer(model: &mut PanelModel, window: &mut Window, cx: &mut Context
         );
     }
     body = body.child(ip_row);
-    body = body.child(field_row(model, Field::TransferChat, cx));
-    body = body.child(field_row(model, Field::TransferFile, cx));
-    body = body.child(note(tr("把文件拖到路径行只填入路径，按 Enter 才会读取或发送。不打开系统文件框。")));
+    body = body.child(transfer_composer(model, cx));
     body = body.child(note(tr("剪贴板接力 · 在常规设置指定收发热键，在云同步填写 HTTPS WebDAV 地址和账户。两端应手动导入相同的共享密钥。")));
     body = body.child(note(&model.extensions.relay_status));
     let theme_accent = cx.theme().accent;
@@ -233,6 +246,66 @@ fn render_transfer(model: &mut PanelModel, window: &mut Window, cx: &mut Context
         cx,
         body,
     )
+}
+
+fn transfer_composer(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> gpui::Div {
+    v_flex().w_full().flex_none().gap_1()
+        .child(field_row(model, Field::TransferChat, cx))
+        .child(field_row(model, Field::TransferFile, cx))
+        .child(h_flex().child(relay_button("pick-file", tr("选择共享文件"), cx.theme().accent,
+            cx.listener(|m, _, _, cx| m.choose_transfer_path(false, cx)))))
+        .child(note(tr("拖入或选择文件只填入路径，按 Enter 才会读取并共享。")))
+}
+
+fn render_chat(model: &mut PanelModel, page: usize, window: &mut Window, cx: &mut Context<PanelModel>) -> gpui::Div {
+    use crate::extensions::Request;
+    const PAGE: usize = 12;
+    let theme = cx.theme().clone();
+    let server = &model.extensions.transfer;
+    let address = if server.enabled {
+        format!("http://{}:{}/ · {} {}", server.ip, server.port, tr("已连接的会话"), server.devices)
+    } else { tr("接收服务未开启").into() };
+    let count = server.messages.len();
+    let pages = count.div_ceil(PAGE).max(1);
+    let page = page.min(pages - 1);
+    let records: Vec<_> = server.messages.iter().rev().skip(page * PAGE).take(PAGE).cloned().collect();
+    let mut rows = v_flex().w_full().gap_2()
+        .when(count == 0, |rows| rows.child(note(tr("还没有传输记录。"))));
+    for row in records {
+        let id = row.id;
+        let sender = if row.outgoing { tr("本机") } else { &row.sender };
+        let label = if row.file { tr("定位") } else { tr("复制全文") };
+        let file = row.file;
+        let action = relay_button("chat-action", label, theme.accent, cx.listener(move |m, _, _, _| {
+            m.post_ext(if file { Request::TransferLocation { id: Some(id) } } else { Request::TransferCopy { id } });
+        }));
+        rows = rows.child(v_flex().id(SharedString::from(format!("chat-{id}"))).w_full().flex_none()
+            .p_2().rounded_md().gap_1()
+            .bg(if row.outgoing { theme.accent.opacity(0.10) } else { theme.secondary })
+            .child(h_flex().w_full().gap_1()
+                .child(div().flex_1().min_w_0().truncate().text_size(px(11.)).text_color(theme.muted_foreground)
+                    .child(SharedString::from(format!("#{id} · {sender}"))))
+                .child(action))
+            .child(div().w_full().min_w_0().overflow_hidden().text_size(px(12.)).child(SharedString::from(row.content))));
+    }
+    let nav = h_flex().gap_1().flex_wrap()
+        .child(relay_button("chat-read", tr("刷新会话"), theme.accent, cx.listener(|m, _, _, cx| {
+            m.extensions.chat_page = Some(0);
+            m.post_ext(Request::TransferRefresh);
+            cx.notify();
+        })))
+        .when(page > 0, |nav| nav.child(relay_button("chat-prev", tr("上一页"), theme.accent,
+            cx.listener(move |m, _, _, cx| { m.extensions.chat_page = Some(page - 1); cx.notify(); }))))
+        .child(note(&format!("{} / {pages}", page + 1)))
+        .when(page + 1 < pages, |nav| nav.child(relay_button("chat-next", tr("下一页"), theme.accent,
+            cx.listener(move |m, _, _, cx| { m.extensions.chat_page = Some(page + 1); cx.notify(); }))));
+    let body = v_flex().w_full().gap_2()
+        .child(note(&address))
+        .child(transfer_composer(model, cx))
+        .child(nav)
+        .child(note(tr("最近 300 条，内容合计最多 32 MiB。每条预览最多 512 字。")))
+        .child(rows);
+    lane_shell(tr("传输会话"), tr("同一网络的设备可读取传输内容。仅在可信网络使用。"), model, window, cx, body)
 }
 
 fn render_ocr(model: &mut PanelModel, window: &mut Window, cx: &mut Context<PanelModel>) -> gpui::Div {
@@ -320,7 +393,10 @@ fn lane_shell(
         .child(note(intro))
         .child(
             div()
-                .id("ext-scroll")
+                .id(SharedString::from(match model.extensions.chat_page {
+                    Some(page) if model.extensions.lane == Some(Lane::Transfer) => format!("chat-scroll-{page}"),
+                    _ => "ext-scroll".to_owned(),
+                }))
                 .w_full().flex_1()
                 .min_h_0()
                 .overflow_y_scroll()
@@ -364,7 +440,7 @@ fn draft_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElement
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _e, window, cx| {
                     this.commit_extension_draft(window, cx);
                 }))
-                .child(tr("保存")),
+                .child(match field { Field::TransferChat => tr("发送"), Field::TransferFile => tr("确认共享"), _ => tr("保存") }),
         )
         .child(
             div()
@@ -443,7 +519,7 @@ fn relay_button(
     on_click: impl Fn(&gpui::MouseDownEvent, &mut Window, &mut gpui::App) + 'static,
 ) -> AnyElement {
     let accent = accent.into();
-    div()
+    crate::ui::keyboard_button(div()
         .id(id)
         .cursor_pointer()
         .px_2()
@@ -453,8 +529,7 @@ fn relay_button(
         .border_color(accent.opacity(0.5))
         .text_size(px(12.))
         .text_color(accent)
-        .hover(|style| style.bg(accent.opacity(0.12)))
-        .on_mouse_down(gpui::MouseButton::Left, on_click)
+        .hover(|style| style.bg(accent.opacity(0.12))), accent, on_click)
         .child(label)
         .into_any_element()
 }

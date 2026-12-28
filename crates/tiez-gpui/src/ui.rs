@@ -126,6 +126,7 @@ fn render_header(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
     let title = if settings_open { model.settings_page.as_ref().map(|p| p.read(cx).title()).unwrap_or(tr("设置")) }
         else { match model.extensions.lane {
             Some(crate::extensions::Lane::Cloud) => tr("云端同步"),
+            Some(crate::extensions::Lane::Transfer) if model.extensions.chat_page.is_some() => tr("传输会话"),
             Some(crate::extensions::Lane::Transfer) => tr("局域网文件传输"),
             Some(crate::extensions::Lane::Emoji) => tr("表情包"),
             Some(crate::extensions::Lane::Ocr) => tr("图片识别"),
@@ -150,7 +151,7 @@ fn render_header(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
             .child(icon_button("panel-tools", "more", tr("更多工具"), if model.tools_open { accent } else { muted },
                 cx.listener(|m, _, w, cx| m.open_tools(w, cx))))
             .child(icon_button("settings", "settings", tr("设置 · Alt+S"), muted, cx.listener(|m, _, w, cx| m.on_open_settings(&crate::model::OpenSettingsAct, w, cx)))))
-        .when(!settings_open && model.extensions.transfer_enabled
+        .when(!settings_open && model.extensions.transfer.enabled
             && model.extensions.lane == Some(crate::extensions::Lane::Emoji), |row| row
             .child(icon_button("emoji-chat", "chat", tr("局域网文件传输"), muted,
                 cx.listener(|m, _, _, cx| m.toggle_lane(crate::extensions::Lane::Transfer, cx)))))
