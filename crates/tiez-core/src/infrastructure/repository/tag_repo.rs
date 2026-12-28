@@ -3,7 +3,7 @@ use crate::domain::models::ClipboardEntry;
 use crate::infrastructure::encryption;
 use crate::infrastructure::repository::clipboard_repo::SqliteClipboardRepository;
 use rusqlite::{params, Connection};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 use super::clipboard_repo::next_row_revision;
 
@@ -221,32 +221,21 @@ impl SqliteTagRepository {
         };
 
         let clipboard_repo = SqliteClipboardRepository::new(self.conn.clone());
-        let mut cleanup_paths = HashSet::new();
-        if let Some(dir) = data_dir {
-            let attachments_dir = dir.join("attachments");
-            for &id in &entries {
-                cleanup_paths.extend(clipboard_repo.attachment_cleanup_paths(&tx, id, &attachments_dir)?);
-            }
-        }
+        let mut pending = super::clipboard_repo::PendingAttachments::default();
 
         // Tombstones, entry metadata/history, normalized tags, and the saved tag
         // are one database unit. Filesystem cleanup is deliberately deferred until
         // after commit so a database rollback never leaves retained rows without files.
         for &id in &entries {
             Self::current_tags(&tx, id)?;
-            clipboard_repo.delete_with_conn(&tx, id, None)?;
+            clipboard_repo.delete_with_conn(&tx, id, data_dir.map(|_| &mut pending))?;
         }
         tx.execute("DELETE FROM saved_tags WHERE name = ?", params![name])
             .map_err(|e| e.to_string())?;
         tx.commit().map_err(|e| e.to_string())?;
 
-        if let Some(dir) = data_dir {
-            clipboard_repo.cleanup_unreferenced_attachment_paths_with_conn(
-                &conn,
-                cleanup_paths,
-                &dir.join("attachments"),
-            );
-        }
+        drop(conn);
+        if let Some(dir) = data_dir { pending.finish(&clipboard_repo, &dir.join("attachments")); }
         Ok(())
     }
 

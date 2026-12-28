@@ -561,10 +561,13 @@ impl PipelineStage for PersistenceStage {
                 if needs_stored_metadata && db_state.repo.read_capture_metadata(&conn, entry).is_err() {
                     ctx.core.host.publish(crate::Event::ClipboardChanged);
                 }
+                let mut pending = crate::infrastructure::repository::clipboard_repo::PendingAttachments::default();
                 if let Ok(deleted_ids) = db_state
                     .repo
-                    .enforce_limit_with_conn(&conn, Some(&data_dir))
+                    .enforce_limit_with_conn(&conn, Some(&mut pending))
                 {
+                    drop(conn);
+                    pending.finish(&db_state.repo, &data_dir.join("attachments"));
                     for rid in deleted_ids {
                         crate::services::clipboard::invalidate_capture_dedup();
                         ctx.core.host.publish(crate::Event::ClipboardRemoved(rid));

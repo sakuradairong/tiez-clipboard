@@ -15,6 +15,9 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 use urlencoding::decode;
 
+mod attachments;
+pub(crate) use attachments::{before_reference_write, PendingAttachments};
+
 const RICH_IMAGE_FALLBACK_PREFIX: &str = "<!--TIEZ_RICH_IMAGE:";
 const RICH_IMAGE_FALLBACK_SUFFIX: &str = "-->";
 
@@ -445,114 +448,6 @@ impl SqliteClipboardRepository {
         rows.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())
     }
 
-    /// Applies one remote logical deletion. A committed application is
-    /// receipted in the local `settings` table by the quadruple that names the
-    /// deletion in every operation log and history snapshot, so a replay of the
-    /// same deletion never selects another row holding the same content. The
-    /// receipt outlives its attachment cleanup and is never synchronized.
-    pub(crate) fn delete_for_sync(
-        &self, kind: &str, hash: i64, hash_version: i64, deleted_at: i64, data_dir: &std::path::Path,
-    ) -> Result<Option<(i64, Result<(), String>)>, String> {
-        let mut conn = self.conn.lock().map_err(|err| err.to_string())?;
-        let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
-            .map_err(|err| err.to_string())?;
-        let root = data_dir.join("attachments");
-        let receipt = sync_delete_receipt(kind, hash_version, hash, deleted_at);
-        let cleanup_key = sync_cleanup_key(kind, hash, deleted_at);
-        if setting_value(&tx, &receipt)?.is_some() {
-            // Already applied, with or without an attachment. Only the
-            // registered attachment cleanup is resumed; no row is selected.
-            if let Some(raw) = setting_value(&tx, &cleanup_key)? {
-                let files = serde_json::from_str(&raw).map_err(|_| "同步附件清理记录无法解析。")?;
-                self.finish_sync_cleanup(&tx, &root, &cleanup_key, files, true)?;
-                tx.commit().map_err(|err| err.to_string())?;
-            }
-            return Ok(None);
-        }
-        let selected = {
-            let mut stmt = tx.prepare_cached(&format!(
-                "SELECT ch.id, ({} AND ch.is_pinned = 0), MAX(ch.timestamp, ch.sync_updated_at)
-                 FROM clipboard_history ch WHERE ch.content_type = ?1 AND ch.content_hash = ?2
-                 ORDER BY ch.id DESC LIMIT 1", crate::database::public_history_payload_sql()
-            )).map_err(|err| err.to_string())?;
-            let mut rows = stmt.query(params![kind, hash]).map_err(|err| err.to_string())?;
-            rows.next().map_err(|err| err.to_string())?.map(|row| -> rusqlite::Result<_> {
-                Ok((row.get::<_, i64>(0)?, row.get::<_, bool>(1)?, row.get::<_, i64>(2)?))
-            }).transpose().map_err(|err| err.to_string())?
-        };
-        let Some((id, true, version)) = selected else { return Ok(None); };
-        if version > deleted_at { return Ok(None); }
-        let candidates = self.collect_managed_deletion_candidates(&tx, id, &root, true)?;
-        self.delete_with_conn(&tx, id, None)?;
-        // Register only managed file names with their identities, each proven
-        // to be the image its name denotes before this transaction commits. A
-        // failed commit must never leave a live history row or a registered
-        // file pointing at a deleted one.
-        let mut files = std::collections::BTreeMap::new();
-        for path in self.unreferenced_paths(&tx, candidates, &root, true)? {
-            match crate::services::local_image_resource::VerifiedAttachment::open(&root, &path, None) {
-                Ok(attachment) => {
-                    let name = path.file_name().and_then(|s| s.to_str()).ok_or("同步附件名称无效。")?;
-                    files.insert(name.to_owned(), attachment.identity().to_string());
-                }
-                // Already gone: nothing is left to remove for this deletion.
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                // Occupied, replaced, or not the image its name denotes. The
-                // file stays, and the rollback keeps the history row as well.
-                Err(_) => return Err(SYNC_ATTACHMENT_UNVERIFIED.into()),
-            }
-        }
-        tx.execute("INSERT INTO settings(key,value) VALUES (?1,?2)", params![receipt, now_ms().to_string()])
-            .map_err(|err| err.to_string())?;
-        if !files.is_empty() {
-            let raw = serde_json::to_string(&files).map_err(|_| "无法登记同步附件清理。")?;
-            tx.execute("INSERT INTO settings(key,value) VALUES (?1,?2)", params![cleanup_key, raw])
-                .map_err(|err| err.to_string())?;
-        }
-        tx.commit().map_err(|err| err.to_string())?;
-        // Notify the host of the committed row even on a subsequent IO error.
-        let cleanup = self.finish_sync_cleanup(&conn, &root, &cleanup_key, files, false);
-        Ok(Some((id, cleanup)))
-    }
-
-    /// Removes the registered attachments of a committed sync deletion and
-    /// then, only on success, its registration. The applied-deletion receipt
-    /// is a different `settings` row and is kept.
-    fn finish_sync_cleanup(
-        &self, conn: &Connection, root: &std::path::Path, key: &str,
-        files: std::collections::BTreeMap<String, String>, retry: bool,
-    ) -> Result<(), String> {
-        if files.is_empty() { return Ok(()); }
-        let mut paths = Vec::new();
-        for name in files.keys() {
-            let path = std::path::Path::new(name);
-            if path.file_name() != Some(std::ffi::OsStr::new(name))
-                || !crate::managed_file::managed_image_name(path)
-            {
-                return Err("同步附件清理记录中的文件名无效。".into());
-            }
-            paths.push(root.join(name));
-        }
-        // The first pass still holds the same connection lock. On replay
-        // another capture may now own a reference to the file.
-        if retry { paths = self.unreferenced_paths(conn, paths, root, true)?; }
-        for path in paths {
-            let name = path.file_name().and_then(|s| s.to_str()).ok_or("同步附件清理记录中的文件名无效。")?;
-            let expected = files.get(name).and_then(|s| s.parse::<u128>().ok())
-                .ok_or("同步附件清理身份无效，文件保留，清理进度保留。")?;
-            // First pass and replay share one check: the handle must be the
-            // registered file and still the image its name denotes.
-            match crate::services::local_image_resource::VerifiedAttachment::open(root, &path, Some(expected)) {
-                Ok(attachment) => attachment.delete().map_err(|_| SYNC_ATTACHMENT_RETAINED.to_owned())?,
-                // Already gone: nothing is left to remove for this deletion.
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
-                Err(_) => return Err(SYNC_ATTACHMENT_RETAINED.into()),
-            }
-        }
-        conn.execute("DELETE FROM settings WHERE key=?1", [key]).map_err(|err| err.to_string())?;
-        Ok(())
-    }
-
     pub fn encrypt_entry_with_conn(&self, conn: &Connection, id: i64) -> Result<(), String> {
         let (content_raw, preview_raw, html_raw, content_type, content_hash, hash_version): (
             String,
@@ -861,37 +756,6 @@ impl SqliteClipboardRepository {
         }
     }
 
-    pub(crate) fn attachment_cleanup_paths(
-        &self, conn: &Connection, id: i64, root: &std::path::Path,
-    ) -> Result<Vec<PathBuf>, String> {
-        self.collect_managed_deletion_candidates(conn, id, root, false)
-    }
-
-    /// Only a row that itself is a managed image attachment can hand a file to
-    /// cleanup: an image this app staged, or one the typed sync importer saved
-    /// as managed. File lists and rich text fallbacks still protect the files
-    /// they name but never own one; legacy sync image paths stay unverifiable.
-    /// `strict` refuses a reference that cannot be read instead of ignoring it.
-    fn collect_managed_deletion_candidates(
-        &self, conn: &Connection, id: i64, root: &std::path::Path, strict: bool,
-    ) -> Result<Vec<PathBuf>, String> {
-        use crate::domain::models::{is_sync_source, CLOUD_MANAGED_IMAGE_SOURCE};
-        let (content, external, kind, source): (String, bool, String, String) = conn.query_row(
-            "SELECT content, is_external, content_type, source_app
-             FROM clipboard_history WHERE id = ?1",
-            [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
-        ).map_err(|err| err.to_string())?;
-        if kind != "image" || (is_sync_source(&source) && source != CLOUD_MANAGED_IMAGE_SOURCE) {
-            return Ok(Vec::new());
-        }
-        let mut paths = Vec::new();
-        let readable = self.visit_attachment_references(&content, None, external, &kind, &source, |path| {
-            if path.starts_with(root) { paths.push(path.to_path_buf()); }
-        });
-        if strict && !readable { return Err("无法核对待删除历史的附件引用。".into()); }
-        Ok(paths)
-    }
-
     /// Deletion candidates and live references both use persisted provenance.
     /// False means at least one authorized reference could not be interpreted.
     fn visit_attachment_references(
@@ -920,28 +784,9 @@ impl SqliteClipboardRepository {
         true
     }
 
-    pub fn cleanup_unreferenced_attachment_paths_with_conn(
-        &self,
-        conn: &Connection,
-        cleanup_paths: impl IntoIterator<Item = PathBuf>,
-        attachments_dir: &std::path::Path,
-    ) {
-        let Ok(paths) = self.unreferenced_paths(conn, cleanup_paths, attachments_dir, false) else {
-            eprintln!("Attachment cleanup retained files after an unreadable reference.");
-            return;
-        };
-        for path in paths {
-            if let Err(err) = crate::managed_file::remove(attachments_dir, &path) {
-                if err.kind() != std::io::ErrorKind::NotFound {
-                    eprintln!("Attachment cleanup could not verify or remove a managed file.");
-                }
-            }
-        }
-    }
-
     fn unreferenced_paths(
-        &self, conn: &Connection, cleanup_paths: impl IntoIterator<Item = PathBuf>,
-        attachments_dir: &std::path::Path, strict: bool,
+        &self, check: &attachments::ReferenceCheck, cleanup_paths: impl IntoIterator<Item = PathBuf>,
+        attachments_dir: &std::path::Path, strict: bool, skip: Option<i64>,
     ) -> Result<Vec<PathBuf>, String> {
         let mut removable = Vec::new();
         let cleanup_paths: HashSet<PathBuf> = cleanup_paths
@@ -954,18 +799,17 @@ impl SqliteClipboardRepository {
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(removable),
             Err(_) => return Err("无法核对附件目录。".into()),
         };
-        let references = self.remaining_references(conn, attachments_dir, &root)?;
+        let references = self.remaining_references(check, attachments_dir, &root, skip)?;
         for path in cleanup_paths {
-            let identity = match std::fs::canonicalize(&path) {
-                Ok(identity) => identity,
-                // Already gone: nothing is left to remove.
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => continue,
-                Err(_) => {
-                    if strict { return Err("无法核对待清理的同步附件路径。".into()); }
-                    eprintln!("Skipped attachment cleanup for an unverified path.");
-                    continue;
-                }
-            };
+            if !crate::managed_file::managed_image_name(&path) { continue; }
+            if path.parent() != Some(attachments_dir) || crate::managed_file::ambiguous_component(&path) {
+                if strict { return Err(SYNC_ATTACHMENT_UNVERIFIED.into()); }
+                continue;
+            }
+            // Do not resolve a candidate through an untrusted leaf, even
+            // just to test existence. RemovalHandle verifies this exact
+            // spelling and parent on the one handle that may delete it.
+            let identity = root.join(path.file_name().ok_or(SYNC_ATTACHMENT_UNVERIFIED)?.to_ascii_lowercase());
             match references.has_remaining_references(&path, &identity) {
                 Ok(false) => {}
                 // A remaining row still names this file.
@@ -975,10 +819,6 @@ impl SqliteClipboardRepository {
                     eprintln!("Attachment cleanup retained a file with an unverified surviving reference.");
                     continue;
                 }
-            }
-            if !crate::managed_file::managed_image_name(&path) {
-                eprintln!("Skipped attachment cleanup for an unmanaged file name.");
-                continue;
             }
             removable.push(path);
         }
@@ -991,35 +831,42 @@ impl SqliteClipboardRepository {
     /// any image of that kind and is kept as uncertain. Every remaining row of
     /// every type is read; one that cannot be interpreted fails the scan.
     fn remaining_references(
-        &self, conn: &Connection, attachments_dir: &std::path::Path, root: &std::path::Path,
+        &self, check: &attachments::ReferenceCheck, attachments_dir: &std::path::Path,
+        root: &std::path::Path, skip: Option<i64>,
     ) -> Result<RemainingReferences, String> {
-        let mut stmt = conn.prepare(
-            "SELECT content, html_content, is_external, content_type, source_app
-             FROM clipboard_history",
-        ).map_err(|err| err.to_string())?;
-        let rows = stmt.query_map([], |row| {
-            Ok((
-                row.get::<_, String>(0)?,
-                row.get::<_, Option<String>>(1)?,
-                row.get::<_, i32>(2)? == 1,
-                row.get::<_, String>(3)?,
-                row.get::<_, String>(4)?,
-            ))
-        }).map_err(|err| err.to_string())?;
-
         let mut referenced_paths = HashSet::new();
         let mut uncertain_names = HashSet::new();
         let mut uncertain_extensions = HashSet::new();
+        let mut ambiguous = false;
         let mut record_reference = |path: &std::path::Path| {
             let Some(name) = path.file_name().and_then(|name| name.to_str()) else { return; };
             let name = name.to_ascii_lowercase();
             let inside_root = path.starts_with(attachments_dir) || path.starts_with(&root);
             if inside_root {
-                if let Ok(resolved) = path.canonicalize() {
-                    if resolved.parent() == Some(root) {
-                        referenced_paths.insert(resolved);
-                    }
+                if crate::managed_file::ambiguous_component(path)
+                    || !matches!(path.parent(), Some(p) if p == attachments_dir || p == root) {
+                    ambiguous = true;
                     return;
+                }
+                if name.contains(':') { ambiguous = true; return; }
+                match std::fs::symlink_metadata(path) {
+                    Ok(meta) if meta.is_file() && !crate::managed_file::is_reparse(&meta) => {
+                        // Ordinary managed names already have an unambiguous
+                        // spelling. Resolve only possible aliases.
+                        if crate::managed_file::managed_image_name(std::path::Path::new(&name)) {
+                            referenced_paths.insert(root.join(name));
+                        } else {
+                            match path.canonicalize() {
+                                Ok(p) if p.parent() == Some(root) && p.file_name().is_some() => {
+                                    referenced_paths.insert(root.join(p.file_name().unwrap().to_ascii_lowercase()));
+                                }
+                                _ => ambiguous = true,
+                            }
+                        }
+                        return;
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                    _ => { ambiguous = true; return; }
                 }
             }
             if crate::managed_file::managed_image_name(std::path::Path::new(&name)) {
@@ -1032,12 +879,8 @@ impl SqliteClipboardRepository {
                 }
             }
         };
-        for row in rows {
-            let (content, html, external, kind, source) = row.map_err(|err| err.to_string())?;
-            if !self.visit_attachment_references(&content, html.as_deref(), external, &kind, &source, &mut record_reference) {
-                return Err("无法读取其他历史的附件引用。".into());
-            }
-        }
+        check.visit(self, skip, &mut record_reference)?;
+        if ambiguous { return Err("无法确认附件引用的真实路径，文件已保留。".into()); }
         Ok(RemainingReferences { paths: referenced_paths, names: uncertain_names, extensions: uncertain_extensions })
     }
 
@@ -1067,6 +910,9 @@ impl SqliteClipboardRepository {
         calculated_hash: i64,
     ) -> Result<i64, String> {
         use std::borrow::Cow;
+        if entry.is_external || entry.content_type == "image" || entry.html_content.is_some() {
+            before_reference_write()?;
+        }
         let mut final_content = Cow::Borrowed(entry.content.as_str());
         let mut final_is_external = entry.is_external;
 
@@ -1244,7 +1090,7 @@ impl SqliteClipboardRepository {
         &self,
         conn: &Connection,
         ids: &[i64],
-        data_dir: Option<&std::path::Path>,
+        mut pending: Option<&mut PendingAttachments>,
         reason: BatchDeletion,
     ) -> Result<(), String> {
         if ids.is_empty() { return Ok(()); }
@@ -1252,16 +1098,12 @@ impl SqliteClipboardRepository {
         if local_retention && !conn.is_autocommit() {
             return Err("Local retention requires an outermost savepoint".into());
         }
-        let attachments = data_dir.map(|dir| dir.join("attachments"));
-        let mut paths = HashSet::new();
         let deferred_cards = with_repository_savepoint(conn, || {
             let deferred_cards = local_retention
                 && crate::thumbnail_cache::set_retention_card_deferral(conn, true)
                     .map_err(|err| err.to_string())?;
             for &id in ids {
-                if let Some(root) = &attachments {
-                    paths.extend(self.attachment_cleanup_paths(conn, id, root)?);
-                }
+                if let Some(plan) = pending.as_deref_mut() { plan.collect(conn, id)?; }
                 match reason {
                     BatchDeletion::Explicit => self.delete_with_conn(conn, id, None)?,
                     // Local limits do not grant authority to delete another device's copy.
@@ -1274,20 +1116,17 @@ impl SqliteClipboardRepository {
             }
             Ok(deferred_cards)
         })?;
-        if let Some(root) = &attachments {
-            self.cleanup_unreferenced_attachment_paths_with_conn(conn, paths, root);
-        }
         if deferred_cards {
             crate::thumbnail_cache::purge_evicted_cards(conn, ids);
         }
         Ok(())
     }
 
-    pub fn delete_with_conn(
+    pub(crate) fn delete_with_conn(
         &self,
         conn: &Connection,
         id: i64,
-        data_dir: Option<&std::path::Path>,
+        pending: Option<&mut PendingAttachments>,
     ) -> Result<(), String> {
         let entry = conn
             .query_row(
@@ -1307,14 +1146,9 @@ impl SqliteClipboardRepository {
             )
             .map_err(|e| e.to_string())?;
 
-        let cleanup_paths = match data_dir {
-            Some(dir) => self.attachment_cleanup_paths(conn, id, &dir.join("attachments"))?,
-            None => Vec::new(),
-        };
-        let may_cleanup_after_savepoint = conn.is_autocommit();
-
-        let readable_content = self.try_decrypt_text(&entry.0);
-        let (tombstone_hash, tombstone_hash_version) = if uses_text_content_hash(&entry.1) {
+        if let Some(pending) = pending { pending.collect(conn, id)?; }
+        let (tombstone_hash, tombstone_hash_version) = if entry.4 && uses_text_content_hash(&entry.1) {
+            let readable_content = self.try_decrypt_text(&entry.0);
             if let Some(content_plain) = readable_content.as_deref() {
                 (calc_text_hash(content_plain) as i64, 2)
             } else {
@@ -1334,18 +1168,6 @@ impl SqliteClipboardRepository {
             self.delete_metadata_with_conn(conn, id)
         })?;
 
-        // Releasing the outermost savepoint commits the database operation. When
-        // called inside an owner transaction (the global-tag path), that owner must
-        // keep cleanup deferred until its own commit and therefore passes no data dir.
-        if may_cleanup_after_savepoint {
-            if let Some(dir) = data_dir {
-                self.cleanup_unreferenced_attachment_paths_with_conn(
-                    conn,
-                    cleanup_paths,
-                    &dir.join("attachments"),
-                );
-            }
-        }
         Ok(())
     }
 
@@ -1417,10 +1239,10 @@ impl SqliteClipboardRepository {
         }
     }
 
-    pub fn enforce_limit_with_conn(
+    pub(crate) fn enforce_limit_with_conn(
         &self,
         conn: &Connection,
-        data_dir: Option<&std::path::Path>,
+        pending: Option<&mut PendingAttachments>,
     ) -> Result<Vec<i64>, String> {
         // Check if storage limit is enabled
         if let Ok(Some(limit_enabled_str)) =
@@ -1471,7 +1293,7 @@ impl SqliteClipboardRepository {
                             .map_err(|e| e.to_string())?;
                         rows.collect::<Result<_, _>>().map_err(|err| err.to_string())?
                     };
-                    self.delete_batch_with_conn(conn, &deleted_ids, data_dir, BatchDeletion::LocalRetention)?;
+                    self.delete_batch_with_conn(conn, &deleted_ids, pending, BatchDeletion::LocalRetention)?;
                     return Ok(deleted_ids);
                 }
             }
@@ -1593,6 +1415,7 @@ impl SqliteClipboardRepository {
         if conn.is_autocommit() {
             return with_repository_savepoint(conn, || self.update_entry_content_with_conn(conn, id, content, preview));
         }
+        before_reference_write()?;
         let (old_content_raw, content_type, has_html) = conn
             .query_row(
                 "SELECT content, content_type, (html_content IS NOT NULL) FROM clipboard_history WHERE id = ?",
@@ -1853,8 +1676,12 @@ impl ClipboardRepository for SqliteClipboardRepository {
     }
 
     fn delete(&self, id: i64, data_dir: Option<&std::path::Path>) -> Result<(), String> {
+        let mut pending = PendingAttachments::default();
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        self.delete_with_conn(&conn, id, data_dir)
+        self.delete_with_conn(&conn, id, data_dir.map(|_| &mut pending))?;
+        drop(conn);
+        if let Some(dir) = data_dir { pending.finish(self, &dir.join("attachments")); }
+        Ok(())
     }
 
     fn clear(&self, data_dir: Option<&std::path::Path>) -> Result<(), String> {
@@ -1869,10 +1696,13 @@ impl ClipboardRepository for SqliteClipboardRepository {
         };
 
         // Delete one-by-one so tombstones are recorded for cloud deletion sync.
-        self.delete_batch_with_conn(&conn, &ids, data_dir, BatchDeletion::Explicit)?;
+        let mut pending = PendingAttachments::default();
+        self.delete_batch_with_conn(&conn, &ids, data_dir.map(|_| &mut pending), BatchDeletion::Explicit)?;
 
         // VACUUM to reclaim space
         let _ = conn.execute_batch("VACUUM;");
+        drop(conn);
+        if let Some(dir) = data_dir { pending.finish(self, &dir.join("attachments")); }
         Ok(())
     }
 

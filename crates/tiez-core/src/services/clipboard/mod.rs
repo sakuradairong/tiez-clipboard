@@ -1620,6 +1620,7 @@ pub(crate) fn import_sync_entry(
     // Only the already-validated inline image is materialized. Hold the stage
     // until the owner transaction commits, then grant managed provenance.
     let staged_image = if kind == "image" {
+        crate::infrastructure::repository::clipboard_repo::before_reference_write()?;
         Some(database::stage_image_file(content, &data_dir)
             .ok_or_else(|| AppError::Validation("无法保存同步图片到托管附件目录，稍后可重试。".into()))?)
     } else {

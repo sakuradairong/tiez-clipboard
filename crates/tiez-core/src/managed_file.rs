@@ -357,7 +357,6 @@ fn set_deletion(file: &File, delete: bool) -> io::Result<()> {
 pub(crate) struct RemovalHandle {
     file: File,
     identity: u128,
-    #[cfg(not(windows))]
     path: PathBuf,
 }
 
@@ -389,19 +388,24 @@ impl RemovalHandle {
             .open(root.join(name))?;
         let info = information(&file)?;
         let actual = opened_path(&file)?;
-        if info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_DIRECTORY.0) != 0
+        if info.nNumberOfLinks != 1
+            || info.dwFileAttributes & (FILE_ATTRIBUTE_REPARSE_POINT.0 | FILE_ATTRIBUTE_DIRECTORY.0) != 0
             || actual.parent() != Some(root.as_path())
             || actual.file_name() != Some(name)
             || expected.is_some_and(|expected| identity_of(&info) != expected)
         {
             return Err(invalid_path());
         }
-        Ok(Self { file, identity: identity_of(&info) })
+        Ok(Self { file, identity: identity_of(&info), path: actual })
     }
 
     /// Marks deletion through the handle that was verified. The caller has
     /// read and checked the bytes through [`Self::source`] first.
     pub(crate) fn delete(self) -> io::Result<()> {
+        // The no-write handle may span a database commit. A rename must
+        // not transfer the removal authorization to another directory.
+        if opened_path(&self.file)? != self.path { return Err(invalid_path()); }
+        require_single_link(&self.file)?;
         mark_deletion(&self.file)
     }
 }

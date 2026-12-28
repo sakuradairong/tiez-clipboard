@@ -222,10 +222,11 @@ impl Core {
             if entry != expected.entry || Some(revision) != expected.revision {
                 return Err(changed());
             }
-            let paths = self.db.repo.attachment_cleanup_paths(&tx, id, &root)?;
-            self.db.repo.delete_with_conn(&tx, id, None)?;
+            let mut pending = crate::infrastructure::repository::clipboard_repo::PendingAttachments::default();
+            self.db.repo.delete_with_conn(&tx, id, Some(&mut pending))?;
             tx.commit()?;
-            self.db.repo.cleanup_unreferenced_attachment_paths_with_conn(&conn, paths, &root);
+            drop(conn);
+            pending.finish(&self.db.repo, &root);
         }
         crate::services::clipboard::invalidate_capture_dedup();
         self.host.publish(crate::Event::ClipboardRemoved(id));
@@ -271,8 +272,10 @@ impl Core {
         use crate::error::AppError;
         let directory = self.data_dir.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.clone();
         let conn = self.db.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
-        let removed = self.db.repo.enforce_limit_with_conn(&conn, Some(&directory))?;
+        let mut pending = crate::infrastructure::repository::clipboard_repo::PendingAttachments::default();
+        let removed = self.db.repo.enforce_limit_with_conn(&conn, Some(&mut pending))?;
         drop(conn);
+        pending.finish(&self.db.repo, &directory.join("attachments"));
         if !removed.is_empty() {
             crate::services::clipboard::invalidate_capture_dedup();
             for id in removed { self.host.publish(crate::Event::ClipboardRemoved(id)); }
