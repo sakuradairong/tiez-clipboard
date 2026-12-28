@@ -9,6 +9,7 @@
 mod forms;
 mod advanced;
 mod cleanup;
+mod recording;
 mod assistant;
 mod mqtt;
 pub(crate) use forms::Command;
@@ -609,6 +610,7 @@ impl SettingsModel {
     }
 
     pub fn go_back(&mut self, cx: &mut Context<Self>) -> bool {
+        if self.cancel_recording(cx) { return true; }
         if self.confirm_reset { self.confirm_reset = false; cx.notify(); return true; }
         if self.restore_candidate.take().is_some() { cx.notify(); return true; }
         if self.form.import.take().is_some() { cx.notify(); return true; }

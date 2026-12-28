@@ -2893,6 +2893,9 @@ impl PanelModel {
         }
         self.panel_epoch = win32::outside::watch(false, self.desktop.event_sender());
         self.stop_search();
+        if let Some(page) = &self.settings_page {
+            page.update(cx, |m, cx| m.cancel_recording(cx));
+        }
         self.tools_open = false;
         self.overlay = Overlay::None;
         self.extensions.editing = None;
@@ -3080,6 +3083,9 @@ impl PanelModel {
     pub fn set_aux_quitting(&mut self, quitting: bool, cx: &mut Context<Self>) {
         self.settings_writes_enabled.store(!quitting, std::sync::atomic::Ordering::SeqCst);
         if quitting {
+            if let Some(page) = &self.settings_page {
+                page.update(cx, |m, cx| m.cancel_recording(cx));
+            }
             self.panel_epoch = win32::outside::watch(false, self.desktop.event_sender());
             self.thumbnails.cancel_outside(|_| false);
             self.release_gallery(cx);

@@ -77,12 +77,14 @@ pub(super) struct Draft {
     pub mqtt_apply: bool,
     pub mqtt_notify: Option<bool>,
     pub automatic_check: Option<bool>,
+    pub recording: Option<recording::Recording>,
     pub busy: bool,
 }
 
 impl SettingsModel {
     pub(super) fn submit(&mut self, command: Command, cx: &mut Context<Self>) {
         if self.form.busy || self.reset_pending || !self.writes_enabled.load(Ordering::SeqCst) { return; }
+        self.cancel_recording(cx);
         self.form.ai_saved = matches!(&command, Command::Ai(crate::assistant::Change::Save { .. } | crate::assistant::Change::Delete(_)));
         if self.form.ai_saved { self.form.fields.remove("ai-key"); }
         self.form.mqtt_apply = matches!(&command, Command::Mqtt(crate::mqtt::Command::Connect(_)));
@@ -176,7 +178,7 @@ impl SettingsModel {
                 || (key.starts_with("app.relay_") && !self.val_bool(crate::win32::hotkeys::RELAY)) {
                 String::new()
             } else { self.val(key) };
-            root = root.child(self.field(key, label, default, false, window, cx));
+            root = root.child(self.shortcut_field(key, label, default, window, cx));
         }
         root.child(nav_card("apply-hotkeys", tr("注册并保存"), tr("有冲突时保留之前的组合。"),
             cx.listener(|m, _, _, cx| {

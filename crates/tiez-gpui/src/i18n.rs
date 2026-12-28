@@ -611,6 +611,9 @@ pub fn tr(source: &str) -> &str {
         "筛选应用" => ("篩選應用程式", "Filter applications"),
         "正在读取应用名…" => ("正在讀取程式名稱…", "Reading application names…"),
         "未找到匹配的程序名，请调整筛选或手动填写。" => ("找不到符合的程式名稱，請調整篩選或手動填寫。", "No matching names. Adjust the filter or enter a name manually."),
+        "按键录入" => ("按鍵錄入", "Record keys"),
+        "取消录入" => ("取消錄入", "Cancel"),
+        "请按组合键，Esc 取消。15 秒内未收到按键会停止。系统占用的组合可尝试手动填写。" => ("請按組合鍵，Esc 取消。15 秒內未收到按鍵會停止。系統佔用的組合可嘗試手動填寫。", "Press a shortcut, or Esc to cancel. Recording stops after 15 seconds. You can type a shortcut if Windows intercepts it."),
         _ => return source,
     };
     if language == EN { en } else { tw }

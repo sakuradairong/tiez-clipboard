@@ -235,6 +235,12 @@ pub fn dispatch(model: &mut PanelModel, event: UiEvent, window: &mut Window, cx:
         UiEvent::ExtensionsDrained { .. } | UiEvent::WritesDrained { .. }
         | UiEvent::ShutdownTimeout { .. } | UiEvent::InstallerLaunched { .. }
     ) { return; }
+    if matches!(&event, UiEvent::OpenSettings | UiEvent::OpenExtension(_)
+        | UiEvent::OpenDesktopSettings | UiEvent::CheckUpdates) {
+        if let Some(page) = &model.settings_page {
+            page.update(cx, |m, cx| m.cancel_recording(cx));
+        }
+    }
     match event {
         UiEvent::Show => model.show_panel(window, cx),
         UiEvent::TrayToggle(target, down, up) => model.tray_toggle(target, down, up, window, cx),
