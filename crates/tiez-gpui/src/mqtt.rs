@@ -231,9 +231,19 @@ struct Subscriber {
     core: Core,
     ui: smol::channel::Sender<UiMsg>,
     generation: u64,
-    live: Option<(i64, Instant)>,
+    live: Option<LiveCode>,
     recent: VecDeque<(u64, Instant)>,
     fingerprints: std::collections::hash_map::RandomState,
+}
+
+struct LiveCode {
+    id: i64,
+    expiry: Instant,
+    unused: Arc<AtomicBool>,
+}
+
+impl Drop for LiveCode {
+    fn drop(&mut self) { self.unused.store(false, Ordering::Release); }
 }
 
 impl Subscriber {
@@ -244,11 +254,20 @@ impl Subscriber {
         let _ = self.ui.try_send(UiMsg::Op(OpReply::Mqtt { generation: self.generation, text, notify }));
     }
 
+    fn revoke(&mut self) {
+        if let Some(code) = self.live.take() {
+            let id = code.id;
+            // The card might already have been consumed and the target be
+            // undergoing its final check. Revoke before taking a session lock.
+            drop(code);
+            self.core.expire_code(id);
+        }
+    }
+
     fn expire(&mut self, all: bool) {
         let now = Instant::now();
-        if self.live.is_some_and(|(_, expiry)| all || expiry <= now) {
-            let (id, _) = self.live.take().unwrap();
-            self.core.expire_code(id);
+        if self.live.as_ref().is_some_and(|code| all || code.expiry <= now) {
+            self.revoke();
         }
         self.recent.retain(|(_, t)| !all && now.duration_since(*t) < Duration::from_secs(10));
     }
@@ -266,8 +285,10 @@ impl Subscriber {
         }) else { return; };
         let now = Instant::now();
         self.recent.push_back((fingerprint, now));
-        if let Ok(id) = self.core.receive_code(code, connected) {
-            self.live = Some((id, now + Duration::from_secs(300)));
+        self.revoke();
+        let unused = Arc::new(AtomicBool::new(true));
+        if let Ok(id) = self.core.receive_code(code, connected, unused.clone()) {
+            self.live = Some(LiveCode { id, expiry: now + Duration::from_secs(300), unused });
             self.report("已订阅 · 最近收到一条验证码", notify);
         } else {
             self.report("已订阅 · 验证码未保存，请检查会话容量。", false);
@@ -307,6 +328,7 @@ impl Subscriber {
                 }
             };
             let Some(event) = event else {
+                self.revoke();
                 if connected { disconnect(&client, &mut events).await; }
                 return true;
             };
@@ -341,8 +363,9 @@ impl Subscriber {
     async fn serve(&mut self, config: Config, changes: &mut watch::Receiver<Subscription>) {
         let mut failures = 0;
         while current(self.generation) {
-            if self.connect(&config, changes, &mut failures).await || !current(self.generation) { break; }
-            if let Some((id, _)) = self.live.take() { self.core.expire_code(id); }
+            let stop = self.connect(&config, changes, &mut failures).await;
+            self.revoke();
+            if stop || !current(self.generation) { break; }
             let seconds = (5u64 << failures.min(4)).min(60);
             failures = failures.saturating_add(1);
             self.report(format!("连接或订阅中断，{seconds} 秒后重试。请检查地址、证书、账户和主题权限。"), false);

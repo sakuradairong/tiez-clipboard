@@ -61,6 +61,9 @@ pub(crate) struct SessionCode {
     pub digits: String,
     pub expires: std::time::Instant,
     pub connected: std::sync::Arc<AtomicBool>,
+    // The connection can survive a replacement and reconnect. Keep a
+    // separate, single-use permit alive until the actual input handoff.
+    pub unused: std::sync::Arc<AtomicBool>,
 }
 
 #[derive(Default)]

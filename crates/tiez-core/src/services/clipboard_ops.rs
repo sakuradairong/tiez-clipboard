@@ -594,7 +594,7 @@ pub(crate) fn paste_verification_code(core: &crate::Core, id: i64, destination: 
     let expired = || AppError::Validation("验证码已过期或已被替换。".into());
     let mut inputs = Vec::with_capacity(16);
     destination.validate_target().map_err(AppError::Validation)?;
-    let (connected, expires) = {
+    let (connected, unused, expires) = {
         let mut session = core.session.0.lock().map_err(|_| expired())?;
         let position = session.iter().position(|entry| entry.id == id && entry.is_code_placeholder())
             .filter(|_| session.is_privacy_pending(id)).ok_or_else(expired)?;
@@ -610,19 +610,22 @@ pub(crate) fn paste_verification_code(core: &crate::Core, id: i64, destination: 
         }
         // Consume before SendInput. Partial input or a late focus failure
         // must never allow this same slot to be replayed.
-        let validity = (code.connected.clone(), code.expires);
+        let validity = (code.connected.clone(), code.unused.clone(), code.expires);
         session.remove(position).ok_or_else(expired)?;
         core.host.publish(crate::Event::ClipboardRemoved(id));
         validity
     };
     destination.validate_target().map_err(AppError::Validation)?;
-    if !connected.load(Ordering::Acquire) || std::time::Instant::now() >= expires { return Err(expired()); }
+    if !unused.swap(false, Ordering::AcqRel) || !connected.load(Ordering::Acquire)
+        || std::time::Instant::now() >= expires { return Err(expired()); }
     let mut pending = Vec::new();
     let result = unsafe { send_paste_inputs(&inputs, &mut pending) };
     if !pending.is_empty() {
         let _ = unsafe { send_paste_inputs(&paste_key_cleanup_inputs(&pending), &mut Vec::new()) };
     }
-    result?;
+    result.map_err(|_| AppError::Validation(
+        "验证码输入被阻止或未完整发送，此条已作废，请核对目标输入框。".into(),
+    ))?;
     play_paste_sound_if_enabled(core);
     Ok(())
 }

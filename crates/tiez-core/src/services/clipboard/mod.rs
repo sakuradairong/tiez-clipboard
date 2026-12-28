@@ -1670,6 +1670,7 @@ impl crate::database::ClipboardEntry {
 impl crate::Core {
     pub fn receive_code(
         &self, code: String, connected: std::sync::Arc<std::sync::atomic::AtomicBool>,
+        unused: std::sync::Arc<std::sync::atomic::AtomicBool>,
     ) -> crate::error::AppResult<i64> {
         use crate::error::AppError;
         let _write = self.begin_capture().ok_or_else(|| AppError::Validation("正在退出。".into()))?;
@@ -1686,7 +1687,9 @@ impl crate::Core {
         };
         {
             let mut session = self.session.0.lock().map_err(|_| AppError::Internal("会话列表不可用。".into()))?;
-            if !connected.load(Ordering::Acquire) { return Err(AppError::Validation("订阅已变更。".into())); }
+            if !connected.load(Ordering::Acquire) || !unused.load(Ordering::Acquire) {
+                return Err(AppError::Validation("订阅已变更。".into()));
+            }
             if let Some(index) = session.iter().position(|e| session.code.as_ref().is_some_and(|c| c.id == e.id)) {
                 if let Some(old) = session.remove(index) { self.host.publish(crate::Event::ClipboardRemoved(old.id)); }
             }
@@ -1694,7 +1697,7 @@ impl crate::Core {
             session.push_back(entry.clone());
             session.mark_privacy_pending(id);
             session.code = Some(crate::app_state::SessionCode {
-                id, digits: code, connected,
+                id, digits: code, connected, unused,
                 expires: std::time::Instant::now() + std::time::Duration::from_secs(300),
             });
             self.host.publish(crate::Event::ClipboardUpdated(entry));
