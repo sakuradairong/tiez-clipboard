@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
+use tiez_core::error::{AppError, AppResult};
 use tiez_core::services::clipboard::ClipboardData;
 use tiez_core::infrastructure::repository::settings_repo::SettingsRepository;
 use tiez_core::Core;
@@ -60,6 +61,7 @@ struct UploadSession {
 
 struct Server {
     stop: AtomicBool,
+    switching: AtomicBool,
     port: AtomicU16,
     ip: Mutex<String>,
     display_ip: Mutex<String>,
@@ -79,6 +81,7 @@ fn server() -> &'static Server {
     static SERVER: OnceLock<Server> = OnceLock::new();
     SERVER.get_or_init(|| Server {
         stop: AtomicBool::new(false),
+        switching: AtomicBool::new(false),
         port: AtomicU16::new(0),
         ip: Mutex::new(String::new()),
         display_ip: Mutex::new(String::new()),
@@ -108,7 +111,7 @@ pub fn take_idle_note() -> Option<String> {
 
 pub fn snapshot(core: &Core) -> Status {
     let state = server();
-    let port = state.port.load(Ordering::SeqCst);
+    let port = active_port();
     let ips = local_ips();
     let ip = {
         let chosen = state.display_ip.lock().ok().map(|g| g.clone()).unwrap_or_default();
@@ -135,31 +138,63 @@ pub fn boot_if_enabled(core: &Core, runtime: &'static tokio::runtime::Runtime) -
 }
 
 pub fn refresh_if_enabled(core: &Core, runtime: &'static tokio::runtime::Runtime) -> Option<Status> {
+    // A failed write of the off preference must not reopen a stopped receiver.
+    if server().stop.load(Ordering::SeqCst) || super::shutdown::requested() { return None; }
     let repo = &core.db.settings_repo;
     if !repo.get("file_server_enabled").ok().flatten().is_some_and(|value| value == "true") {
         return None;
     }
-    if server().port.load(Ordering::SeqCst) != 0 {
+    if active_port() != 0 {
         return Some(snapshot(core));
     }
     let port = repo.get("file_server_port").ok().flatten()
         .and_then(|value| value.parse().ok()).unwrap_or(12345);
-    Some(toggle(core, runtime, true, port))
+    Some(report(core, start(core, runtime, port, Start::Resume)))
+}
+
+fn active_port() -> u16 {
+    let state = server();
+    if state.stop.load(Ordering::SeqCst) { 0 } else { state.port.load(Ordering::SeqCst) }
+}
+
+// Port changes run on ops. Idle close runs on Tokio. Neither waits on the
+// other, and a timer from a previous listener cannot close its replacement.
+struct PortChange;
+impl PortChange {
+    fn claim() -> Option<Self> {
+        server().switching.compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+            .ok().map(|_| Self)
+    }
+}
+impl Drop for PortChange {
+    fn drop(&mut self) { server().switching.store(false, Ordering::SeqCst); }
+}
+
+fn report(core: &Core, result: AppResult<()>) -> Status {
+    let mut status = snapshot(core);
+    if let Err(err) = result { status.error = err.to_string(); }
+    status
+}
+
+pub fn set_port(core: &Core, runtime: &'static tokio::runtime::Runtime, value: &str) -> Status {
+    let current = active_port();
+    let result = match value.trim().parse::<u16>() {
+        Ok(port) if port != 0 && current != 0 && current != port => start(core, runtime, port, Start::Replace),
+        Ok(port) if port != 0 => core.save_setting("file_server_port".into(), port.to_string()),
+        _ => Err(AppError::Validation("请输入 1 至 65535 的端口号。".into())),
+    };
+    report(core, result)
 }
 
 pub fn toggle(core: &Core, runtime: &'static tokio::runtime::Runtime, enabled: bool, port: u16) -> Status {
-    if enabled {
-        if let Err(err) = start(core, runtime, port) {
-            let mut status = snapshot(core);
-            status.enabled = false;
-            status.error = err;
-            return status;
-        }
+    let result = if enabled {
+        if active_port() == 0 { start(core, runtime, port, Start::Enable) } else { Ok(()) }
     } else {
         stop(runtime);
-        let _ = core.save_setting("file_server_enabled".into(), "false".into());
-    }
-    snapshot(core)
+        core.save_setting("file_server_enabled".into(), "false".into())
+            .map_err(|_| AppError::Database("接收服务已停止，但未能保存关闭设置。下次启动前请检查数据目录。".into()))
+    };
+    report(core, result)
 }
 
 pub fn set_display_ip(ip: String) {
@@ -184,11 +219,27 @@ pub fn share_file(path: String) -> Result<Vec<ChatMessage>, String> {
     Ok(messages())
 }
 
-fn start(core: &Core, runtime: &'static tokio::runtime::Runtime, port: u16) -> Result<(), String> {
+enum Start { Resume, Replace, Enable }
+
+fn start(core: &Core, runtime: &'static tokio::runtime::Runtime, port: u16, mode: Start) -> AppResult<()> {
     let state = server();
-    if state.port.load(Ordering::SeqCst) != 0 {
-        return Ok(());
+    let replacing = matches!(mode, Start::Replace);
+    if !replacing { finish_listener(runtime); }
+    if matches!(mode, Start::Resume) && state.stop.load(Ordering::SeqCst) { return Ok(()); }
+    let (bound_port, listener) = runtime.block_on(bind_port(port))?;
+    let ip = local_ips().into_iter().next().unwrap_or_else(|| "127.0.0.1".into());
+    let _change = PortChange::claim()
+        .ok_or_else(|| AppError::Validation("接收服务正在关闭，请稍后重试。".into()))?;
+    if super::shutdown::requested() || (replacing && active_port() == 0) {
+        return Err(AppError::Validation("接收服务正在停止，未切换端口。".into()));
     }
+    // Do not disturb a live listener if binding or saving the new port fails.
+    core.db.settings_repo.set_many(&HashMap::from([
+        ("file_server_enabled".into(), "true".into()),
+        ("file_server_port".into(), bound_port.to_string()),
+    ]))?;
+    if replacing { finish_listener(runtime); }
+    let _ = take_idle_note();
     state.stop.store(false, Ordering::SeqCst);
     state.auto_close.store(auto_close_setting(core), Ordering::SeqCst);
     touch_activity();
@@ -197,39 +248,41 @@ fn start(core: &Core, runtime: &'static tokio::runtime::Runtime, port: u16) -> R
         *guard = Some(ws_tx);
     }
     let core = core.clone();
-    let (bound_port, listener) = runtime.block_on(bind_port(port))?;
-    let ip = local_ips().into_iter().next().unwrap_or_else(|| "127.0.0.1".into());
     state.port.store(bound_port, Ordering::SeqCst);
     if let Ok(mut guard) = state.ip.lock() {
         *guard = ip;
     }
-    let _ = core.save_setting("file_server_enabled".into(), "true".into());
-    let _ = core.save_setting("file_server_port".into(), bound_port.to_string());
     // Count the accept loop too: Ready must mean no later accept can
     // create an uncounted connection. Reserve before scheduling the task.
     let listener_guard = crate::extensions::shutdown::enter_transfer_write();
     let task = runtime.spawn(async move {
         let _listener_guard = listener_guard;
+        // Only idle reads and device subscriptions observe this signal.
+        // Accepted uploads and file/clipboard writes keep their own guards.
+        let (_lifetime, clients) = tokio::sync::watch::channel(());
         loop {
             if server().stop.load(Ordering::SeqCst) || crate::extensions::shutdown::requested() {
                 break;
             }
             if idle_due() {
-                mark_idle_stop(&core);
-                break;
+                if let Some(_change) = PortChange::claim() {
+                    if idle_due() {
+                        mark_idle_stop(&core);
+                        break;
+                    }
+                }
             }
             let accepted = tokio::time::timeout(std::time::Duration::from_millis(400), listener.accept()).await;
-            if crate::extensions::shutdown::requested() {
+            if server().stop.load(Ordering::SeqCst) || crate::extensions::shutdown::requested() {
                 break;
             }
             let Ok(Ok((stream, _))) = accepted else { continue };
             let core = core.clone();
+            let lifetime = clients.clone();
             let guard = crate::extensions::shutdown::enter_transfer_write();
             tokio::spawn(async move {
                 let _guard = guard;
-                if let Err(err) = handle_client(stream, core).await {
-                    eprintln!("[file-transfer] {err}");
-                }
+                let _ = handle_client(stream, core, lifetime).await;
             });
         }
         drop(listener);
@@ -244,18 +297,21 @@ fn start(core: &Core, runtime: &'static tokio::runtime::Runtime, port: u16) -> R
 fn stop(runtime: &'static tokio::runtime::Runtime) {
     let state = server();
     state.stop.store(true, Ordering::SeqCst);
-    state.port.store(0, Ordering::SeqCst);
-    if let Ok(mut guard) = state.handle.lock() {
-        if let Some(handle) = guard.take() {
-            handle.abort();
-        }
-    }
-    runtime.block_on(async {
-        tokio::time::sleep(std::time::Duration::from_millis(80)).await;
-    });
+    finish_listener(runtime);
 }
 
-async fn bind_port(start: u16) -> Result<(u16, TcpListener), String> {
+fn finish_listener(runtime: &'static tokio::runtime::Runtime) {
+    let state = server();
+    let task = state.handle.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(handle) = task {
+        handle.abort();
+        // Only the accept loop. Never abort a client handling a transfer.
+        let _ = runtime.block_on(handle);
+    }
+    state.port.store(0, Ordering::SeqCst);
+}
+
+async fn bind_port(start: u16) -> AppResult<(u16, TcpListener)> {
     let start = if start == 0 { 12345 } else { start };
     for port in start..=start.saturating_add(20) {
         match TcpListener::bind(("0.0.0.0", port)).await {
@@ -263,10 +319,18 @@ async fn bind_port(start: u16) -> Result<(u16, TcpListener), String> {
             Err(_) => continue,
         }
     }
-    Err(format!("端口 {start} 起的 20 个端口都无法绑定")).into()
+    Err(AppError::Network(format!("无法使用端口 {start} 至 {}，请更换端口。", start.saturating_add(20))))
 }
 
-async fn handle_client(mut stream: TcpStream, core: Core) -> Result<(), String> {
+async fn handle_client(mut stream: TcpStream, core: Core, mut lifetime: tokio::sync::watch::Receiver<()>) -> Result<(), String> {
+    // Stop idle connections, but let a started upload finish under its guard.
+    let mut first = [0];
+    tokio::select! {
+        biased;
+        _ = lifetime.changed() => return Ok(()),
+        result = tokio::time::timeout(std::time::Duration::from_secs(30), stream.peek(&mut first)) =>
+            if !matches!(result, Ok(Ok(1))) { return Ok(()); },
+    }
     let (head, body) = read_request(&mut stream).await?;
     let mut lines = head.lines();
     let request = lines.next().unwrap_or("");
@@ -285,7 +349,7 @@ async fn handle_client(mut stream: TcpStream, core: Core) -> Result<(), String> 
             return Ok(());
         }
         touch_activity();
-        return handle_ws(&mut stream, &head).await;
+        return handle_ws(&mut stream, &head, lifetime).await;
     }
     if path == "/upload_chunk" || path == "/upload-chunk" {
         touch_activity();
@@ -336,33 +400,60 @@ async fn read_request(stream: &mut TcpStream) -> Result<(String, Vec<u8>), Strin
     let mut buf = Vec::new();
     let mut tmp = [0u8; 8192];
     let header_end = loop {
-        let n = stream.read(&mut tmp).await.map_err(|e| e.to_string())?;
+        let n = receive_bytes(stream, &mut tmp).await?;
         if n == 0 {
             return Err("连接已关闭".into());
         }
         buf.extend_from_slice(&tmp[..n]);
         if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            if pos > 64 * 1024 { return Err("请求头过大".into()); }
             break pos;
         }
         if buf.len() > 64 * 1024 {
             return Err("请求头过大".into());
         }
     };
-    let head = String::from_utf8_lossy(&buf[..header_end]).to_string();
+    let head = std::str::from_utf8(&buf[..header_end]).map_err(|_| "请求头无效")?.to_owned();
+    let mut length = None;
+    let mut host = None;
+    let mut origin = None;
+    for line in head.lines().skip(1) {
+        let (key, value) = line.split_once(':').ok_or("请求头无效")?;
+        let value = value.trim();
+        if key.eq_ignore_ascii_case("content-length") {
+            if length.is_some() || !value.bytes().all(|c| c.is_ascii_digit()) { return Err("请求大小无效".into()); }
+            length = Some(value.parse::<usize>().map_err(|_| "请求大小无效")?);
+        } else if key.eq_ignore_ascii_case("transfer-encoding") {
+            return Err("请按固定长度传输文件分片".into());
+        } else if key.eq_ignore_ascii_case("host") {
+            if host.replace(value).is_some() { return Err("请求地址无效".into()); }
+        } else if key.eq_ignore_ascii_case("origin") && origin.replace(value).is_some() {
+            return Err("请求来源无效".into());
+        }
+    }
+    if let Some(origin) = origin {
+        let host = host.ok_or("请求地址无效")?;
+        if !origin.eq_ignore_ascii_case(&format!("http://{host}")) {
+            return Err("请使用接收服务自身的页面".into());
+        }
+    }
     let mut body = buf[header_end + 4..].to_vec();
-    let len = header_value(&head, "content-length").and_then(|v| v.parse().ok()).unwrap_or(0);
+    let len = length.unwrap_or(0);
     if len > MAX_BODY {
         return Err("请求体超过 32MB".into());
     }
     while body.len() < len {
-        let n = stream.read(&mut tmp).await.map_err(|e| e.to_string())?;
-        if n == 0 {
-            break;
-        }
+        let n = receive_bytes(stream, &mut tmp).await?;
+        if n == 0 { return Err("传输未完成".into()); }
         body.extend_from_slice(&tmp[..n]);
     }
     body.truncate(len);
     Ok((head, body))
+}
+
+async fn receive_bytes(stream: &mut TcpStream, buffer: &mut [u8]) -> Result<usize, String> {
+    tokio::time::timeout(std::time::Duration::from_secs(30), stream.read(buffer)).await
+        .map_err(|_| "等待传输超时".to_string())?.map_err(|_| "无法读取请求".into())
 }
 
 async fn write_response(stream: &mut TcpStream, status: u16, content_type: &str, body: &[u8]) -> Result<(), String> {
@@ -376,7 +467,7 @@ async fn write_response(stream: &mut TcpStream, status: u16, content_type: &str,
         _ => "OK",
     };
     let head = format!(
-        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Headers: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\n\r\n",
+        "HTTP/1.1 {status} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nX-Frame-Options: DENY\r\n\r\n",
         body.len()
     );
     stream.write_all(head.as_bytes()).await.map_err(|e| e.to_string())?;
@@ -398,7 +489,7 @@ struct DeviceWire {
     last_seen: i64,
 }
 
-async fn handle_ws(stream: &mut TcpStream, head: &str) -> Result<(), String> {
+async fn handle_ws(stream: &mut TcpStream, head: &str, mut lifetime: tokio::sync::watch::Receiver<()>) -> Result<(), String> {
     let key = header_value(head, "sec-websocket-key").ok_or_else(|| "缺少 Sec-WebSocket-Key".to_string())?;
     let accept = ws_accept(key.trim());
     let response = format!(
@@ -410,6 +501,7 @@ async fn handle_ws(stream: &mut TcpStream, head: &str) -> Result<(), String> {
     let mut current: Option<String> = None;
     loop {
         tokio::select! {
+            _ = lifetime.changed() => break,
             incoming = read_ws_frame(stream) => {
                 let frame = match incoming {
                     Ok(frame) => frame,
@@ -899,7 +991,8 @@ fn header_attr(header: &str, key: &str) -> Option<String> {
 }
 
 fn header_value(head: &str, name: &str) -> Option<String> {
-    for line in head.lines() {
+    // The first line is a request line, never a header.
+    for line in head.lines().skip(1) {
         let (key, value) = line.split_once(':')?;
         if key.eq_ignore_ascii_case(name) {
             return Some(value.trim().to_string());
@@ -955,10 +1048,11 @@ fn mark_idle_stop(core: &Core) {
     let state = server();
     state.stop.store(true, Ordering::SeqCst);
     state.port.store(0, Ordering::SeqCst);
+    let result = core.save_setting("file_server_enabled".into(), "false".into());
     if let Ok(mut note) = state.idle_note.lock() {
-        *note = Some("5分钟无传输，接收服务已关闭".into());
+        *note = Some(if result.is_ok() { "5 分钟无传输，接收服务已关闭。".into() }
+            else { AppError::Database("接收服务已因空闲关闭，但保存关闭设置失败。".into()).to_string() });
     }
-    let _ = core.save_setting("file_server_enabled".into(), "false".into());
 }
 
 fn auto_close_setting(core: &Core) -> bool {

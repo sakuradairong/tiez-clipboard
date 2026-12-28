@@ -2650,7 +2650,6 @@ impl PanelModel {
 
     pub fn toggle_transfer(&mut self, enabled: bool, cx: &mut Context<Self>) {
         let port = self.extensions.transfer_port.parse().unwrap_or(12345);
-        self.extensions.transfer.enabled = enabled;
         self.post_ext(crate::extensions::Request::TransferToggle { enabled, port });
         cx.notify();
     }

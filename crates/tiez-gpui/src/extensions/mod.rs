@@ -434,8 +434,9 @@ pub fn perform(
     match request {
         Request::Boot => {
             arm_background(runtime, requeue.clone());
-            reply.transfer = Some(transfer::boot_if_enabled(core, runtime));
-            reply.hint = Some("扩展服务已按设置就绪".into());
+            let status = transfer::boot_if_enabled(core, runtime);
+            if !status.error.is_empty() { reply.hint = Some(format!("启动接收服务失败：{}", status.error)); }
+            reply.transfer = Some(status);
         }
         Request::Pulse => {
             let status = cloud::pulse(core, runtime);
@@ -466,19 +467,23 @@ pub fn perform(
                 }
             });
         }
+        Request::Save { key, value } if key == "file_server_port" => {
+            let status = transfer::set_port(core, runtime, &value);
+            reply.hint = Some(if !status.error.is_empty() {
+                format!("设置端口失败：{}", status.error)
+            } else if status.enabled {
+                format!("接收服务正在使用端口 {}。", status.port)
+            } else {
+                "已保存端口，接收服务保持关闭。".into()
+            });
+            reply.transfer = Some(status);
+        }
         Request::Save { key, value } => {
             let saved = save_setting(core, &key, &value);
             reply.hint = Some(match saved {
                 Ok(()) => format!("已保存 {key}"),
                 Err(err) => format!("保存失败: {err}"),
             });
-            if key == "file_server_port" {
-                if transfer::snapshot(core).enabled {
-                    let port = value.parse().unwrap_or(12345);
-                    let _ = transfer::toggle(core, runtime, false, port);
-                    reply.transfer = Some(transfer::toggle(core, runtime, true, port));
-                }
-            }
         }
         Request::CloudNow => {
             reply.cloud = Some(cloud::sync_now(core, runtime));
@@ -486,8 +491,13 @@ pub fn perform(
             reply.hint = Some("云同步已执行".into());
         }
         Request::TransferToggle { enabled, port } => {
-            reply.transfer = Some(transfer::toggle(core, runtime, enabled, port));
-            reply.hint = Some(if enabled { "局域网接收已打开".into() } else { "局域网接收已关闭".into() });
+            let status = transfer::toggle(core, runtime, enabled, port);
+            reply.hint = Some(if !status.error.is_empty() {
+                format!("更改接收服务失败：{}", status.error)
+            } else if status.enabled {
+                format!("局域网接收已打开，实际端口为 {}。", status.port)
+            } else { "局域网接收已关闭。".into() });
+            reply.transfer = Some(status);
         }
         Request::TransferIp { ip } => {
             transfer::set_display_ip(ip);
