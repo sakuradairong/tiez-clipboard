@@ -79,6 +79,7 @@ pub struct PipelineContext {
     persistent: bool,
     captured_privacy: Option<(Vec<String>, Vec<String>)>,
     captured_app_policies: Option<String>,
+    captured_cleanup: Option<String>,
     current_policy: CapturePolicy,
     pub(super) stored: bool,
     privacy_pending: bool,
@@ -114,6 +115,7 @@ impl PipelineContext {
             persistent,
             captured_privacy: None,
             captured_app_policies: None,
+            captured_cleanup: None,
             current_policy,
             stored: false,
             privacy_pending: false,
@@ -126,6 +128,7 @@ impl PipelineContext {
         self.persistent &= policy.persistent && !self.privacy_pending;
         self.captured_privacy = policy.privacy;
         self.captured_app_policies = Some(policy.app_policies);
+        self.captured_cleanup = Some(policy.cleanup);
     }
 }
 
@@ -251,6 +254,24 @@ impl PipelineStage for DiscoveryStage {
 }
 
 // Stage 2: Transformation
+fn clean_entry(entry: &mut ClipboardEntry, raw: &str) -> bool {
+    if !is_text_type(&entry.content_type) || raw.trim().is_empty() { return true; }
+    let rules = parse_cleanup_rules(raw);
+    if rules.is_empty() { return true; }
+    let cleaned = apply_cleanup_rules(&entry.content, &rules);
+    if cleaned.trim().is_empty() || cleaned == "__IGNORE_CAPTURE__" { return false; }
+    let cleaned = normalize_text_preserving_edge_whitespace(&cleaned);
+    if cleaned != entry.content {
+        // HTML, embedded images and named formats can still contain the
+        // original text. Never paste or synchronize them after a replacement.
+        // Preserve the source kind until all per-kind rules have matched.
+        entry.html_content = None;
+        entry.content = cleaned;
+        entry.preview = build_entry_preview("text", &entry.content, None);
+    }
+    true
+}
+
 pub struct TransformationStage;
 impl PipelineStage for TransformationStage {
     fn process(&self, ctx: &mut PipelineContext) {
@@ -274,41 +295,25 @@ impl PipelineStage for TransformationStage {
                     continue;
                 }
 
-                if policy.action.eq_ignore_ascii_case("ignore") {
+                if policy.action.eq_ignore_ascii_case("ignore") || !clean_entry(entry, &policy.cleanup_rules) {
                     ctx.should_stop = true;
                     return;
-                }
-
-                if is_text_type(&entry.content_type) && !policy.cleanup_rules.trim().is_empty() {
-                    let rules = parse_cleanup_rules(&policy.cleanup_rules);
-                    if !rules.is_empty() {
-                        let cleaned = apply_cleanup_rules(&entry.content, &rules);
-                        if cleaned.trim().is_empty() || cleaned == "__IGNORE_CAPTURE__" {
-                            ctx.should_stop = true;
-                            return;
-                        }
-                        entry.content = normalize_text_preserving_edge_whitespace(&cleaned);
-                        entry.preview =
-                            build_entry_preview(&entry.content_type, &entry.content, None);
-                    }
                 }
             }
         }
 
-        if is_text_type(&entry.content_type) {
-            let cleanup_rules_raw = &ctx.current_policy.cleanup;
-            if !cleanup_rules_raw.trim().is_empty() {
-                let cleanup_rules = parse_cleanup_rules(cleanup_rules_raw);
-                if !cleanup_rules.is_empty() {
-                    let cleaned = apply_cleanup_rules(&entry.content, &cleanup_rules);
-                    if cleaned.trim().is_empty() || cleaned == "__IGNORE_CAPTURE__" {
-                        ctx.should_stop = true;
-                        return;
-                    }
-                    entry.content = normalize_text_preserving_edge_whitespace(&cleaned);
-                    entry.preview = build_entry_preview(&entry.content_type, &entry.content, None);
-                }
+        // A queued notification retains any earlier ignore/cleanup policy.
+        // Identical rule sets must only be applied once.
+        let current = ctx.current_policy.cleanup.as_str();
+        let previous = ctx.captured_cleanup.as_deref().filter(|raw| *raw != current);
+        for raw in previous.into_iter().chain(std::iter::once(current)) {
+            if !clean_entry(entry, raw) {
+                ctx.should_stop = true;
+                return;
             }
+        }
+        if entry.content_type == "rich_text" && entry.html_content.is_none() {
+            entry.content_type = "text".into();
         }
 
         // Retain sensitivity found before cleanup. Inspect any text newly
