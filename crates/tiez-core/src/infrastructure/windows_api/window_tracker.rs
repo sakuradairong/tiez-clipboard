@@ -269,16 +269,25 @@ pub fn get_active_app_info() -> ActiveAppInfo {
         .unwrap_or_else(unknown_app_info)
 }
 
+fn clipboard_owner_info(owner: HWND) -> ActiveAppInfo {
+    resolve_app_info_from_hwnd(owner)
+        .filter(|_| unsafe { GetClipboardOwner().ok() == Some(owner) })
+        .unwrap_or_else(unknown_app_info)
+}
+
 pub fn get_clipboard_source_app_info() -> ActiveAppInfo {
-    // An unresolvable owner must not be replaced by an unrelated application.
-    // Only an ownerless copy can fall back to the current foreground.
+    unsafe { GetClipboardOwner() }.map(clipboard_owner_info).unwrap_or_else(|_| unknown_app_info())
+}
+
+/// An ownerless copy may still need the foreground app's format heuristics.
+/// Never use the hint for source policies, history, or disclosure.
+pub(crate) fn capture_source() -> (ActiveAppInfo, Option<ActiveAppInfo>) {
     if let Ok(owner) = unsafe { GetClipboardOwner() } {
-        return resolve_app_info_from_hwnd(owner)
-            .filter(|_| unsafe { GetClipboardOwner().ok() == Some(owner) })
-            .unwrap_or_else(unknown_app_info);
+        return (clipboard_owner_info(owner), None);
     }
-    let foreground = get_active_app_info();
-    if unsafe { GetClipboardOwner().is_ok() } { unknown_app_info() } else { foreground }
+    let hint = get_active_app_info();
+    let stable = unsafe { GetClipboardOwner().is_err() } && hint.process_path.is_some();
+    (unknown_app_info(), stable.then_some(hint))
 }
 
 pub fn start_window_tracking() {

@@ -786,13 +786,13 @@ pub fn start_clipboard_monitor(core: crate::Core) {
         }
         let mut snapshot = None;
         let mut repeated_file = None;
-        let source_snapshot =
-            crate::infrastructure::windows_api::window_tracker::get_clipboard_source_app_info();
+        let (origin, hint) = crate::infrastructure::windows_api::window_tracker::capture_source();
+        let source_snapshot = hint.as_ref().unwrap_or(&origin);
 
         // Give source apps time to finish writing clipboard payloads before we start
         // probing formats. Snipping Tool needs a longer quiet period or its save
         // pipeline may race with clipboard-manager reads.
-        if is_snipping_tool_source(&source_snapshot) {
+        if is_snipping_tool_source(source_snapshot) {
             std::thread::sleep(std::time::Duration::from_millis(SNIPPING_TOOL_SETTLE_DELAY_MS));
         }
         if !still_current() { return; }
@@ -846,14 +846,14 @@ pub fn start_clipboard_monitor(core: crate::Core) {
         };
         if !still_current() { return; }
         // Keep bitmap rendering lazy for Office/WPS delayed-rendering providers.
-        let preflight_image = if !still_current() || is_likely_rich_text_source(&source_snapshot) {
+        let preflight_image = if !still_current() || is_likely_rich_text_source(source_snapshot) {
             None
         } else {
             read_clipboard_image_once(&mut cached_image).filter(|_| still_current())
         };
         let bitmap_from_preflight = preflight_image.is_some();
         let rich_candidate = still_current() && policy.capture_rich_text
-            && (is_likely_rich_text_source(&source_snapshot) || has_rich_text_candidate_format());
+            && (is_likely_rich_text_source(source_snapshot) || has_rich_text_candidate_format());
         let current_content_hash = if rich_candidate {
             None
         } else {
@@ -954,7 +954,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
             // just be discarded by `prefer_image = true` later, so skip it
             // entirely to avoid 100–1400 ms of wasted retries.
             let pure_image_copy =
-                initial_text.is_none() && !is_likely_rich_text_source(&source_snapshot);
+                initial_text.is_none() && !is_likely_rich_text_source(source_snapshot);
 
             let should_probe_rich_text = rich_text_enabled
                 && !clipboard_has_gif
@@ -963,7 +963,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
 
             if should_probe_rich_text {
                 if let Some((normalized_text, html)) =
-                    probe_rich_text_payload(&source_snapshot, initial_text, still_current)
+                    probe_rich_text_payload(source_snapshot, initial_text, still_current)
                 {
                     let current_hash = calc_text_hash(&normalized_text);
                     let current_html_hash =
@@ -995,7 +995,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                             &html,
                             clipboard_gif_data.is_some(),
                             html_animated_gif_fallback.is_some(),
-                            is_likely_rich_text_source(&source_snapshot),
+                            is_likely_rich_text_source(source_snapshot),
                             || read_clipboard_image_once(&mut cached_image).is_some(),
                         );
                         let mut html_to_store = html.clone();
@@ -1008,7 +1008,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                         let html_has_renderable_images =
                             html_to_store.to_ascii_lowercase().contains("<img ");
 
-                        let conservative_wps_capture = is_wps_writer_source(&source_snapshot);
+                        let conservative_wps_capture = is_wps_writer_source(source_snapshot);
                         if let Some(data_url) = html_animated_gif_fallback.clone().or_else(|| {
                             if html_has_renderable_images || conservative_wps_capture {
                                 None
@@ -1022,7 +1022,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                         let preserved_named_formats = if conservative_wps_capture || policy.privacy_enabled() {
                             Vec::new()
                         } else {
-                            capture_preserved_named_formats_from_clipboard(Some(&source_snapshot))
+                            capture_preserved_named_formats_from_clipboard(Some(source_snapshot))
                         };
                         if !preserved_named_formats.is_empty() {
                             html_to_store =
@@ -1287,8 +1287,8 @@ pub fn start_clipboard_monitor(core: crate::Core) {
             }.saturating_add(monitor_state.last_text.capacity())
              .saturating_add(repeated_file.as_ref().map_or(0, String::capacity))
              .saturating_add(policy.bytes())
-             .saturating_add(source_snapshot.app_name.capacity())
-             .saturating_add(source_snapshot.process_path.as_ref().map_or(0, String::capacity));
+             .saturating_add(origin.app_name.capacity())
+             .saturating_add(origin.process_path.as_ref().map_or(0, String::capacity));
             if size > QUEUE_BYTES {
                 app.host.publish(crate::Event::CaptureStatus(Some("剪贴板内容超过采集大小限制。".into())));
                 return;
@@ -1303,7 +1303,7 @@ pub fn start_clipboard_monitor(core: crate::Core) {
                 monitor_state.last_image_hash = 0;
             }
             let bytes = Bytes(budget.clone(), size);
-            if send.send((permit, data, source_snapshot, now as i64, policy, repeated_file, monitor_state, bytes)).is_err() {
+            if send.send((permit, data, origin, now as i64, policy, repeated_file, monitor_state, bytes)).is_err() {
                 app.host.publish(crate::Event::CaptureStatus(Some("剪贴板写入线程已停止。".into())));
             }
         }
