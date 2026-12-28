@@ -792,6 +792,8 @@ impl Render for SettingsModel {
         if self.section == Some(Section::Data) {
             root = root.child(section_title("数据位置"))
                 .child(div().text_size(px(11.)).child(SharedString::from(self.data_dir.replace('\\', "\\\u{200b}"))))
+                .child(nav_card("search-cache-status", "查看本地全文索引状态", "仅查看本次运行的进度和计数。短词和大量匹配会直接查询数据库。",
+                    cx.listener(|m, _, _, cx| m.submit(Command::SearchStatus, cx)), cx))
                 .child(nav_card("open-data", "打开数据文件夹", "", cx.listener(|m, _, _, cx| {
                     m.submit(Command::OpenFolder { exchange: false }, cx);
                 }), cx))

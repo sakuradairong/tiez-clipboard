@@ -5,6 +5,7 @@ use tiez_core::error::AppResult;
 #[derive(Clone)]
 pub(crate) enum Command {
     Hotkeys(HashMap<String, String>),
+    SearchStatus,
     Preview(String, String),
     PreviewSource { global: String, policies: String, app: String, path: String, sample: String },
     Preference(&'static str, String),
@@ -27,6 +28,7 @@ impl Command {
     pub(crate) fn execute(self, core: &tiez_core::Core) -> AppResult<String> {
         match self {
             Self::Hotkeys(draft) => crate::win32::hotkeys::save(core, draft),
+            Self::SearchStatus => Ok(core.search_cache_status()),
             Self::Ai(change) => crate::assistant::save(core, change),
             Self::Mqtt(action) => crate::mqtt::configure(core, action),
             Self::Updates(change) => crate::desktop::updater::configure(core, change),

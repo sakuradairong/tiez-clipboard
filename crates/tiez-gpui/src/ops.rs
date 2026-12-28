@@ -271,7 +271,7 @@ fn handle(
         }
         OpRequest::Configure(command) => {
             use crate::settings::Command;
-            let preview = matches!(command, Command::Preview(..) | Command::PreviewSource { .. });
+            let preview = matches!(command, Command::Preview(..) | Command::PreviewSource { .. } | Command::SearchStatus);
             OpReply::Configured {
                 result: command.execute(core).map_err(|e| e.to_string()),
                 settings: if preview { None } else { crate::assistant::ui_settings(core).ok() },

@@ -80,7 +80,8 @@ impl History {
         }
         let reader = Connection::open_with_flags(&path,
             OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX).ok()?;
-        reader.busy_timeout(Duration::ZERO).ok()?;
+        // This read-only connection never owns the capture mutex.
+        reader.busy_timeout(Duration::from_millis(24)).ok()?;
         reader.execute_batch(
             "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON;
              PRAGMA cache_size=-2048; PRAGMA mmap_size=0;",

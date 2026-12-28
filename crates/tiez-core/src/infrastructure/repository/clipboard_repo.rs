@@ -219,19 +219,23 @@ impl SqliteClipboardRepository {
             return Ok((Vec::new(), false));
         }
 
-        if let Some((reader, candidates)) = self.index.reader(&self.conn, &term, tag_only) {
+        if let Some((reader, candidates)) = self.index.reader(&self.conn, &term, tag_only)? {
             if let Some(ids) = candidates {
                 if let Ok(found) = self.search_snapshot(&reader, term.clone(), limit, tag_only, Some(ids)) {
+                    if !tag_only { self.index.record_search(true); }
                     return Ok(found);
                 }
             }
-            if let Ok(found) = self.search_snapshot(&reader, term.clone(), limit, tag_only, None) {
-                return Ok(found);
-            }
+            let found = self.search_snapshot(&reader, term, limit, tag_only, None)
+                .map_err(|_| "读取历史搜索结果失败，请稍后重试。".to_string())?;
+            if !tag_only { self.index.record_search(false); }
+            return Ok(found);
         }
-        // In-memory hosts or unavailable WAL retain the original SQL path.
+        // Hosts without an independently bound file retain the original SQL path.
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        self.search_snapshot(&conn, term, limit, tag_only, None)
+        let result = self.search_snapshot(&conn, term, limit, tag_only, None);
+        if !tag_only && result.is_ok() { self.index.record_search(false); }
+        result
     }
 
     fn search_snapshot(

@@ -246,9 +246,40 @@ pub(crate) struct Index {
     cache: Mutex<Option<Cache>>,
     serial: AtomicU64,
     broken: AtomicBool,
+    progress: Mutex<Progress>,
+    accelerated: AtomicU64,
+    direct: AtomicU64,
+}
+
+/// Process-only observations. Never include a query, row ID, term or path.
+#[derive(Default, Clone, Copy)]
+struct Progress {
+    phase: &'static str,
+    resumed: bool,
+    scanned: u64,
+    changed: u64,
 }
 
 impl Index {
+    fn phase(&self, message: &'static str) {
+        if let Ok(mut state) = self.progress.lock() { state.phase = message; }
+    }
+
+    pub(super) fn record_search(&self, accelerated: bool) {
+        let counter = if accelerated { &self.accelerated } else { &self.direct };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+
+    pub(crate) fn status(&self) -> String {
+        let state = self.progress.lock().map(|s| *s).unwrap_or_default();
+        let phase = if state.phase.is_empty() {
+            "未启用或无法确认，使用数据库搜索"
+        } else { state.phase };
+        format!("索引最近状态 · {phase}\n本次运行累计扫描 {} 行，处理 {} 项变更。正文搜索使用索引 {} 次，直接查询数据库 {} 次。",
+            state.scanned, state.changed, self.accelerated.load(Ordering::Relaxed),
+            self.direct.load(Ordering::Relaxed))
+    }
+
     /// The main database is opened read-only and checked against its original
     /// file identity. A backup must never monopolize the capture connection.
     pub(crate) fn backup_reader(&self) -> Option<Connection> {
@@ -289,13 +320,20 @@ impl Index {
     /// consistent reader, discard acceleration and use the original SQL.
     pub(super) fn reader(
         &self, writer: &Mutex<Connection>, term: &str, tag_only: bool,
-    ) -> Option<(Connection, Option<Candidates>)> {
+    ) -> std::result::Result<Option<(Connection, Option<Candidates>)>, String> {
+        if self.history.get().is_none() { return Ok(None); }
         let before = self.candidates(term, tag_only).and_then(|ids| {
             let conn = writer.try_lock().ok()?;
             let revision = self.revision(&conn, &ids)?;
             Some((ids, revision))
         });
-        let reader = self.fallback_reader()?;
+        // A short WAL transition should not turn a large SQL fallback into
+        // a scan (or a decrypt loop) under the capture mutex. Retry only
+        // an independently validated reader, never a new database.
+        let reader = self.fallback_reader().or_else(|| {
+            std::thread::sleep(Duration::from_millis(8));
+            self.fallback_reader()
+        }).ok_or("无法取得历史只读快照，请稍后重新搜索。")?;
         let ids = before.and_then(|(ids, revision)| {
             let dirty = {
                 let conn = writer.try_lock().ok()?;
@@ -308,10 +346,11 @@ impl Index {
             };
             ids.merge(dirty, tag_only)
         });
-        Some((reader, ids))
+        Ok(Some((reader, ids)))
     }
 
     fn forget(&self, slot: &mut Option<Cache>) -> Result<()> {
+        self.phase("缓存不可复用，使用数据库搜索");
         self.serial.fetch_add(1, Ordering::Release);
         self.initial.lock().map_err(|_| "搜索缓存状态不可用")?.take();
         if let Some(cache) = slot.take() {
@@ -358,6 +397,7 @@ impl Index {
             let (_, raw) = tracking::policy(&conn)?;
             drop(conn);
             let initial = self.initial.lock().map_err(|_| "搜索缓存状态不可用")?.take();
+            self.phase("正在核对本地缓存，暂用数据库搜索");
             let (cache, count) = disk::open(
                 self.dir.get().ok_or("缺少索引目录")?, initial.as_deref(), version, Privacy::parse(raw)?,
                 worker.ok_or("索引正在关闭")?,
@@ -365,6 +405,16 @@ impl Index {
             let conn = db.conn.lock().map_err(|_| "数据库锁不可用")?;
             tracking::count_start(&conn, count, version.1)?;
             drop(conn);
+            if let Ok(mut state) = self.progress.lock() {
+                state.resumed = !cache.ready && cache.cursor.is_some();
+                state.phase = if cache.ready {
+                    "已复用上次完整索引"
+                } else if state.resumed {
+                    "正在从上次进度续建，暂用数据库搜索"
+                } else {
+                    "正在新建或重建，暂用数据库搜索"
+                };
+            }
             *slot = Some(cache);
             return Ok(false);
         };
@@ -382,6 +432,7 @@ impl Index {
             cache.cursor = None;
             cache.ready = false;
             cache.reviewing = true;
+            self.phase("正在按新隐私规则复核，暂用数据库搜索");
             return Ok(false);
         }
         let pending = tracking::pending(&conn, *batch)?;
@@ -424,7 +475,24 @@ impl Index {
             if counted { cache.reader = None; }
             return Ok(counted);
         };
+        let reviewing = cache.reviewing;
         cache.apply(dirty, &changes)?;
+        if let Ok(mut state) = self.progress.lock() {
+            if dirty {
+                state.changed = state.changed.saturating_add(changes.len() as u64);
+            } else {
+                state.scanned = state.scanned.saturating_add(changes.len() as u64);
+                if cache.ready {
+                    state.phase = if reviewing {
+                        "隐私复核完成，索引已就绪"
+                    } else if state.resumed {
+                        "续建完成，索引已就绪"
+                    } else {
+                        "构建完成，索引已就绪"
+                    };
+                }
+            }
+        }
         // Publish before the dirty IDs disappear. A lookup racing with this
         // commit will either include the dirty rows or discard its snapshot.
         self.serial.fetch_add(1, Ordering::Release);
@@ -485,6 +553,16 @@ pub(crate) fn spawn(
 ) {
     let (wake, requests) = mpsc::sync_channel(1);
     let index = &db.repo.index;
+    // SQLite can decline journal_mode=WAL without returning an error.
+    // Retain ordinary SQL for those hosts instead of retrying a WAL reader.
+    let wal = db.conn.lock().is_ok_and(|conn| {
+        conn.pragma_query_value(None, "journal_mode", |r| r.get::<_, String>(0))
+            .is_ok_and(|mode| mode.eq_ignore_ascii_case("wal"))
+    });
+    if !wal {
+        let _ = disk::invalidate(dir);
+        return;
+    }
     if let Some(history) = disk::History::bind(dir) { let _ = index.history.set(history); }
     #[cfg(windows)]
     if crate::managed_file::local_volume(dir).is_err() {
@@ -498,12 +576,14 @@ pub(crate) fn spawn(
     }
     if let Ok(mut initial) = index.initial.lock() { *initial = stamp; }
     if index.dir.set(dir.to_owned()).is_err() { return; }
+    index.phase("等待后台核对，暂用数据库搜索");
     let db = Arc::downgrade(db);
     let lifecycle = Arc::downgrade(lifecycle);
     let task = std::thread::Builder::new().name("tiez-search-index".into()).spawn(move || {
         let mut batch = BATCH;
         let mut delay = Duration::ZERO;
         let mut failures = 0u32;
+        let mut yielded = None;
         loop {
             if failures > 0 {
                 // A bad path or a full disk must not retry on every capture.
@@ -515,16 +595,23 @@ pub(crate) fn spawn(
             }
             std::thread::sleep(Duration::from_millis(2));
             let (Some(db), Some(lifecycle)) = (db.upgrade(), lifecycle.upgrade()) else { return; };
-            if lifecycle.has_active_work() || INTERACTIVE_SEARCHES.load(Ordering::Acquire) != 0 {
-                if failures == 0 { delay = Duration::from_millis(10); }
+            let busy = lifecycle.has_active_work() || INTERACTIVE_SEARCHES.load(Ordering::Acquire) != 0;
+            // Prefer capture and interactive reads. Still service a small
+            // batch under sustained traffic so private transitions and
+            // deletes do not wait for a completely idle application.
+            if busy && failures == 0 && yielded.get_or_insert_with(Instant::now).elapsed() < Duration::from_millis(150) {
+                delay = Duration::from_millis(10);
                 continue;
             }
+            yielded = None;
             let Some(_work) = lifecycle.begin() else {
                 if failures == 0 { delay = Duration::from_millis(150); }
                 continue;
             };
             let index = &db.repo.index;
-            delay = match index.step(&db, &mut batch, Some(&lifecycle)) {
+            let mut small_batch = batch.min(8);
+            let limit = if busy { &mut small_batch } else { &mut batch };
+            delay = match index.step(&db, limit, Some(&lifecycle)) {
                 Ok(idle) => {
                     failures = 0;
                     if idle { Duration::from_millis(500) } else { Duration::ZERO }
@@ -536,10 +623,12 @@ pub(crate) fn spawn(
                     if error.downcast_ref::<rusqlite::Error>().and_then(|e| e.sqlite_error_code())
                         == Some(rusqlite::ErrorCode::DiskFull)
                     {
+                        index.phase("已达容量上限或磁盘空间不足，本次运行使用数据库搜索");
                         eprintln!("搜索缓存达到容量上限或磁盘空间不足，本次运行使用数据库搜索。");
                         return;
                     }
                     failures = failures.saturating_add(1);
+                    index.phase("缓存暂不可用，后台将重试，暂用数据库搜索");
                     if failures == 1 { eprintln!("本地全文索引不可用，已回退到数据库搜索。"); }
                     Duration::from_secs(1 << failures.min(6))
                 }

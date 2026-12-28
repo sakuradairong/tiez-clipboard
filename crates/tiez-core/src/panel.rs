@@ -51,6 +51,10 @@ impl Core {
         history::search_clipboard_history_with_status(&self.db, &self.session, term, limit, Some(tag_only))
     }
 
+    pub fn search_cache_status(&self) -> String {
+        self.db.repo.index.status()
+    }
+
     /// Includes the boundary row so callers can discard a stale append.
     pub fn history_from(
         &self,
