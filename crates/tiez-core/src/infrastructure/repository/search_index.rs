@@ -280,10 +280,14 @@ impl Index {
             self.direct.load(Ordering::Relaxed))
     }
 
-    /// The main database is opened read-only and checked against its original
-    /// file identity. A backup must never monopolize the capture connection.
+    /// File-bound reads do not depend on the derived index being usable.
+    pub(crate) fn history_reader(&self) -> Option<Connection> {
+        self.history.get()?.reader()
+    }
+
+    /// A backup must never monopolize the capture connection.
     pub(crate) fn backup_reader(&self) -> Option<Connection> {
-        let reader = self.history.get()?.reader()?;
+        let reader = self.history_reader()?;
         // VACUUM INTO writes to the destination, not to the read-only main.
         reader.pragma_update(None, "query_only", false).ok()?;
         Some(reader)
@@ -292,7 +296,7 @@ impl Index {
     /// Keep the public, tag, analysis and protected queries on one WAL
     /// snapshot when the accelerator cannot safely provide a candidate set.
     fn fallback_reader(&self) -> Option<Connection> {
-        let reader = self.history.get()?.reader()?;
+        let reader = self.history_reader()?;
         reader.execute_batch("BEGIN DEFERRED").ok()?;
         reader.query_row("SELECT EXISTS(SELECT 1 FROM main.clipboard_history)", [], |_| Ok(())).ok()?;
         Some(reader)

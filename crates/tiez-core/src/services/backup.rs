@@ -407,17 +407,12 @@ fn publish_archive<T>(
     let path = root.join(format!(".tiez-backup-{}.tmp", uuid::Uuid::new_v4()));
     #[cfg(windows)]
     {
-        let mut stage = managed_file::OwnedFile::create(&root, &path)
+        let mut stage = managed_file::PrivateStage::create(&root, &path)
             .map_err(|e| io_error("无法创建备份暂存文件", e))?;
-        let result = (|| {
-            let result = write(&mut stage.file)?;
-            stage.file.sync_all().map_err(|e| io_error("暂存备份未能落盘", e))?;
-            managed_file::require_single_link(&stage.file).map_err(|_| invalid())?;
-            stage.rename(name).map_err(|_| invalid())?;
-            Ok(result)
-        })();
-        if result.is_err() { stage.delete().map_err(|e| io_error("无法清理备份暂存文件", e))?; }
-        result
+        let result = write(stage.file())?;
+        stage.file().sync_all().map_err(|e| io_error("暂存备份未能落盘", e))?;
+        stage.publish(name).map_err(|_| invalid())?;
+        Ok(result)
     }
     #[cfg(not(windows))]
     {

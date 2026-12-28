@@ -365,19 +365,14 @@ impl Folder {
         Ok(bytes)
     }
 
-    fn write(&self, name: &str, bytes: &[u8], verify: impl FnOnce() -> AppResult<()>) -> AppResult<()> {
+    fn write(&self, name: &str, bytes: &[u8], verify: impl Fn() -> AppResult<()>) -> AppResult<()> {
         let path = self.path.join(format!("{}.partial", uuid::Uuid::new_v4()));
-        let mut stage = managed_file::OwnedFile::create(&self.path, &path).map_err(io)?;
-        let result = (|| {
-            managed_file::require_single_link(&stage.file).map_err(io)?;
-            stage.file.write_all(bytes).map_err(io)?;
-            stage.file.sync_all().map_err(io)?;
-            verify()?;
-            managed_file::require_single_link(&stage.file).map_err(io)?;
-            stage.rename(Path::new(name).as_os_str()).map_err(io)
-        })();
-        if result.is_err() { stage.delete().map_err(io)?; }
-        result
+        let mut stage = managed_file::PrivateStage::create(&self.path, &path).map_err(io)?;
+        verify()?;
+        stage.file().write_all(bytes).map_err(io)?;
+        stage.file().sync_all().map_err(io)?;
+        verify()?;
+        stage.publish(Path::new(name).as_os_str()).map_err(io)
     }
 }
 
@@ -524,6 +519,9 @@ fn accepted(source: &Source, item: &Item, policy: &DisclosurePolicy) -> bool {
 
 fn export_history(core: &Core, folder: &Folder, name: &str, before: i64) -> AppResult<String> {
     let policy = DisclosurePolicy::read(core)?;
+    // No cursor survives a page or a file operation. A host without WAL
+    // uses the ordinary connection for one small page at a time.
+    let reader = core.db.repo.index.history_reader();
     let mut data = History { version: 1, entries: Vec::new() };
     let mut proof = Vec::new();
     let mut budget = MAX_BYTES - 128;
@@ -543,7 +541,11 @@ fn export_history(core: &Core, folder: &Folder, name: &str, before: i64) -> AppR
         FROM page LEFT JOIN clipboard_history ch ON ch.id=page.id AND ({public}) ORDER BY page.id DESC");
     'pages: for _ in 0..128 {
         let rows = {
-            let conn = core.db.conn.lock().map_err(|_| changed())?;
+            let writer;
+            let conn = if let Some(reader) = &reader { reader } else {
+                writer = core.db.conn.lock().map_err(|_| changed())?;
+                &*writer
+            };
             let mut stmt = conn.prepare_cached(&sql)?;
             let rows = stmt.query_map([cursor], |row| {
                 let id: i64 = row.get(0)?;
@@ -574,15 +576,33 @@ fn export_history(core: &Core, folder: &Folder, name: &str, before: i64) -> AppR
     }
     let bytes = serde_json::to_vec(&data).map_err(|_| invalid())?;
     if bytes.len() > MAX_BYTES { return Err(invalid()); }
-    folder.write(name, &bytes, || {
-        let conn = core.db.conn.lock().map_err(|_| changed())?;
-        if !policy.current(core) { return Err(changed()); }
-        let mut stmt = conn.prepare(&format!("SELECT EXISTS(SELECT 1 FROM clipboard_history ch
+    let check = format!("SELECT EXISTS(SELECT 1 FROM clipboard_history ch
             WHERE id=?1 AND content_type=?2 AND content=?3 AND source_app=?4 AND source_app_path IS ?5
-            AND preview=?6 AND ({public}))"))?;
-        for (src, item) in proof.iter().zip(&data.entries) {
-            if !stmt.query_row(params![src.id, item.kind, item.content, src.app, src.path, src.preview],
-                |r| r.get::<_, bool>(0))? { return Err(changed()); }
+            AND preview=?6 AND ({public}))");
+    let version = |conn: &rusqlite::Connection| {
+        conn.pragma_query_value(None, "data_version", |row| row.get::<_, i64>(0))
+    };
+    folder.write(name, &bytes, || {
+        // Compare data_version only on the same connection, outside read
+        // transactions. Any raced main commit makes the proof ambiguous.
+        // The fallback must also watch writes through the primary connection.
+        let mut start = None;
+        for (sources, items) in proof.chunks(16).zip(data.entries.chunks(16)) {
+            if !policy.current(core) { return Err(changed()); }
+            let writer;
+            let conn = if let Some(reader) = &reader { reader } else {
+                writer = core.db.conn.lock().map_err(|_| changed())?;
+                &*writer
+            };
+            let revision = (version(conn)?, reader.is_none().then(|| write_count(conn)));
+            if *start.get_or_insert(revision) != revision { return Err(changed()); }
+            let mut stmt = conn.prepare_cached(&check)?;
+            for (src, item) in sources.iter().zip(items) {
+                if !stmt.query_row(params![src.id, item.kind, item.content, src.app, src.path, src.preview],
+                    |r| r.get::<_, bool>(0))? { return Err(changed()); }
+            }
+            drop(stmt);
+            if version(conn)? != revision.0 || !policy.current(core) { return Err(changed()); }
         }
         Ok(())
     })?;

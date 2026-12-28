@@ -122,10 +122,19 @@ pub(crate) fn open(root: &Path, path: &Path, options: &mut OpenOptions) -> io::R
 }
 
 pub(crate) fn create_new(root: &Path, path: &Path) -> io::Result<File> {
-    create(root, path, false)
+    create(root, path, Creation::New)
 }
 
-fn create(root: &Path, path: &Path, mutable_name: bool) -> io::Result<File> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Creation {
+    New,
+    #[cfg(windows)]
+    Owned,
+    #[cfg(windows)]
+    Private,
+}
+
+fn create(root: &Path, path: &Path, _mode: Creation) -> io::Result<File> {
     let root = directory(root)?;
     if directory(path.parent().ok_or_else(invalid_path)?)? != root {
         return Err(invalid_path());
@@ -136,11 +145,12 @@ fn create(root: &Path, path: &Path, mutable_name: bool) -> io::Result<File> {
     {
         use std::os::windows::fs::OpenOptionsExt;
         use windows::Win32::Storage::FileSystem::{FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ};
-        if mutable_name {
+        if _mode != Creation::New {
             use windows::Win32::Storage::FileSystem::{DELETE, FILE_GENERIC_READ, FILE_GENERIC_WRITE};
             options.access_mode(DELETE.0 | FILE_GENERIC_READ.0 | FILE_GENERIC_WRITE.0);
         }
-        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0).share_mode(FILE_SHARE_READ.0);
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+            .share_mode(if _mode == Creation::Private { 0 } else { FILE_SHARE_READ.0 });
     }
     let file = options.open(root.join(path.file_name().ok_or_else(invalid_path)?))?;
     let checked = (|| {
@@ -154,7 +164,7 @@ fn create(root: &Path, path: &Path, mutable_name: bool) -> io::Result<File> {
         // CREATE_NEW succeeded. This handle is the only safe rollback target,
         // including when the containing directory changed during validation.
         #[cfg(windows)]
-        if mutable_name && (OwnedFile { file, root }).delete().is_err() {
+        if _mode != Creation::New && (OwnedFile { file, root }).delete().is_err() {
             eprintln!("新文件创建后校验失败，按原句柄清理也失败。");
             return Err(io::Error::other("无法清理未通过校验的新文件。"));
         }
@@ -248,7 +258,7 @@ pub(crate) struct OwnedFile {
 impl OwnedFile {
     pub fn create(root: &Path, path: &Path) -> io::Result<Self> {
         let root = directory(root)?;
-        Ok(Self { file: create(&root, path, true)?, root })
+        Ok(Self { file: create(&root, path, Creation::Owned)?, root })
     }
 
     pub fn existing(root: &Path, path: &Path) -> io::Result<Self> {
@@ -289,6 +299,35 @@ impl OwnedFile {
     }
 }
 
+/// Exclusive, disposable output. Set the delete disposition before writing
+/// anything private. An error or process exit closes the sole handle, even
+/// when the final history/permission check never ran. Only the caller that
+/// finished checking the output can clear the disposition for publication.
+#[cfg(windows)]
+pub(crate) struct PrivateStage(OwnedFile);
+
+#[cfg(windows)]
+impl PrivateStage {
+    pub fn create(root: &Path, path: &Path) -> io::Result<Self> {
+        let root = directory(root)?;
+        let owned = OwnedFile { file: create(&root, path, Creation::Private)?, root };
+        if let Err(error) = require_single_link(&owned.file).and_then(|_| mark_deletion(&owned.file)) {
+            owned.delete()?;
+            return Err(error);
+        }
+        Ok(Self(owned))
+    }
+
+    pub fn file(&mut self) -> &mut File { &mut self.0.file }
+
+    pub fn publish(self, name: &std::ffi::OsStr) -> io::Result<()> {
+        set_deletion(&self.0.file, false)?;
+        let result = require_single_link(&self.0.file).and_then(|_| self.0.rename(name));
+        if result.is_err() { self.0.delete()?; }
+        result
+    }
+}
+
 #[cfg(windows)]
 pub(crate) fn remove_identical(root: &Path, path: &Path, expected: u128) -> io::Result<()> {
     let owned = OwnedFile::existing(root, path)?;
@@ -298,11 +337,16 @@ pub(crate) fn remove_identical(root: &Path, path: &Path, expected: u128) -> io::
 
 #[cfg(windows)]
 pub(crate) fn mark_deletion(file: &File) -> io::Result<()> {
+    set_deletion(file, true)
+}
+
+#[cfg(windows)]
+fn set_deletion(file: &File, delete: bool) -> io::Result<()> {
     use std::os::windows::io::AsRawHandle;
     use windows::Win32::{Foundation::HANDLE, Storage::FileSystem::{
         FileDispositionInfo, SetFileInformationByHandle, FILE_DISPOSITION_INFO,
     }};
-    let info = FILE_DISPOSITION_INFO { DeleteFile: true };
+    let info = FILE_DISPOSITION_INFO { DeleteFile: delete };
     unsafe { SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileDispositionInfo,
         std::ptr::from_ref(&info).cast(), std::mem::size_of_val(&info) as u32) }.map_err(io::Error::other)
 }
