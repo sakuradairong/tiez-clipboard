@@ -9,6 +9,8 @@ pub mod logger;
 pub mod migration;
 mod managed_file;
 #[cfg(windows)]
+pub mod transfer_file;
+#[cfg(windows)]
 mod default_open;
 mod panel;
 pub use panel::EntrySnapshot;

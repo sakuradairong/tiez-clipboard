@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 tiez-core = { path = "../tiez-core" }
-tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "io-util", "sync", "macros"] }
+tokio = { version = "1", features = ["rt-multi-thread", "time", "net", "io-util", "fs", "sync", "macros"] }
 base64 = "0.22"
 bytes = "1"
 chacha20poly1305 = { version = "=0.10.1", default-features = false, features = ["alloc"] }

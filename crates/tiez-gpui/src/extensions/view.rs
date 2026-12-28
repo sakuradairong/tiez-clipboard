@@ -113,7 +113,8 @@ fn render_transfer(model: &mut PanelModel, window: &mut Window, cx: &mut Context
         } else {
             msg.content.clone()
         };
-        (msg.file_path.as_ref().map(|_| msg.id), format!("{} {} {}", msg.direction, msg.msg_type, body))
+        let sender = if msg.outgoing { tr("本机") } else { &msg.sender };
+        (msg.file.then_some(msg.id), format!("{sender} · {body}"))
     }).collect();
     let page = if running && port > 0 {
         format!("http://{ip}:{port}/")

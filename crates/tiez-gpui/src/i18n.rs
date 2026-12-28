@@ -524,6 +524,7 @@ pub fn tr(source: &str) -> &str {
         "WebDAV 走操作日志、附件、完整快照和设置快照。只有 cloud_sync_provider=http 且没有 WebDAV 地址时才走 HTTP。" => ("WebDAV 使用操作日誌、附件、完整快照及設定快照。只在 cloud_sync_provider=http 且沒有 WebDAV 網址時才用 HTTP。", "WebDAV uses a log, attachments, full snapshots and settings snapshots. HTTP requires cloud_sync_provider=http and no WebDAV URL."),
         "接收服务未开启" => ("接收服務未啟用", "Receiver is off"),
         "打开保存文件夹" => ("開啟儲存資料夾", "Open save folder"),
+        "本机" => ("本機", "This PC"),
         "开启后，5 分钟没有活动会自动关闭接收服务。" => ("開啟後，5 分鐘沒有活動就會自動關閉接收服務。", "When enabled, the receiver closes after 5 minutes of inactivity."),
         "把文件拖到路径行只填入路径，按 Enter 才会读取或发送。不打开系统文件框。" => ("拖曳檔案到路徑欄只填入路徑，按 Enter 才讀取或傳送。", "Drop a file to fill its path. Press Enter to read or send it."),
         "剪贴板接力 · 在常规设置指定收发热键，在云同步填写 HTTPS WebDAV 地址和账户。两端应手动导入相同的共享密钥。" => ("剪貼簿接力 · 在常規設定指定快速鍵，在雲端同步填入 HTTPS WebDAV 網址與帳戶。兩端手動匯入相同的共用金鑰。", "Set relay shortcuts in General and HTTPS WebDAV credentials in Cloud Sync. Import the same shared key at both ends."),

@@ -480,8 +480,9 @@ pub fn perform(
         }
         Request::Save { key, value } => {
             let saved = save_setting(core, &key, &value);
+            if key == "file_transfer_path" { reply.transfer = Some(transfer::snapshot(core)); }
             reply.hint = Some(match saved {
-                Ok(()) => format!("已保存 {key}"),
+                Ok(()) => "设置已保存。".into(),
                 Err(err) => format!("保存失败: {err}"),
             });
         }
@@ -508,14 +509,16 @@ pub fn perform(
             if let Err(error) = transfer::locate(core, id) { reply.hint = Some(format!("定位失败：{error}")); }
         }
         Request::TransferSend { text } => {
-            let _ = transfer::send_text(text);
+            reply.hint = Some(match transfer::send_text(text) {
+                Ok(()) => "已放入传输记录，手机轮询后可见。".into(),
+                Err(error) => format!("发送失败：{error}"),
+            });
             reply.transfer = Some(transfer::snapshot(core));
-            reply.hint = Some("已放入传输记录，手机轮询后可见".into());
         }
         Request::TransferShare { path } => {
-            reply.hint = Some(match transfer::share_file(path) {
+            reply.hint = Some(match transfer::share_file(core, path) {
                 Ok(_) => "已共享该文件".into(),
-                Err(err) => err,
+                Err(err) => format!("共享失败：{err}"),
             });
             reply.transfer = Some(transfer::snapshot(core));
         }
@@ -616,6 +619,14 @@ fn write_kind(request: &Request) -> shutdown::WriteKind {
 
 fn save_setting(core: &Core, key: &str, value: &str) -> Result<(), String> {
     match key {
+        "file_transfer_path" => {
+            let folder = value.trim();
+            if !folder.is_empty() {
+                tiez_core::transfer_file::receive_directory(core, std::path::Path::new(folder))
+                    .map_err(|e| e.to_string())?;
+            }
+            core.save_setting(key.into(), folder.into()).map_err(|e| e.to_string())
+        }
         "file_transfer_auto_close" => {
             let enabled = value == "true";
             let saved = tiez_core::services::settings::set_file_server_auto_close(

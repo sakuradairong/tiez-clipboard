@@ -5,12 +5,13 @@ use std::collections::HashMap;
 use std::net::UdpSocket;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU16, Ordering};
-use std::sync::{Mutex, OnceLock};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use sha1::{Digest, Sha1};
 use tiez_core::error::{AppError, AppResult};
+use tiez_core::transfer_file::{IncomingFile, SharedFile};
 use tiez_core::services::clipboard::ClipboardData;
 use tiez_core::infrastructure::repository::settings_repo::SettingsRepository;
 use tiez_core::Core;
@@ -21,13 +22,14 @@ use tokio::task::JoinHandle;
 
 const MAX_BODY: usize = 32 * 1024 * 1024;
 const MAX_MESSAGES: usize = 300;
+const TRANSFER_SOURCE: &str = "局域网接收";
 const IDLE_MS: i64 = 5 * 60 * 1000;
 const MAX_ASSEMBLED: u64 = 256 * 1024 * 1024;
 const MAX_CHUNKS: usize = 1024;
 const WS_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct ChatMessage {
+#[derive(Clone, Serialize)]
+struct ChatMessage {
     pub id: u64,
     pub direction: String,
     pub msg_type: String,
@@ -35,7 +37,17 @@ pub struct ChatMessage {
     pub timestamp: i64,
     pub sender_id: String,
     pub sender_name: String,
-    pub file_path: Option<String>,
+    #[serde(skip)]
+    file: Option<SharedFile>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Preview {
+    pub id: u64,
+    pub outgoing: bool,
+    pub sender: String,
+    pub content: String,
+    pub file: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -45,7 +57,7 @@ pub struct Status {
     pub ip: String,
     pub ips: Vec<String>,
     pub path: String,
-    pub messages: Vec<ChatMessage>,
+    pub messages: Vec<Preview>,
     pub error: String,
 }
 
@@ -55,8 +67,15 @@ struct OnlineDevice {
     last_seen: i64,
 }
 
+type Uploads = Arc<Mutex<HashMap<String, Option<UploadSession>>>>;
+
 struct UploadSession {
+    file: IncomingFile,
+    metadata: ChunkMetadata,
+    directory: PathBuf,
+    next: usize,
     bytes: u64,
+    touched: Instant,
 }
 
 struct Server {
@@ -66,7 +85,6 @@ struct Server {
     ip: Mutex<String>,
     display_ip: Mutex<String>,
     messages: Mutex<Vec<ChatMessage>>,
-    downloads: Mutex<HashMap<String, String>>,
     handle: Mutex<Option<JoinHandle<()>>>,
     next_id: Mutex<u64>,
     last_activity: AtomicI64,
@@ -74,7 +92,6 @@ struct Server {
     idle_note: Mutex<Option<String>>,
     ws_tx: Mutex<Option<broadcast::Sender<String>>>,
     devices: Mutex<HashMap<String, OnlineDevice>>,
-    uploads: Mutex<HashMap<String, UploadSession>>,
 }
 
 fn server() -> &'static Server {
@@ -86,7 +103,6 @@ fn server() -> &'static Server {
         ip: Mutex::new(String::new()),
         display_ip: Mutex::new(String::new()),
         messages: Mutex::new(Vec::new()),
-        downloads: Mutex::new(HashMap::new()),
         handle: Mutex::new(None),
         next_id: Mutex::new(1),
         last_activity: AtomicI64::new(0),
@@ -94,7 +110,6 @@ fn server() -> &'static Server {
         idle_note: Mutex::new(None),
         ws_tx: Mutex::new(None),
         devices: Mutex::new(HashMap::new()),
-        uploads: Mutex::new(HashMap::new()),
     })
 }
 
@@ -122,14 +137,18 @@ pub fn snapshot(core: &Core) -> Status {
         }
     };
     let ip = if ip.is_empty() { ips.first().cloned().unwrap_or_else(|| "127.0.0.1".into()) } else { ip };
+    let (path, error) = match transfer_dir(core) {
+        Ok(folder) => (folder.to_string_lossy().into_owned(), String::new()),
+        Err(error) => (String::new(), error.to_string()),
+    };
     Status {
         enabled: port != 0,
         port,
         ip,
         ips,
-        path: transfer_dir(core).to_string_lossy().to_string(),
-        messages: state.messages.lock().map(|g| g.clone()).unwrap_or_default(),
-        error: String::new(),
+        path,
+        messages: previews(),
+        error,
     }
 }
 
@@ -203,20 +222,20 @@ pub fn set_display_ip(ip: String) {
     }
 }
 
-pub fn send_text(text: String) -> Vec<ChatMessage> {
+pub fn send_text(text: String) -> AppResult<()> {
+    if text.len() > MAX_BODY || text.trim().is_empty() {
+        return Err(AppError::Validation("请填写不超过 32 MiB 的文字。".into()));
+    }
     push_message("out", "text", text, "pc", "电脑", None);
-    messages()
+    Ok(())
 }
 
-pub fn share_file(path: String) -> Result<Vec<ChatMessage>, String> {
-    let file = PathBuf::from(path.trim());
-    if !file.is_file() {
-        return Err("文件不存在".into());
-    }
-    let stored = file.to_string_lossy().to_string();
-    let kind = kind_for_name(&stored);
-    push_message("out", kind, stored.clone(), "pc", "电脑", Some(stored));
-    Ok(messages())
+pub fn share_file(core: &Core, path: String) -> AppResult<()> {
+    let file = SharedFile::select(core, Path::new(path.trim()))?;
+    let name = file.path().file_name().and_then(|n| n.to_str())
+        .ok_or_else(|| AppError::Validation("无法读取共享文件的名称。".into()))?.to_owned();
+    push_message("out", kind_for_name(&name), name, "pc", "电脑", Some(file));
+    Ok(())
 }
 
 enum Start { Resume, Replace, Enable }
@@ -260,7 +279,12 @@ fn start(core: &Core, runtime: &'static tokio::runtime::Runtime, port: u16, mode
         // Only idle reads and device subscriptions observe this signal.
         // Accepted uploads and file/clipboard writes keep their own guards.
         let (_lifetime, clients) = tokio::sync::watch::channel(());
+        let uploads = Uploads::default();
         loop {
+            let expired = uploads.lock().ok().map(|mut sessions|
+                sessions.extract_if(|_, session| session.as_ref().is_some_and(|s| s.touched.elapsed() >= Duration::from_secs(300)))
+                    .collect::<Vec<_>>());
+            drop(expired);
             if server().stop.load(Ordering::SeqCst) || crate::extensions::shutdown::requested() {
                 break;
             }
@@ -279,10 +303,11 @@ fn start(core: &Core, runtime: &'static tokio::runtime::Runtime, port: u16, mode
             let Ok(Ok((stream, _))) = accepted else { continue };
             let core = core.clone();
             let lifetime = clients.clone();
+            let uploads = uploads.clone();
             let guard = crate::extensions::shutdown::enter_transfer_write();
             tokio::spawn(async move {
                 let _guard = guard;
-                let _ = handle_client(stream, core, lifetime).await;
+                let _ = handle_client(stream, core, lifetime, uploads).await;
             });
         }
         drop(listener);
@@ -322,7 +347,7 @@ async fn bind_port(start: u16) -> AppResult<(u16, TcpListener)> {
     Err(AppError::Network(format!("无法使用端口 {start} 至 {}，请更换端口。", start.saturating_add(20))))
 }
 
-async fn handle_client(mut stream: TcpStream, core: Core, mut lifetime: tokio::sync::watch::Receiver<()>) -> Result<(), String> {
+async fn handle_client(mut stream: TcpStream, core: Core, mut lifetime: tokio::sync::watch::Receiver<()>, uploads: Uploads) -> Result<(), String> {
     // Stop idle connections, but let a started upload finish under its guard.
     let mut first = [0];
     tokio::select! {
@@ -358,7 +383,7 @@ async fn handle_client(mut stream: TcpStream, core: Core, mut lifetime: tokio::s
             return Ok(());
         }
         let content_type = header_value(&head, "content-type").unwrap_or_default();
-        return match receive_chunk(&core, &content_type, &body) {
+        return match receive_chunk(&core, &content_type, &body, &uploads) {
             Ok(text) => write_response(&mut stream, 200, "text/plain", text.as_bytes()).await,
             Err((status, text)) => write_response(&mut stream, status, "text/plain", text.as_bytes()).await,
         };
@@ -646,7 +671,7 @@ struct ChunkMetadata {
     content_type: Option<String>,
 }
 
-fn receive_chunk(core: &Core, content_type: &str, body: &[u8]) -> Result<String, (u16, String)> {
+fn receive_chunk(core: &Core, content_type: &str, body: &[u8], uploads: &Uploads) -> Result<String, (u16, String)> {
     let boundary = content_type.split("boundary=").nth(1).map(|v| v.trim().trim_matches('"').to_string()).ok_or_else(|| (400, "Missing metadata".into()))?;
     let mut metadata: Option<ChunkMetadata> = None;
     let mut data: Option<Vec<u8>> = None;
@@ -666,39 +691,64 @@ fn receive_chunk(core: &Core, content_type: &str, body: &[u8]) -> Result<String,
     if meta.total_size > MAX_ASSEMBLED {
         return Err((413, "File exceeds 256MB".into()));
     }
-    let dir = transfer_dir(core);
-    std::fs::create_dir_all(&dir).map_err(|_| (500, "Open failed".into()))?;
-    let temp = dir.join(format!(".tmp_{upload_id}"));
-    if !temp.starts_with(&dir) {
-        return Err((400, "Bad upload path".into()));
+    if meta.sender_id.len() > 256 || meta.sender_name.len() > 256
+        || meta.content_type.as_ref().is_some_and(|v| v.len() > 256) {
+        return Err((400, "Invalid upload metadata".into()));
     }
-    let prior = {
-        let sessions = server().uploads.lock().map_err(|_| (500, "Open failed".into()))?;
-        sessions.get(&upload_id).map(|session| session.bytes).unwrap_or(0)
+    let dir = transfer_dir(core).map_err(|_| (500, "Folder unavailable".into()))?;
+    // Keep a reservation while writing without the session lock. Requests
+    // on the old listener cannot continue an upload on a new listener.
+    let existing = {
+        let mut sessions = uploads.lock().map_err(|_| (500, "Open failed".into()))?;
+        if meta.chunk_index == 0 {
+            if sessions.len() >= 16 || sessions.contains_key(&upload_id) {
+                return Err((400, "Upload slot unavailable".into()));
+            }
+            sessions.insert(upload_id.clone(), None);
+            None
+        } else {
+            let slot = sessions.get_mut(&upload_id).ok_or_else(|| (400, "Unknown upload".into()))?;
+            let current = slot.as_ref().ok_or_else(|| (400, "Busy".into()))?;
+            let old = &current.metadata;
+            if current.directory != dir || current.next != meta.chunk_index || old.file_name != meta.file_name
+                || old.total_chunks != meta.total_chunks || old.total_size != meta.total_size
+                || old.sender_id != meta.sender_id || old.sender_name != meta.sender_name || old.content_type != meta.content_type {
+                return Err((400, "Unexpected chunk".into()));
+            }
+            slot.take()
+        }
     };
-    let next = prior.saturating_add(bytes.len() as u64);
-    if next > MAX_ASSEMBLED {
-        return Err((413, "File exceeds 256MB".into()));
-    }
-    let mut file = std::fs::OpenOptions::new().create(true).append(true).open(&temp).map_err(|_| (500, "Open failed".into()))?;
-    std::io::Write::write_all(&mut file, &bytes).map_err(|_| (500, "Write failed".into()))?;
-    if let Ok(mut sessions) = server().uploads.lock() {
-        let session = sessions.entry(upload_id.clone()).or_insert_with(|| UploadSession { bytes: 0 });
-        session.bytes = next;
-    }
-    if meta.chunk_index + 1 != meta.total_chunks {
+    let next = (|| {
+        let mut session = match existing {
+            Some(session) => session,
+            None => UploadSession {
+                file: IncomingFile::begin(core, &dir, &meta.file_name).map_err(|_| (400, "Invalid file or folder".into()))?,
+                metadata: meta, directory: dir, next: 0, bytes: 0, touched: Instant::now(),
+            },
+        };
+        let meta = &session.metadata;
+        session.bytes = session.bytes.saturating_add(bytes.len() as u64);
+        if session.bytes > MAX_ASSEMBLED || (meta.total_size != 0 && session.bytes > meta.total_size) {
+            return Err((413, "Upload exceeds declared size".to_string()));
+        }
+        session.file.append(&bytes).map_err(|_| (500, "Write failed".into()))?;
+        session.next += 1;
+        session.touched = Instant::now();
+        if session.next < meta.total_chunks { return Ok(Some(session)); }
+        if meta.total_size != 0 && session.bytes != meta.total_size {
+            return Err((400, "Upload incomplete".into()));
+        }
+        let file = session.file.complete().map_err(|_| (500, "Finalize failed".into()))?;
+        register_received(core, file, &meta.file_name, &meta.sender_id, &meta.sender_name, meta.content_type.as_deref());
+        Ok(None)
+    })();
+    let mut sessions = uploads.lock().map_err(|_| (500, "Open failed".into()))?;
+    if let Ok(Some(session)) = next {
+        sessions.insert(upload_id, Some(session));
         return Ok("Chunk received".into());
     }
-    let safe_name = Path::new(&meta.file_name).file_name().map(|s| s.to_string_lossy().to_string()).filter(|s| !s.is_empty() && s != "." && s != "..").unwrap_or_else(|| "upload.bin".into());
-    let target = dir.join(format!("{}_{safe_name}", now_ms()));
-    if !target.starts_with(&dir) {
-        return Err((400, "Bad file name".into()));
-    }
-    std::fs::rename(&temp, &target).map_err(|_| (500, "Finalize failed".into()))?;
-    if let Ok(mut sessions) = server().uploads.lock() {
-        sessions.remove(&upload_id);
-    }
-    register_received(core, &target, &safe_name, &meta.sender_id, &meta.sender_name, meta.content_type.as_deref());
+    sessions.remove(&upload_id);
+    next?;
     Ok("Upload complete".into())
 }
 
@@ -711,7 +761,8 @@ fn receive_text(core: &Core, body: &[u8]) -> Result<(), String> {
         #[serde(default)]
         sender_name: String,
     }
-    let incoming: Incoming = serde_json::from_slice(body).map_err(|e| format!("文本格式无效: {e}"))?;
+    let incoming: Incoming = serde_json::from_slice(body).map_err(|_| "文本格式无效")?;
+    if incoming.sender_id.len() > 256 || incoming.sender_name.len() > 256 { return Err("发送者信息过长".into()); }
     let sender_id = if incoming.sender_id.is_empty() { "mobile".into() } else { incoming.sender_id };
     let sender_name = if incoming.sender_name.is_empty() { "手机".into() } else { incoming.sender_name };
     push_message("in", "text", incoming.content.clone(), &sender_id, &sender_name, None);
@@ -719,7 +770,7 @@ fn receive_text(core: &Core, body: &[u8]) -> Result<(), String> {
         tiez_core::services::clipboard::process_new_entry(
             core,
             ClipboardData::Text(incoming.content.clone()),
-            Some(sender_name),
+            Some(TRANSFER_SOURCE.into()),
             None,
         );
         copy_received_text(&incoming.content);
@@ -750,27 +801,24 @@ fn receive_upload(core: &Core, content_type: &str, body: &[u8]) -> Result<(), St
             _ => {}
         }
     }
+    if sender_id.len() > 256 || sender_name.len() > 256 { return Err("发送者信息过长".into()); }
     let bytes = file_bytes.ok_or_else(|| "没有收到文件".to_string())?;
-    let dir = transfer_dir(core);
-    std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
-    let safe_name = Path::new(&file_name)
-        .file_name()
-        .map(|s| s.to_string_lossy().to_string())
-        .unwrap_or_else(|| "upload.bin".into());
-    let stamp = now_ms();
-    let target = dir.join(format!("{stamp}_{safe_name}"));
-    std::fs::write(&target, &bytes).map_err(|e| e.to_string())?;
-    register_received(core, &target, &safe_name, &sender_id, &sender_name, None);
+    let dir = transfer_dir(core).map_err(|e| e.to_string())?;
+    let mut file = IncomingFile::begin(core, &dir, &file_name).map_err(|e| e.to_string())?;
+    file.append(&bytes).map_err(|e| e.to_string())?;
+    let file = file.complete().map_err(|e| e.to_string())?;
+    register_received(core, file, &file_name, &sender_id, &sender_name, None);
     Ok(())
 }
 
-fn register_received(core: &Core, target: &Path, safe_name: &str, sender_id: &str, sender_name: &str, mime: Option<&str>) {
+fn register_received(core: &Core, file: SharedFile, safe_name: &str, sender_id: &str, sender_name: &str, mime: Option<&str>) {
+    let target = file.path();
     let stored = target.to_string_lossy().to_string();
     let kind = kind_for(safe_name, mime);
-    push_message("in", kind, stored.clone(), sender_id, sender_name, Some(stored.clone()));
+    push_message("in", kind, safe_name.into(), sender_id, sender_name, Some(file.clone()));
     if core.settings.auto_copy_file.load(Ordering::Relaxed) {
         let data = if kind == "image" {
-            if let Some(data_url) = inline_image(target) {
+            if let Some(data_url) = inline_image(&file) {
                 ClipboardData::Image { data_url }
             } else {
                 ClipboardData::Files(vec![stored.clone()])
@@ -778,7 +826,7 @@ fn register_received(core: &Core, target: &Path, safe_name: &str, sender_id: &st
         } else {
             ClipboardData::Files(vec![stored.clone()])
         };
-        tiez_core::services::clipboard::process_new_entry(core, data, Some(sender_name.to_string()), None);
+        tiez_core::services::clipboard::process_new_entry(core, data, Some(TRANSFER_SOURCE.into()), None);
         if let Ok(handle) = tokio::runtime::Handle::try_current() {
             let path = stored.clone();
             let guard = crate::extensions::shutdown::enter_transfer_write();
@@ -802,56 +850,45 @@ fn register_received(core: &Core, target: &Path, safe_name: &str, sender_id: &st
 }
 
 async fn send_download(stream: &mut TcpStream, token: &str) -> Result<(), String> {
-    let path = server()
-        .downloads
-        .lock()
-        .ok()
-        .and_then(|map| map.get(token).cloned());
-    let Some(path) = path else {
-        write_response(stream, 404, "text/plain", b"missing file").await?;
-        return Ok(());
+    let id = token.strip_prefix("dl_").and_then(|s| s.parse::<u64>().ok());
+    let item = id.and_then(file_for);
+    let Some((shared, name)) = item else {
+        return write_response(stream, 404, "text/plain", b"missing file").await;
     };
-    match std::fs::read(&path) {
-        Ok(bytes) => {
-            let name = Path::new(&path).file_name().and_then(|s| s.to_str()).unwrap_or("file");
-            let head = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {}\r\nContent-Disposition: attachment; filename=\"{}\"\r\nConnection: close\r\n\r\n",
-                bytes.len(),
-                name.replace('"', "")
-            );
-            stream.write_all(head.as_bytes()).await.map_err(|e| e.to_string())?;
-            stream.write_all(&bytes).await.map_err(|e| e.to_string())?;
-        }
-        Err(_) => write_response(stream, 404, "text/plain", b"missing file").await?,
-    }
+    let Ok(file) = shared.open() else {
+        return write_response(stream, 404, "text/plain", b"file changed").await;
+    };
+    let length = file.metadata().map_err(|_| "无法读取文件")?.len();
+    let mut file = tokio::fs::File::from_std(file);
+    let head = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nContent-Length: {length}\r\nContent-Disposition: attachment; filename*=UTF-8''{}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
+        urlencoding::encode(&name)
+    );
+    stream.write_all(head.as_bytes()).await.map_err(|_| "无法返回文件信息")?;
+    tokio::io::copy(&mut file, stream).await.map_err(|_| "传输中断")?;
     Ok(())
+}
+
+fn file_for(id: u64) -> Option<(SharedFile, String)> {
+    let messages = server().messages.lock().ok()?;
+    let row = messages.iter().find(|row| row.id == id)?;
+    Some((row.file.clone()?, row.content.clone()))
 }
 
 fn poll_messages(last_id: u64) -> Vec<ChatMessage> {
     let Ok(messages) = server().messages.lock() else { return Vec::new() };
-    messages
-        .iter()
-        .filter(|m| m.id > last_id)
-        .map(|message| {
-            let mut clone = message.clone();
-            if let Some(path) = message.file_path.clone() {
-                let token = format!("dl_{}", message.id);
-                if let Ok(mut map) = server().downloads.lock() {
-                    map.insert(token.clone(), path);
-                }
-                let name = Path::new(&clone.content)
-                    .file_name()
-                    .map(|s| s.to_string_lossy().to_string())
-                    .unwrap_or_else(|| "file".into());
-                clone.content = format!("/download/{token}?name={}", urlencoding::encode(&name));
-            }
-            clone
-        })
-        .collect()
+    messages.iter().filter(|m| m.id > last_id).map(|message| {
+        let mut row = message.clone();
+        if row.file.take().is_some() {
+            row.content = format!("/download/dl_{}?name={}", row.id, urlencoding::encode(&row.content));
+        }
+        row
+    }).collect()
 }
 
-fn push_message(direction: &str, kind: &str, content: String, sender_id: &str, sender_name: &str, file_path: Option<String>) {
+fn push_message(direction: &str, kind: &str, content: String, sender_id: &str, sender_name: &str, file: Option<SharedFile>) {
     let state = server();
+    let Ok(mut messages) = state.messages.lock() else { return };
     let id = {
         let Ok(mut next) = state.next_id.lock() else { return };
         let id = *next;
@@ -864,41 +901,49 @@ fn push_message(direction: &str, kind: &str, content: String, sender_id: &str, s
         msg_type: kind.into(),
         content,
         timestamp: now_ms(),
-        sender_id: sender_id.into(),
-        sender_name: sender_name.into(),
-        file_path,
+        sender_id: sender_id.chars().take(128).collect(),
+        sender_name: sender_name.chars().filter(|c| !c.is_control()).take(80).collect(),
+        file,
     };
-    if let Ok(mut messages) = state.messages.lock() {
-        messages.push(message);
-        if messages.len() > MAX_MESSAGES {
-            let extra = messages.len() - MAX_MESSAGES;
-            messages.drain(0..extra);
+    messages.push(message);
+    let mut bytes = 0usize;
+    let keep = messages.iter().rev().take(MAX_MESSAGES).take_while(|m| {
+        bytes = bytes.saturating_add(m.content.len());
+        bytes <= MAX_BODY
+    }).count();
+    let remove = messages.len() - keep;
+    messages.drain(0..remove);
+}
+
+fn previews() -> Vec<Preview> {
+    let Ok(messages) = server().messages.lock() else { return Vec::new() };
+    messages.iter().map(|row| {
+        let mut text = row.content.chars();
+        let mut content: String = text.by_ref().take(512).collect();
+        if text.next().is_some() { content.push('…'); }
+        Preview {
+            id: row.id, outgoing: row.direction == "out", content,
+            sender: row.sender_name.clone(), file: row.file.is_some(),
         }
-    }
+    }).collect()
 }
 
-fn messages() -> Vec<ChatMessage> {
-    server().messages.lock().map(|g| g.clone()).unwrap_or_default()
-}
-
-pub(super) fn locate(core: &Core, id: Option<u64>) -> tiez_core::error::AppResult<()> {
+pub(super) fn locate(core: &Core, id: Option<u64>) -> AppResult<()> {
     let Some(id) = id else {
-        return core.open_local_folder(&transfer_dir(core), crate::win32::open_default);
+        let folder = tiez_core::transfer_file::receive_directory(core, &transfer_dir(core)?)?;
+        return core.open_local_folder(&folder, crate::win32::open_default);
     };
-    let path = server().messages.lock().ok().and_then(|list| {
-        list.iter().find(|row| row.id == id && row.msg_type != "text")
-            .and_then(|row| row.file_path.clone())
-    }).ok_or_else(|| tiez_core::error::AppError::Validation("传输文件记录不存在或已过期。".into()))?;
-    core.reveal_transfer(Path::new(&path), crate::win32::reveal)
+    let (file, _) = file_for(id).ok_or_else(|| AppError::Validation("传输文件记录不存在或已过期。".into()))?;
+    let _checked = file.open()?;
+    core.reveal_transfer(file.path(), crate::win32::reveal)
 }
 
-fn transfer_dir(core: &Core) -> PathBuf {
-    let custom = core.db.settings_repo.get("file_transfer_path").ok().flatten()
-        .unwrap_or_default();
+fn transfer_dir(core: &Core) -> AppResult<PathBuf> {
+    let custom = core.db.settings_repo.get("file_transfer_path")?.unwrap_or_default();
     if !custom.trim().is_empty() {
-        return PathBuf::from(custom.trim());
+        return Ok(PathBuf::from(custom.trim()));
     }
-    crate::extensions::emoji::data_dir(core).join("received")
+    Ok(core.data_dir.0.lock()?.join("received"))
 }
 
 fn auto_open(core: &Core) -> bool {
@@ -932,11 +977,12 @@ fn kind_for_name(name: &str) -> &'static str {
     }
 }
 
-fn inline_image(path: &Path) -> Option<String> {
-    let bytes = std::fs::read(path).ok()?;
-    if bytes.is_empty() || bytes.len() > 2 * 1024 * 1024 {
-        return None;
-    }
+fn inline_image(shared: &SharedFile) -> Option<String> {
+    let mut handle = shared.open().ok()?;
+    if !(1..=2 * 1024 * 1024).contains(&handle.metadata().ok()?.len()) { return None; }
+    let path = shared.path();
+    let mut bytes = Vec::new();
+    std::io::Read::read_to_end(&mut handle, &mut bytes).ok()?;
     let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
     let mime = match ext.to_ascii_lowercase().as_str() {
         "png" => "image/png",
@@ -950,44 +996,45 @@ fn inline_image(path: &Path) -> Option<String> {
 }
 
 fn split_multipart(body: &[u8], boundary: &str) -> Vec<(String, Option<String>, Vec<u8>)> {
-    let marker = format!("--{boundary}");
-    let text_marker = marker.as_bytes();
+    if !(1..=70).contains(&boundary.len()) || boundary.chars().any(char::is_control) { return Vec::new(); }
+    let marker = format!("\r\n--{boundary}");
+    let marker = marker.as_bytes();
+    let Some(mut rest) = body.strip_prefix(&marker[2..]) else { return Vec::new() };
     let mut parts = Vec::new();
-    let mut rest = body;
-    while let Some(pos) = find_sub(rest, text_marker) {
-        rest = &rest[pos + text_marker.len()..];
-        if rest.starts_with(b"--") {
-            break;
-        }
-        if rest.starts_with(b"\r\n") {
-            rest = &rest[2..];
-        }
-        let Some(header_end) = find_sub(rest, b"\r\n\r\n") else { break };
-        let header = String::from_utf8_lossy(&rest[..header_end]).to_string();
+    loop {
+        if rest == b"--" || rest == b"--\r\n" { return parts; }
+        if parts.len() >= 16 || !rest.starts_with(b"\r\n") { return Vec::new(); }
+        rest = &rest[2..];
+        let Some(header_end) = find_sub(&rest[..rest.len().min(8192)], b"\r\n\r\n") else { return Vec::new() };
+        let Ok(header) = std::str::from_utf8(&rest[..header_end]) else { return Vec::new() };
+        let Some(name) = header_attr(header, "name") else { return Vec::new() };
+        let filename = header_attr(header, "filename");
         rest = &rest[header_end + 4..];
-        let end = find_sub(rest, text_marker).unwrap_or(rest.len());
-        let mut bytes = rest[..end].to_vec();
-        if bytes.ends_with(b"\r\n") {
-            bytes.truncate(bytes.len().saturating_sub(2));
-        }
-        rest = &rest[end..];
-        let name = header_attr(&header, "name").unwrap_or_default();
-        let filename = header_attr(&header, "filename");
-        parts.push((name, filename, bytes));
+        let Some(end) = find_sub(rest, marker) else { return Vec::new() };
+        // A boundary prefix followed by anything else is malformed. Never
+        // publish the first part of an incomplete or ambiguous payload.
+        parts.push((name, filename, rest[..end].to_vec()));
+        rest = &rest[end + marker.len()..];
     }
-    parts
 }
 
 fn header_attr(header: &str, key: &str) -> Option<String> {
-    let needle = format!("{key}=\"");
-    if let Some(start) = header.find(&needle) {
-        let rest = &header[start + needle.len()..];
-        return Some(rest.split('"').next().unwrap_or("").to_string());
+    let disposition = header.lines().find_map(|line| {
+        let (name, value) = line.split_once(':')?;
+        name.eq_ignore_ascii_case("content-disposition").then_some(value)
+    })?;
+    let mut rest = disposition.split_once(';')?.1;
+    loop {
+        let (attribute, value) = rest.split_once('=')?;
+        let (item, tail) = if let Some(text) = value.trim_start().strip_prefix('"') {
+            text.split_once('"')?
+        } else {
+            let n = value.find(';').unwrap_or(value.len());
+            (value[..n].trim(), &value[n..])
+        };
+        if attribute.trim().eq_ignore_ascii_case(key) { return Some(item.to_owned()); }
+        rest = tail.trim_start().strip_prefix(';')?;
     }
-    let needle = format!("{key}=");
-    let start = header.find(&needle)?;
-    let rest = &header[start + needle.len()..];
-    Some(rest.split([';', '\r', '\n']).next().unwrap_or("").trim().to_string())
 }
 
 fn header_value(head: &str, name: &str) -> Option<String> {
