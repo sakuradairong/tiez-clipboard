@@ -127,7 +127,7 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
     let instance = match desktop::InstanceGuard::acquire() {
         Ok(Some(instance)) => instance,
         Ok(None) => return,
-        Err(e) => { startup_error(&e); return; }
+        Err(e) => { startup_error(&tiez_core::error::AppError::Validation(e).to_string()); return; }
     };
     let explicit_data_dir = data_dir_arg.as_ref().map(PathBuf::from);
 
@@ -166,16 +166,15 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
             // Legacy-directory confirmation without a GUI dialog: never
             // block startup; keep the legacy dir untouched and use the
             // default one. An explicit --data-dir selects the other database.
-            match startup::resolve_data_dir_preserving_installations(&base, &|legacy, default| {
-                eprintln!(
-                    "[startup] legacy data dir conflict: legacy={} default={} -> choosing default (legacy data left untouched)",
-                    legacy.display(),
-                    default.display()
-                );
+            match startup::resolve_data_dir_preserving_installations(&base, &|_, _| {
+                eprintln!("检测到两份数据，已使用默认目录，保留旧版目录。");
                 false
             }) {
                 Ok(dir) => dir,
-                Err(e) => { startup_error(&format!("解析数据目录失败: {e}")); return; }
+                Err(_) => {
+                    startup_error(&tiez_core::error::AppError::IO("无法确定数据目录，请检查保存位置和目录权限。".into()).to_string());
+                    return;
+                }
             }
         }
     };
@@ -187,7 +186,7 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
     let host = Arc::new(PanelHost::new(ui_tx.clone(), shared.clone()));
     let _data_lock = match desktop::instance_data_lock(&data_dir) {
         Ok(lock) => lock,
-        Err(e) => { startup_error(&e); return; }
+        Err(e) => { startup_error(&tiez_core::error::AppError::IO(e).to_string()); return; }
     };
     if let Some(location) = &selected {
         if let Err(e) = location.verify_locked(false) {
@@ -198,14 +197,14 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
     let core = match Core::open(data_dir.clone(), host) {
         Ok(core) => core,
         Err(error) => {
-            startup_error(&format!("无法打开 TieZ 数据。恢复材料仍保留。\n{error}"));
+            let reason = error.downcast_ref::<tiez_core::error::AppError>().map(ToString::to_string)
+                .unwrap_or_else(|| tiez_core::error::AppError::Database(
+                    "请检查磁盘空间、数据目录权限和文件占用，保留原数据及恢复材料。".into()
+                ).to_string());
+            startup_error(&format!("无法打开 TieZ 数据。{reason}"));
             return;
         }
     };
-    println!(
-        "[startup] data dir: {} (smoke={smoke}, no_monitor={no_monitor})",
-        data_dir.display()
-    );
 
     // Settings snapshot before the window exists (sync DB read at boot).
     let settings = assistant::ui_settings(&core).unwrap_or_default();

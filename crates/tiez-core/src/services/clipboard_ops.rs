@@ -121,7 +121,7 @@ async fn restore_clipboard_snapshot(snapshot: ClipboardSnapshot) -> AppResult<()
     match snapshot {
         ClipboardSnapshot::Empty => {
             let mut clipboard = arboard::Clipboard::new().map_err(AppError::from)?;
-            clipboard.clear().map_err(|e| AppError::Internal(format!("Clipboard error: {}", e)))?;
+            clipboard.clear()?;
 
             Ok(())
         }
@@ -475,14 +475,14 @@ pub(crate) fn resolve_entry_paste(
     state: &DbState, session: &SessionHistory, id: i64,
 ) -> AppResult<Option<(String, String, Option<String>)>> {
     if id > 0 {
-        let conn = state.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
+        let conn = state.conn.lock()?;
         let entry = state.repo.get_stored_content(&conn, id)?;
         drop(conn);
         return entry.map(|entry| authorize_entry_paste(
             entry.content, entry.content_type, entry.html, &entry.source_app, entry.is_external,
         )).transpose();
     }
-    let entries = session.0.lock().map_err(|err| AppError::Internal(err.to_string()))?;
+    let entries = session.0.lock()?;
     if entries.code.as_ref().is_some_and(|c| c.id == id) {
         return Err(AppError::Validation("请点击验证码卡片直接输入。".into()));
     }
@@ -939,7 +939,7 @@ async fn prepare_saved_with_guard(
     core: &crate::Core, content: &str, content_type: &str, html: Option<&str>, rich: bool,
     panel_paste: Option<&impl ClipboardWrite>,
 ) -> AppResult<()> {
-    let root = core.data_dir.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.join("attachments");
+    let root = core.data_dir.0.lock()?.join("attachments");
     prepare_clipboard_payload_for_panel(content, content_type, html, rich, panel_paste, Some(&root)).await
 }
 
@@ -1330,7 +1330,7 @@ fn copy_image_bytes_to_clipboard(
             &mut std::io::Cursor::new(&mut png_buf),
             image::ImageFormat::Png,
         )
-        .map_err(|e| AppError::Internal(format!("编码 PNG 失败: {}", e)))?;
+        .map_err(|_| AppError::Internal("无法将图片转换为 PNG，请检查图片格式和尺寸。".into()))?;
         Some(png_buf.as_slice())
     } else {
         None
@@ -1398,7 +1398,7 @@ async fn copy_text_with_retry(content: &str, panel_paste: Option<&impl Clipboard
     let mut retries = 3;
     while retries > 0 {
         let res = {
-            let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+            let mut clipboard = arboard::Clipboard::new()?;
             clipboard.set_text(content.to_string())
         };
 
@@ -1415,7 +1415,7 @@ async fn copy_text_with_retry(content: &str, panel_paste: Option<&impl Clipboard
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
             }
-            Err(e) => return Err(AppError::Internal(format!("Clipboard error: {}", e))),
+            Err(e) => return Err(AppError::from(e)),
         }
     }
     Ok(())

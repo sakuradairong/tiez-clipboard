@@ -263,10 +263,10 @@ struct ClipboardBuffer(HGLOBAL);
 impl ClipboardBuffer {
     unsafe fn new(data: &[u8], trailing_nul: bool) -> Result<Self, String> {
         let size = (data.len() + usize::from(trailing_nul)).max(1);
-        let memory = Self(GlobalAlloc(GHND, size).map_err(|e| e.to_string())?);
+        let memory = Self(GlobalAlloc(GHND, size).map_err(|_| "无法分配剪贴板内存，请检查内容大小。")?);
         let bytes = GlobalLock(memory.0).cast::<u8>();
         if bytes.is_null() {
-            return Err("GlobalLock failed".to_string());
+            return Err("无法写入剪贴板内存，请稍后重试。".into());
         }
         std::ptr::copy_nonoverlapping(data.as_ptr(), bytes, data.len());
         let _ = GlobalUnlock(memory.0);
@@ -277,7 +277,7 @@ impl ClipboardBuffer {
         SetClipboardData(
             format_id,
             Some(windows::Win32::Foundation::HANDLE(self.0.0 as _)),
-        ).map_err(|e| e.to_string())?;
+        ).map_err(|_| "无法写入此剪贴板格式，请稍后重试。")?;
         self.0 = HGLOBAL::default();
         Ok(())
     }
@@ -912,24 +912,25 @@ fn animation_clipboard_snapshot() -> Option<AnimationClipboardSnapshot> {
 impl PendingAnimation {
     fn new(bytes: &[u8], extension: &str) -> Result<Self, String> {
         use std::io::Write;
-        let root = animation_directory().map_err(|err| err.to_string())?;
+        let failed = |_| "无法暂存动图，请检查临时目录权限和剩余空间。".to_owned();
+        let root = animation_directory().map_err(failed)?;
         match std::fs::create_dir(&root) {
             Ok(()) => {}
             Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {}
-            Err(err) => return Err(err.to_string()),
+            Err(err) => return Err(failed(err)),
         }
-        let root = crate::managed_file::directory(&root).map_err(|err| err.to_string())?;
+        let root = crate::managed_file::directory(&root).map_err(failed)?;
         let name = format!("{}.{extension}", uuid::Uuid::new_v4());
         let path = root.join(&name);
         let marker = root.join(format!("{name}.owned"));
-        let registration = crate::managed_file::create_new(&root, &marker).map_err(|err| err.to_string())?;
-        registration.sync_all().map_err(|err| err.to_string())?;
+        let registration = crate::managed_file::create_new(&root, &marker).map_err(failed)?;
+        registration.sync_all().map_err(failed)?;
         drop(registration);
         let pending = Self { root, path, marker, published: false };
-        let mut file = crate::managed_file::create_new(&pending.root, &pending.path).map_err(|err| err.to_string())?;
+        let mut file = crate::managed_file::create_new(&pending.root, &pending.path).map_err(failed)?;
         let written = file.write_all(bytes);
         drop(file);
-        written.map_err(|err| err.to_string())?;
+        written.map_err(failed)?;
         start_animation_cleanup();
         Ok(pending)
     }

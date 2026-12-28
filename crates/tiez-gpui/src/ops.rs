@@ -164,7 +164,7 @@ fn tags_info_reply(core: &Core) -> OpReply {
     let counts = counts.map_err(|e| e.to_string());
     let colors = tiez_core::infrastructure::repository::tag_repo::TagRepository::get_colors(
         &core.db.tag_repo,
-    );
+    ).map_err(|error| tiez_core::error::AppError::from(error).to_string());
     match (counts, colors) {
         (Ok(counts), Ok(colors)) => OpReply::TagsInfoDone { counts, colors, error: None },
         (Err(e), _) | (_, Err(e)) => OpReply::TagsInfoDone {
@@ -309,7 +309,7 @@ fn handle(
             let result = tiez_core::services::settings::save_appearance_settings(&core.db, appearance, |_| Ok(()))
                 .map_err(|e| e.to_string()).and_then(|_| {
                     for (key, value) in crate::settings::INITIAL_PREFERENCES {
-                        save_preference(core, key.into(), value.into()).map_err(|e| format!("{key}: {e}"))?;
+                        save_preference(core, key.into(), value.into())?;
                     }
                     for (_, key, _) in crate::panel_options::ASK_APPS {
                         save_preference(core, key.into(), "false".into())?;
@@ -483,7 +483,7 @@ fn handle(
                 Err(e) => OpReply::TagsInfoDone {
                     counts: HashMap::new(),
                     colors: HashMap::new(),
-                    error: Some(e),
+                    error: Some(tiez_core::error::AppError::from(e).to_string()),
                 },
             }
         }

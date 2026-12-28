@@ -22,8 +22,8 @@ pub(crate) use attachments::PendingAttachments;
 const RICH_IMAGE_FALLBACK_PREFIX: &str = "<!--TIEZ_RICH_IMAGE:";
 const RICH_IMAGE_FALLBACK_SUFFIX: &str = "-->";
 
-const SYNC_ATTACHMENT_UNVERIFIED: &str = "待删除历史的受管附件无法核对：文件被占用或已被替换，或图片格式、内容哈希与文件名不符。已停止删除并保留文件，稍后重试。";
-const SYNC_ATTACHMENT_RETAINED: &str = "历史已删除，附件被占用、身份或内容已变化而无法核对。文件和清理进度都保留，下次收到同一删除时重试。";
+pub(crate) const SYNC_ATTACHMENT_UNVERIFIED: &str = "待删除历史的受管附件无法核对：文件被占用或已被替换，或图片格式、内容哈希与文件名不符。已停止删除并保留文件，稍后重试。";
+pub(crate) const SYNC_ATTACHMENT_RETAINED: &str = "历史已删除，附件被占用、身份或内容已变化而无法核对。文件和清理进度都保留，下次收到同一删除时重试。";
 
 /// Local receipt of one applied remote logical deletion. The key is the
 /// quadruple `(content_type, hash_version, content_hash, deleted_at)` as every

@@ -52,7 +52,7 @@ pub fn toggle_clipboard_pin(
     is_pinned: bool,
 ) -> AppResult<EntryMutation> {
     if id > 0 {
-        let conn = state.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
+        let conn = state.conn.lock()?;
         state.repo.toggle_pin_with_conn(&conn, id, is_pinned)?;
         drop(conn);
         core.host.publish(crate::Event::ClipboardChanged);
@@ -61,9 +61,9 @@ pub fn toggle_clipboard_pin(
     }
 
     if !is_pinned {
-        let mut items = session.0.lock().map_err(|err| AppError::Internal(err.to_string()))?;
+        let mut items = session.0.lock()?;
         let item = items.iter_mut().find(|item| item.id == id)
-            .ok_or_else(|| AppError::Validation("Session clipboard entry is missing".into()))?;
+            .ok_or_else(|| AppError::Validation("会话条目已移除，请刷新后重试。".into()))?;
         item.is_pinned = false;
         drop(items);
         core.host.publish(crate::Event::ClipboardChanged);
@@ -78,7 +78,7 @@ pub fn toggle_clipboard_pin(
         database::calc_image_hash(&original.content).unwrap_or(0)
     } else { database::calc_text_hash(&original.content) as i64 };
     let new_id = {
-        let mut conn = state.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
+        let mut conn = state.conn.lock()?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
         let new_id = state.repo.save_with_verified_hash(&tx, &original, None, hash)?;
         state.repo.toggle_pin_with_conn(&tx, new_id, true)?;
@@ -95,13 +95,13 @@ pub fn toggle_clipboard_pin(
 }
 
 pub(crate) fn session_snapshot(session: &SessionHistory, id: i64) -> AppResult<database::ClipboardEntry> {
-    session.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.iter()
+    session.0.lock()?.iter()
         .find(|item| item.id == id).cloned()
-        .ok_or_else(|| AppError::Validation("Session clipboard entry is missing".into()))
+        .ok_or_else(|| AppError::Validation("会话条目已移除，请刷新后重试。".into()))
 }
 
 pub(crate) fn session_snapshot_for_persistence(session: &SessionHistory, id: i64) -> AppResult<database::ClipboardEntry> {
-    let items = session.0.lock().map_err(|err| AppError::Internal(err.to_string()))?;
+    let items = session.0.lock()?;
     if items.is_privacy_pending(id) {
         return Err(AppError::Validation("该条目未完成隐私检查，仅保留在本次会话，无法导出、编辑或转存。".into()));
     }
@@ -110,7 +110,7 @@ pub(crate) fn session_snapshot_for_persistence(session: &SessionHistory, id: i64
 }
 
 fn remove_confirmed_session_copy(session: &SessionHistory, original: &database::ClipboardEntry) -> AppResult<bool> {
-    let mut items = session.0.lock().map_err(|err| AppError::Internal(err.to_string()))?;
+    let mut items = session.0.lock()?;
     if let Some(index) = items.iter().position(|item| item.id == original.id && item == original) {
         items.remove(index);
         Ok(true)
@@ -136,7 +136,7 @@ pub fn update_tags(
         }
         let mut item = original.clone();
         item.tags = tags;
-        let data_dir = app_data_dir.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.clone();
+        let data_dir = app_data_dir.0.lock()?.clone();
         let new_id = state.repo.save(&item, Some(&data_dir))?;
         let replaced = remove_confirmed_session_copy(session, &original)?;
         if replaced {

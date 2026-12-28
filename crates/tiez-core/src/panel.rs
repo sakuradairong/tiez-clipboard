@@ -105,11 +105,10 @@ impl Core {
 
     /// Full payload and row revision, without retaining database or image handles.
     pub fn entry_snapshot(&self, id: i64) -> AppResult<EntrySnapshot> {
-        use crate::error::AppError;
         let (entry, revision) = if id < 0 {
             (entries::session_snapshot(&self.session, id)?, None)
         } else {
-            let conn = self.db.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
+            let conn = self.db.conn.lock()?;
             let (entry, revision) = self.persistent_snapshot(&conn, id)?;
             (entry, Some(revision))
         };
@@ -210,13 +209,13 @@ impl Core {
         let id = expected.entry.id;
         let changed = || AppError::Validation("待删除条目已变更，请刷新后重新确认。".into());
         if id < 0 {
-            let mut session = self.session.0.lock().map_err(|err| AppError::Internal(err.to_string()))?;
+            let mut session = self.session.0.lock()?;
             let index = session.iter().position(|entry| entry.id == id && entry == &expected.entry)
                 .ok_or_else(changed)?;
             session.remove(index);
         } else {
-            let root = self.data_dir.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.join("attachments");
-            let mut conn = self.db.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
+            let root = self.data_dir.0.lock()?.join("attachments");
+            let mut conn = self.db.conn.lock()?;
             let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
             let (entry, revision) = self.persistent_snapshot(&tx, id)?;
             if entry != expected.entry || Some(revision) != expected.revision {
@@ -269,9 +268,8 @@ impl Core {
 
     /// Apply the same protected retention rules used by local capture.
     pub fn enforce_sync_retention(&self) -> AppResult<()> {
-        use crate::error::AppError;
-        let directory = self.data_dir.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.clone();
-        let conn = self.db.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
+        let directory = self.data_dir.0.lock()?.clone();
+        let conn = self.db.conn.lock()?;
         let mut pending = crate::infrastructure::repository::clipboard_repo::PendingAttachments::default();
         let removed = self.db.repo.enforce_limit_with_conn(&conn, Some(&mut pending))?;
         drop(conn);
@@ -289,7 +287,7 @@ impl Core {
     pub fn delete_from_sync(
         &self, kind: &str, hash: i64, hash_version: i64, deleted_at: i64,
     ) -> AppResult<bool> {
-        let directory = self.data_dir.0.lock().map_err(|err| crate::error::AppError::Internal(err.to_string()))?.clone();
+        let directory = self.data_dir.0.lock()?.clone();
         let removed = self.db.repo.delete_for_sync(kind, hash, hash_version, deleted_at, &directory)?;
         let Some((id, cleanup)) = removed else { return Ok(false); };
         crate::services::clipboard::invalidate_capture_dedup();

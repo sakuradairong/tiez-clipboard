@@ -79,7 +79,7 @@ fn image_file_from_content(content: &str) -> AppResult<TemporaryImage> {
         .ok_or_else(|| AppError::Validation("图片数据格式无效".to_string()))?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(encoded)
-        .map_err(|err| AppError::Validation(format!("图片数据解码失败: {err}")))?;
+        .map_err(|_| AppError::Validation("无法解码图片，请检查文件是否完整。".into()))?;
     let image = image::load_from_memory(&bytes)?;
     let path = temporary_png_path();
     image.save(&path)?;
@@ -183,10 +183,7 @@ fn read_cached_analysis(
     entry_id: i64,
     content_hash: i64,
 ) -> AppResult<Option<ImageAnalysisResult>> {
-    let conn = state
-        .conn
-        .lock()
-        .map_err(|err| AppError::Database(err.to_string()))?;
+    let conn = state.conn.lock()?;
     let row = conn
         .query_row(
             &format!("SELECT ia.ocr_text, ia.qr_codes, ia.language, ia.analyzed_at
@@ -217,10 +214,7 @@ pub fn get_image_analysis(
     id: i64,
 ) -> AppResult<Option<ImageAnalysisResult>> {
     let content_hash = {
-        let conn = state
-            .conn
-            .lock()
-            .map_err(|err| AppError::Database(err.to_string()))?;
+        let conn = state.conn.lock()?;
         conn.query_row(
             "SELECT content_hash FROM clipboard_history WHERE id = ?1 AND content_type = 'image'",
             params![id],
@@ -254,7 +248,7 @@ pub async fn analyze_image_entry(
     }
 
     let (content_hash, public): (i64, bool) = {
-        let conn = state.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
+        let conn = state.conn.lock()?;
         conn.query_row(
             &format!("SELECT ch.content_hash, {} FROM clipboard_history ch WHERE ch.id = ?1", public_history_payload_sql()),
             [id], |row| Ok((row.get(0)?, row.get(1)?)),
@@ -274,12 +268,12 @@ pub async fn analyze_image_entry(
     let (qr_codes, ocr) =
         tokio::task::spawn_blocking(move || (decode_qr_codes(&qr_path), recognize_text(&ocr_path)))
             .await
-            .map_err(|err| AppError::Internal(format!("图片识别任务失败: {err}")))?;
+            .map_err(|_| AppError::Internal("图片识别中断，请稍后重试。".into()))?;
 
     let analyzed_at = now_ms();
     let (text, language, ocr_error) = match ocr {
         Ok((text, language)) => (text, language, None),
-        Err(error) => (String::new(), None, Some(error)),
+        Err(_) => (String::new(), None, Some(AppError::Internal("未能识别文字，请检查 Windows 识别语言包和图片格式。".into()).to_string())),
     };
     let mut result = ImageAnalysisResult {
         text,
@@ -292,10 +286,7 @@ pub async fn analyze_image_entry(
         ocr_error,
     };
     if !sensitive {
-        let conn = state
-            .conn
-            .lock()
-            .map_err(|err| AppError::Database(err.to_string()))?;
+        let conn = state.conn.lock()?;
         result.persisted = persist_current_image_analysis(&conn, id, content_hash, &result)?;
     }
     Ok(result)

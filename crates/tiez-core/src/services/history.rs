@@ -303,7 +303,7 @@ pub struct GlobalTagEdit {
 }
 
 fn session_tag_entries(session: &SessionHistory, name: &str) -> AppResult<Vec<ClipboardEntry>> {
-    let session = session.0.lock().map_err(|err| AppError::Internal(err.to_string()))?;
+    let session = session.0.lock()?;
     Ok(session.iter().filter(|entry| entry.tags.iter().any(|tag| tag == name)).cloned().collect())
 }
 
@@ -322,11 +322,11 @@ pub fn apply_global_tag_edit(core: &crate::Core, edit: &GlobalTagEdit, rename_to
     if let Some(name) = rename_to {
         core.db.tag_repo.rename_checked(&edit.persisted, name)?;
     } else {
-        let directory = core.data_dir.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.clone();
+        let directory = core.data_dir.0.lock()?.clone();
         core.db.tag_repo.delete_globally_checked(&edit.persisted, Some(&directory))?;
         crate::services::clipboard::invalidate_capture_dedup();
     }
-    let mut items = core.session.0.lock().map_err(|err| AppError::Internal(err.to_string()))?;
+    let mut items = core.session.0.lock()?;
     let mut conflict = false;
     items.retain_mut(|entry| {
         if !entry.tags.contains(&edit.name) { return true; }
@@ -454,7 +454,7 @@ pub fn get_clipboard_content(
         return Ok(content);
     }
 
-    Err(AppError::Validation("Entry not found".to_string()))
+    Err(AppError::Validation("条目已移除，请刷新后重试。".to_string()))
 }
 
 pub fn update_pinned_order(

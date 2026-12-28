@@ -21,12 +21,12 @@ impl InstanceGuard {
             // Create the auto-reset event first, so it is ready even if a
             // second process launches immediately after the mutex is created.
             let event = CreateEventW(None, false, false, w!("Local\\TieZ.GPUI.Activate"))
-                .map_err(|e| format!("创建单实例唤起事件失败: {e}"))?;
+                .map_err(|_| "创建单实例唤起事件失败。".to_owned())?;
             let mutex = match CreateMutexW(None, false, w!("Local\\TieZ.GPUI.Instance")) {
                 Ok(handle) => handle,
-                Err(e) => {
+                Err(_) => {
                     let _ = CloseHandle(event);
-                    return Err(format!("创建单实例锁失败: {e}"));
+                    return Err("创建单实例锁失败。".into());
                 }
             };
             let already_running = GetLastError() == ERROR_ALREADY_EXISTS;
@@ -39,7 +39,7 @@ impl InstanceGuard {
                     GetWindowThreadProcessId(hwnd, Some(&mut process_id));
                     if process_id != 0 { let _ = AllowSetForegroundWindow(process_id); }
                 }
-                SetEvent(event).map_err(|e| format!("唤起已有实例失败: {e}"))?;
+                SetEvent(event).map_err(|_| "唤起已有实例失败。".to_owned())?;
                 return Ok(None);
             }
             guard.user = Some(super::session::UserGuard::acquire()?);
@@ -47,7 +47,7 @@ impl InstanceGuard {
             // Reserving its mutex alone does not stop a legacy launch: when
             // FindWindow fails, that plugin continues into database startup.
             // Publish the inert IPC windows before reserving the mutexes.
-            let module = GetModuleHandleW(None).map_err(|e| e.to_string())?;
+            let module = GetModuleHandleW(None).map_err(|_| "无法读取宿主信息。".to_owned())?;
             for (class, title, name) in [
                 (w!("com.tiez-sic"), w!("com.tiez-siw"), w!("com.tiez-sim")),
                 (w!("com.tiez.app-sic"), w!("com.tiez.app-siw"), w!("com.tiez.app-sim")),
@@ -57,13 +57,13 @@ impl InstanceGuard {
                     lpszClassName: class, ..Default::default()
                 };
                 if RegisterClassW(&wc) == 0 {
-                    return Err(format!("无法注册旧宿主互斥窗口: {}", windows::core::Error::from_thread()));
+                    return Err("无法注册旧版程序互斥窗口。".into());
                 }
                 let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, class, title, WS_OVERLAPPED,
-                    0, 0, 0, 0, None, None, Some(module.into()), None).map_err(|e| e.to_string())?;
+                    0, 0, 0, 0, None, None, Some(module.into()), None).map_err(|_| "无法创建旧版程序互斥窗口。".to_owned())?;
                 guard.legacy_windows.push(hwnd);
                 SetWindowLongPtrW(hwnd, GWLP_USERDATA, event.0 as isize);
-                let legacy = CreateMutexW(None, false, PCWSTR(name.0)).map_err(|e| e.to_string())?;
+                let legacy = CreateMutexW(None, false, PCWSTR(name.0)).map_err(|_| "无法与旧版程序建立互斥。".to_owned())?;
                 let exists = GetLastError() == ERROR_ALREADY_EXISTS;
                 guard.legacy_mutexes.push(legacy);
                 if exists {
@@ -106,8 +106,8 @@ unsafe extern "system" fn legacy_window_proc(hwnd: HWND, msg: u32, wparam: WPARA
 /// Retain this handle until process exit; never delete the marker on drop.
 pub fn lock_data_dir(dir: &std::path::Path) -> Result<std::fs::File, String> {
     use std::os::windows::fs::OpenOptionsExt;
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+    std::fs::create_dir_all(dir).map_err(|_| "无法创建数据目录，请检查目录权限。".to_owned())?;
     std::fs::OpenOptions::new().read(true).write(true).create(true)
         .truncate(false).share_mode(0).open(dir.join(".tiez-host.lock"))
-        .map_err(|e| format!("无法独占此数据目录（可能有另一个 GPUI 宿主）: {e}"))
+        .map_err(|_| "无法独占此数据目录（可能有另一个 GPUI 宿主）。".to_owned())
 }

@@ -71,8 +71,8 @@ fn now_ms() -> i64 {
         .as_millis() as i64
 }
 
-fn io_error(context: &str, err: impl std::fmt::Display) -> AppError {
-    AppError::IO(format!("{context}: {err}"))
+fn io_error(context: &str, _err: impl std::fmt::Display) -> AppError {
+    AppError::IO(format!("{context}，请检查文件完整性、目录权限和可用空间。"))
 }
 
 fn normalize_archive_path(path: &Path) -> String {
@@ -241,7 +241,7 @@ fn manifest_from(file: &mut File, verify_hashes: bool) -> AppResult<BackupManife
     }
     file.rewind().map_err(|e| io_error("无法定位备份文件", e))?;
     let mut archive = ZipArchive::new(file)
-        .map_err(|err| AppError::Validation(format!("备份文件格式无效: {err}")))?;
+        .map_err(|_| AppError::Validation("无法读取备份压缩包，请检查文件是否完整。".into()))?;
     let manifest: BackupManifest = {
         let mut entry = archive
             .by_name(MANIFEST_NAME)
@@ -255,7 +255,7 @@ fn manifest_from(file: &mut File, verify_hashes: bool) -> AppResult<BackupManife
             .map_err(|err| io_error("无法读取备份清单", err))?;
         if json.len() as u64 != entry.size() { return Err(AppError::Validation("备份清单大小不匹配。".into())); }
         serde_json::from_str(&json)
-            .map_err(|err| AppError::Validation(format!("备份清单无效: {err}")))?
+            .map_err(|_| AppError::Validation("备份清单格式无效，请重新选择备份。".into()))?
     };
 
     if manifest.format_version != BACKUP_FORMAT_VERSION {
@@ -289,12 +289,9 @@ fn manifest_from(file: &mut File, verify_hashes: bool) -> AppResult<BackupManife
         }
         let mut entry = archive
             .by_name(&expected.path)
-            .map_err(|_| AppError::Validation(format!("备份缺少文件: {}", expected.path)))?;
+            .map_err(|_| AppError::Validation("备份缺少清单中的文件。".into()))?;
         if entry.is_dir() || entry.size() != expected.size {
-            return Err(AppError::Validation(format!(
-                "备份文件大小不匹配: {}",
-                expected.path
-            )));
+            return Err(AppError::Validation("备份文件大小与清单不匹配。".into()));
         }
         if verify_hashes {
             let mut hasher = Sha256::new();
@@ -303,10 +300,7 @@ fn manifest_from(file: &mut File, verify_hashes: bool) -> AppResult<BackupManife
             if bytes != expected.size { return Err(AppError::Validation("备份文件大小不匹配。".into())); }
             let actual = format!("{:x}", hasher.finalize());
             if actual != expected.sha256 {
-                return Err(AppError::Validation(format!(
-                    "备份文件校验失败: {}",
-                    expected.path
-                )));
+                return Err(AppError::Validation("备份文件校验失败，请使用完整的原始备份。".into()));
             }
         }
     }
@@ -341,9 +335,7 @@ fn immutable_database(path: &Path) -> AppResult<Connection> {
 fn validate_open_database(conn: Connection) -> AppResult<()> {
     let quick_check: String = conn.query_row("PRAGMA quick_check", [], |row| row.get(0))?;
     if quick_check != "ok" {
-        return Err(AppError::Validation(format!(
-            "备份数据库完整性检查失败: {quick_check}"
-        )));
+        return Err(AppError::Validation("备份数据库完整性检查失败，请保留原始数据并另选备份。".into()));
     }
     let has_history: bool = conn.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type='table' AND name='clipboard_history')",
@@ -370,11 +362,11 @@ fn extract_from(file: &mut File, destination: &Path, manifest: &BackupManifest) 
     fs::create_dir_all(destination).map_err(|err| io_error("无法创建恢复暂存目录", err))?;
     file.rewind().map_err(|e| io_error("无法定位待恢复备份", e))?;
     let mut archive = ZipArchive::new(file)
-        .map_err(|err| AppError::Validation(format!("备份文件格式无效: {err}")))?;
+        .map_err(|_| AppError::Validation("无法读取备份压缩包，请检查文件是否完整。".into()))?;
     for (expected, relative) in manifest.files.iter().zip(safe_paths) {
         let mut entry = archive
             .by_name(&expected.path)
-            .map_err(|_| AppError::Validation(format!("备份缺少文件: {}", expected.path)))?;
+            .map_err(|_| AppError::Validation("备份缺少清单中的文件。".into()))?;
         let output = destination.join(relative);
         if let Some(parent) = output.parent() {
             fs::create_dir_all(parent).map_err(|err| io_error("无法创建恢复目录", err))?;
@@ -438,11 +430,7 @@ pub fn create_backup(
     if destination.as_os_str().is_empty() {
         return Err(AppError::Validation("未选择备份保存位置".to_string()));
     }
-    let data_dir = app_data
-        .0
-        .lock()
-        .map_err(|err| AppError::Internal(err.to_string()))?
-        .clone();
+    let data_dir = app_data.0.lock()?.clone();
     let parent = destination.parent().ok_or_else(|| AppError::Validation("备份保存路径无效。".into()))?;
     let parent = managed_file::directory(parent)
         .map_err(|_| AppError::Validation("请选择已存在的本机备份目录，不能使用重定向路径。".into()))?;
@@ -565,11 +553,7 @@ pub fn schedule_backup_restore(
     if !approved.approval.as_ref().is_some_and(|a| a.file_id == file_id && a.manifest == manifest) {
         return Err(AppError::Validation("备份文件在确认期间已变化，请重新读取并核对。".into()));
     }
-    let data_dir = app_data
-        .0
-        .lock()
-        .map_err(|err| AppError::Internal(err.to_string()))?
-        .clone();
+    let data_dir = app_data.0.lock()?.clone();
     let pending = data_dir.join(PENDING_BACKUP_NAME);
     checked.rewind().map_err(|e| io_error("无法重新定位备份来源", e))?;
     publish_archive(&pending, |stage| {

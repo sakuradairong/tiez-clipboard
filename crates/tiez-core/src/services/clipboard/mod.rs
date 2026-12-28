@@ -1588,7 +1588,7 @@ pub(crate) fn import_sync_entry(
     let _capture = core.begin_capture().ok_or_else(|| AppError::Validation("剪贴板正在停止，稍后再同步。".into()))?;
     let html = html.filter(|_| kind == "rich_text").and_then(utils::strip_sync_rich_markers);
     let (generation, policy) = {
-        let generation = core.settings.capture_generation.read().map_err(|err| AppError::Internal(err.to_string()))?;
+        let generation = core.settings.capture_generation.read()?;
         (*generation, pipeline::CapturePolicy::read(core, *generation))
     };
     if !policy.accepts_sync_payload(kind, content, html.as_deref()) {
