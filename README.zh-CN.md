@@ -7,9 +7,12 @@
 其他来源分支与 master 不因此改变。本分支不提供 Linux、macOS 安装包。
 
 现有 GPUI 源码涵盖历史、搜索、标签、置顶、粘贴、设置、预览、托盘、主题、云同步、
-局域网传输、表情和 OCR。原生透明材质、商店主题和富文本预览仍有限制；MQTT 等仅旧版
-具备的功能没有移植。编译与打包不能证明这些功能已在桌面运行通过，详见
-[阶段3集成交接](docs/stage3-integration-report.md)与[阶段4报告](docs/stage4-gpui-packaging-report.md)。
+局域网会话与文件传输、表情和 OCR。默认版和便携版都能在正常退出后复用本地 FTS5 缓存。
+检查或重建期间仍可通过原有 SQL 搜索。缓存不参与备份和同步。
+
+可选功能包括 MQTT 短时验证码、逐次确认的公开文本 AI 操作、本地 JSON 交换和 Windows 11
+原生材质。主面板默认使用实色，富文本预览只显示安全子集。兼容范围、编译打包记录和待实机
+验收项见[功能对照与持久化搜索报告](docs/gpui-stage-next-feature-parity-fts5-report.md)。
 
 ## 编译与打包
 
@@ -27,7 +30,7 @@ Rust 1.100.1 MSVC、PowerShell 7。打包还需 Unicode NSIS 3，包含标准头
 脚本只编译、整理授权文本和生成安装包，不执行测试、烟测、SHA 校验、签名或应用。
 产物位于 `artifacts/windows/`；版本以 GPUI 的 Cargo.toml 和 Cargo.lock 为准。
 安装包产品名为 **TieZ GPUI**，使用独立的当前用户安装目录和卸载项，无需管理员权限。
-14 项依赖的本地授权补充、实际构建关系及缺项见[后续报告](docs/stage4-license-session-followup.md)，不把通用条款当成缺失的项目原始版权声明。
+依赖授权补充及缺项见[版本清单](third-party/licenses/catalog.json)和[阶段4后续报告](docs/stage4-license-session-followup.md)。通用条款不能替代缺失的项目原始版权声明。
 
 ## 切换旧版
 

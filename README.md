@@ -8,12 +8,16 @@ host and its Node/Vite/WebView2 build chain have been removed on this branch.
 Linux and macOS application packages are not supported here.
 
 The native host includes clipboard history, search, tags, pinning, paste actions,
-settings and preview windows, tray controls, themes, WebDAV/HTTP sync, LAN transfer,
-emoji and OCR. These are source capabilities, not a claim of release acceptance.
-See the [stage 3 integration report](docs/stage3-integration-report.md) and
-[stage 4 packaging report](docs/stage4-gpui-packaging-report.md) for limitations.
-Native transparent materials, store-theme rendering and rich HTML preview remain
-limited. MQTT and other legacy-only integrations were not ported to GPUI.
+settings and previews, tray controls, themes, WebDAV/HTTP sync, LAN chat and file
+transfer, emoji and OCR. Default and portable builds can reuse a local FTS5 cache
+after a clean exit. History queries fall back to SQLite while the cache is checked
+or rebuilt. The cache stays out of backups and sync.
+
+Optional features include short-lived MQTT codes, manually confirmed AI actions
+on eligible text, local JSON exchange and Windows 11 backdrops. The main panel
+uses a solid background by default. Rich previews render a safe subset of HTML.
+See the [feature comparison and build report](docs/gpui-stage-next-feature-parity-fts5-report.md)
+for compatibility limits and outstanding desktop and performance checks.
 
 ## Build locally
 
