@@ -133,6 +133,8 @@ pub fn tr(source: &str) -> &str {
         "拖动调整置顶顺序 · Alt+↑/↓" => ("拖曳調整置頂順序 · Alt+↑/↓", "Drag to reorder · Alt+↑/↓"),
         "<1分钟" => ("<1分鐘", "Now"),
         "仅搜索标签" => ("只搜尋標籤", "Search tags only"),
+        "取消仅搜索标签" => ("取消只搜尋標籤", "Search all fields"),
+        "更多工具" => ("更多工具", "More tools"),
         "切换明暗主题" => ("切換明暗主題", "Toggle light or dark mode"),
         "桌面、托盘与更新" => ("桌面、系統匣與更新", "Desktop, tray and updates"),
         "清空历史…" => ("清空紀錄…", "Clear history…"),

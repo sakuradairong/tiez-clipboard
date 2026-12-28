@@ -147,6 +147,8 @@ fn render_header(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
             }))))
             .when(model.options.tags, |row| row.child(icon_button("tags", "tag", tr("标签管理"), muted, cx.listener(|m, _, w, cx| m.open_tag_manager(w, cx)))))
             .when(model.extensions.emoji_enabled, |row| row.child(icon_button("emoji", "smile", tr("表情包"), muted, cx.listener(|m, _, _, cx| { m.extensions_from_settings = false; m.toggle_lane(crate::extensions::Lane::Emoji, cx); }))))
+            .child(icon_button("panel-tools", "more", tr("更多工具"), if model.tools_open { accent } else { muted },
+                cx.listener(|m, _, w, cx| m.open_tools(w, cx))))
             .child(icon_button("settings", "settings", tr("设置 · Alt+S"), muted, cx.listener(|m, _, w, cx| m.on_open_settings(&crate::model::OpenSettingsAct, w, cx)))))
         .when(!settings_open && model.extensions.transfer_enabled
             && model.extensions.lane == Some(crate::extensions::Lane::Emoji), |row| row
@@ -553,7 +555,11 @@ fn render_menu(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEleme
     let theme = cx.theme().clone();
     let mut menu = v_flex().w_full().gap_1();
     if model.tools_open {
-        menu = menu.child(menu_item("tool-tag", tr("仅搜索标签"), theme.accent, cx.listener(|m, _, _, cx| { m.tag_only = !m.tag_only; m.selected = 0; m.request_list(); m.tools_open = false; cx.notify(); })))
+        let search = if model.tag_only { tr("取消仅搜索标签") } else { tr("仅搜索标签") };
+        menu = menu.child(menu_item("tool-tag", search, theme.accent, cx.listener(|m, _, w, cx| {
+                m.tools_open = false;
+                m.on_toggle_tag_only(&crate::model::ToggleTagOnlyAct, w, cx);
+            })))
             .child(menu_item("tool-theme", tr("切换明暗主题"), theme.accent, cx.listener(|m, _, w, cx| { m.tools_open = false; m.on_toggle_theme(&crate::model::ToggleThemeAct, w, cx); })))
             .child(menu_item("tool-desktop", tr("桌面、托盘与更新"), theme.accent, cx.listener(|m, _, w, cx| { m.tools_open = false; crate::desktop::dispatch(m, crate::desktop::UiEvent::OpenDesktopSettings, w, cx); })))
             .child(menu_item("tool-clear", tr("清空历史…"), theme.accent, cx.listener(|m, _, w, cx| { m.tools_open = false; m.on_request_clear_history(&crate::model::RequestClearHistoryAct, w, cx); })));
@@ -561,7 +567,15 @@ fn render_menu(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEleme
             if lane == crate::extensions::Lane::Emoji && !model.extensions.emoji_enabled { continue; }
             menu = menu.child(menu_item(id, title, theme.accent, cx.listener(move |m, _, _, cx| { m.tools_open = false; m.extensions_from_settings = false; m.toggle_lane(lane, cx); })));
         }
-        menu = menu.child(menu_item("tool-ocr", tr("识别所选图片"), theme.accent, cx.listener(|m, _, _, cx| { m.tools_open = false; m.recognize_selected(cx); })));
+        if let Some(target) = model.selected_image_target() {
+            menu = menu.child(menu_item("tool-ocr", tr("识别所选图片"), theme.accent,
+                cx.listener(move |m, _, _, cx| {
+                    if !m.tools_open { return; }
+                    m.tools_open = false;
+                    if m.selected_image_target() == Some(target) { m.recognize_entry(target.id, cx); }
+                    cx.notify();
+                })));
+        }
     } else if let Some(target) = model.action_menu.filter(|target| model.target_is_current(*target)) {
         let entry = model.entries.iter().find(|e| e.id == target.id);
         let ask = entry.is_some_and(|e| model.options.choose_app(e));

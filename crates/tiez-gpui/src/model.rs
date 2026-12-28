@@ -883,6 +883,23 @@ impl PanelModel {
         cx.notify();
     }
 
+    pub(crate) fn open_tools(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.visible || self.desktop.quitting || self.desktop.open || self.settings_open
+            || self.extensions.lane.is_some() || self.pasting || self.file_picker_active
+            || self.pin_drag_source.is_some() || cx.has_active_drag()
+            || !matches!(self.overlay, Overlay::None) || self.input_is_composing(window, cx)
+        { return; }
+        self.hover_preview_ended(cx);
+        self.action_menu = None;
+        self.tools_open = !self.tools_open;
+        cx.notify();
+    }
+
+    pub(crate) fn selected_image_target(&self) -> Option<ListTarget> {
+        let entry = self.selected_entry().filter(|e| e.content_type == "image")?;
+        self.list_target(entry.id)
+    }
+
     pub(crate) fn take_menu_target(&mut self, action: ListTarget) -> bool {
         self.action_menu.take() == Some(action) && self.target_is_current(action)
     }
@@ -1844,8 +1861,7 @@ impl PanelModel {
     }
 
     fn move_selection(&mut self, delta: isize, cx: &mut Context<Self>) {
-        if !matches!(self.overlay, Overlay::None) || self.action_menu.is_some() { return; }
-        self.action_menu = None; self.tools_open = false;
+        if !self.list_shortcuts_enabled() { return; }
         if !self.selection_ready() || self.filtered.is_empty() {
             return;
         }
@@ -2148,7 +2164,9 @@ impl PanelModel {
     }
 
     pub fn on_toggle_tag_only(&mut self, _: &ToggleTagOnlyAct, _w: &mut Window, cx: &mut Context<Self>) {
+        if !self.list_shortcuts_enabled() { return; }
         self.tag_only = !self.tag_only;
+        if self.tag_only && !self.options.search { self.options.temporary_search = true; }
         self.selected = 0;
         self.request_list();
         cx.notify();
@@ -2558,6 +2576,8 @@ impl PanelModel {
 
     pub fn toggle_lane(&mut self, lane: crate::extensions::Lane, cx: &mut Context<Self>) {
         if self.desktop.quitting || self.desktop.open { return; }
+        self.tools_open = false;
+        self.action_menu = None;
         self.hover_preview_ended(cx);
         self.transfer_from_emoji = self.extensions.lane == Some(crate::extensions::Lane::Emoji)
             && lane == crate::extensions::Lane::Transfer;
