@@ -23,7 +23,6 @@ use super::cloud::{self, Config, Prefs, Provider};
 const HOST_LIMIT: &str = "同一数据库只运行一个主机。";
 const OP_BATCH: usize = 400;
 const MAX_DEVICES: usize = 24;
-const PAGE: i64 = 1000;
 const MAX_INLINE: usize = 8 * 1024 * 1024;
 const MAX_DOCUMENT: usize = 128 * 1024 * 1024;
 // Leave room for the batch envelope and JSON separators.
@@ -194,16 +193,30 @@ fn ensure_tables(core: &Core, need_index: bool) -> Result<(), String> {
 #[derive(Clone, Copy)]
 struct UploadRevision<'a> {
     core: &'a Core,
-    generation: i64,
+    generation: (i64, i64),
+}
+
+fn collection_error() -> String {
+    tiez_core::error::AppError::Database("无法完整核对本机历史，已暂停上传。请稍后重新同步。".into()).to_string()
+}
+
+fn upload_generation(conn: &rusqlite::Connection) -> Result<(i64, i64), String> {
+    if !conn.is_autocommit() { return Err(collection_error()); }
+    let generation = conn.query_row("SELECT generation FROM temp.cloud_upload_revision", [], |row| row.get(0))
+        .map_err(|_| collection_error())?;
+    let version = conn.pragma_query_value(Some(rusqlite::DatabaseName::Main), "data_version", |r| r.get(0))
+        .map_err(|_| collection_error())?;
+    Ok((generation, version))
 }
 
 impl UploadRevision<'_> {
     fn check(self) -> Result<(), String> {
-        let conn = self.core.db.conn.lock().map_err(|e| e.to_string())?;
-        let current: i64 = conn.query_row("SELECT generation FROM temp.cloud_upload_revision", [], |row| row.get(0))
-            .map_err(|e| e.to_string())?;
+        let conn = self.core.db.conn.lock().map_err(|_| collection_error())?;
+        let current = upload_generation(&conn)?;
         if current != self.generation {
-            return Err("本地历史或标签在收集后已变更。本次剩余上传已暂停，下次同步将重新读取。".into());
+            return Err(tiez_core::error::AppError::Validation(
+                "本地历史、标签或删除记录已变更。本次剩余上传已暂停，下次同步将重新读取。".into()
+            ).to_string());
         }
         Ok(())
     }
@@ -228,28 +241,44 @@ fn collect_local<'a>(core: &'a Core, cfg: &Config) -> Result<HistoryRows<'a>, St
     let data_dir = core.data_dir.0.lock().map_err(|_| "无法核对历史附件目录。")?.clone();
     let prefs = &cfg.prefs;
     let (mut excluded, mut unreadable) = (0, 0);
-    let conn = core.db.conn.lock().map_err(|e| e.to_string())?;
+    let conn = core.db.conn.lock().map_err(|_| collection_error())?;
     // Connection-local triggers observe every mutation path, including async
     // encryption/alignment and changes to either tag representation.
     conn.execute_batch(
         "CREATE TEMP TABLE IF NOT EXISTS cloud_upload_revision (generation INTEGER NOT NULL);
          INSERT INTO temp.cloud_upload_revision SELECT 0 WHERE NOT EXISTS (SELECT 1 FROM temp.cloud_upload_revision);"
-    ).map_err(|e| e.to_string())?;
+    ).map_err(|_| collection_error())?;
     for (table, event) in [("clipboard_history", "INSERT"), ("clipboard_history", "UPDATE"),
-        ("clipboard_history", "DELETE"), ("entry_tags", "INSERT"), ("entry_tags", "UPDATE"), ("entry_tags", "DELETE")]
+        ("clipboard_history", "DELETE"), ("entry_tags", "INSERT"), ("entry_tags", "UPDATE"), ("entry_tags", "DELETE"),
+        ("cloud_sync_tombstones", "INSERT"), ("cloud_sync_tombstones", "UPDATE"), ("cloud_sync_tombstones", "DELETE")]
     {
         conn.execute_batch(&format!(
             "CREATE TEMP TRIGGER IF NOT EXISTS cloud_upload_{table}_{event} AFTER {event} ON main.{table}
              BEGIN UPDATE cloud_upload_revision SET generation = generation + 1; END;"
-        )).map_err(|e| e.to_string())?;
+        )).map_err(|_| collection_error())?;
     }
-    let generation = conn.query_row("SELECT generation FROM temp.cloud_upload_revision", [], |row| row.get(0))
-        .map_err(|e| e.to_string())?;
+    let revision = UploadRevision { core, generation: upload_generation(&conn)? };
+    drop(conn);
+
+    let reader = core.db.repo.sync_reader();
     let mut items = Vec::new();
-    let mut offset = 0i64;
+    let mut cursor = None;
     loop {
-        let rows = core.db.repo.public_sync_rows(&conn, PAGE, offset)?;
-        let count = rows.len() as i64;
+        let (next, rows) = {
+            let writer;
+            let conn = if let Some(conn) = &reader { conn } else {
+                writer = core.db.conn.lock().map_err(|_| collection_error())?;
+                &*writer
+            };
+            core.db.repo.public_sync_page(conn, cursor)
+                .map_err(|e| tiez_core::error::AppError::from(e).to_string())?
+        };
+        let Some(next) = next else { break; };
+        // A concurrent edit is allowed to make us retry. Never serialize a
+        // mixed generation or block capture while opening, decoding or
+        // encoding attachments. No SQLite statement survives the page.
+        revision.check()?;
+        cursor = Some(next);
         for (content_type, mut content, stored_hash, html_content, source, timestamp,
              sync_at, sync_by, preview, pinned, tags_raw, use_count, pinned_order, hash_version, process, external) in rows {
             use tiez_core::domain::models::{export_origin, ExportOrigin};
@@ -266,7 +295,7 @@ fn collect_local<'a>(core: &'a Core, cfg: &Config) -> Result<HistoryRows<'a>, St
                 unreadable += 1;
                 continue;
             }
-            let tags: Vec<String> = serde_json::from_str(&tags_raw).map_err(|err| err.to_string())?;
+            let tags: Vec<String> = serde_json::from_str(&tags_raw).map_err(|_| collection_error())?;
             if content_type == "image" && !content.starts_with("data:image/") {
                 // Older clients could hydrate a received path from the local
                 // machine. Its provenance cannot now be reconstructed.
@@ -306,14 +335,16 @@ fn collect_local<'a>(core: &'a Core, cfg: &Config) -> Result<HistoryRows<'a>, St
                 pinned_order,
             });
         }
-        if count < PAGE {
-            break;
-        }
-        offset += PAGE;
     }
-    items_tombstones(&conn, prefs, &mut items)?;
+    if let Some(reader) = reader {
+        items_tombstones(&reader, prefs, &mut items)?;
+    } else {
+        let writer = core.db.conn.lock().map_err(|_| collection_error())?;
+        items_tombstones(&writer, prefs, &mut items)?;
+    }
+    revision.check()?;
     assign_device(&mut items, cfg);
-    Ok(HistoryRows { items, revision: UploadRevision { core, generation }, excluded, unreadable })
+    Ok(HistoryRows { items, revision, excluded, unreadable })
 }
 
 fn items_tombstones(conn: &rusqlite::Connection, prefs: &Prefs, items: &mut Vec<Item>) -> Result<(), String> {
@@ -323,12 +354,12 @@ fn items_tombstones(conn: &rusqlite::Connection, prefs: &Prefs, items: &mut Vec<
              FROM cloud_sync_tombstones
              ORDER BY deleted_at ASC",
         )
-        .map_err(|e| format!("读取删除记录失败：{e}。已停止同步，没有写入云端。"))?;
+        .map_err(|_| collection_error())?;
     let rows = stmt.query_map([], |row| {
         Ok((row.get::<_, String>(0)?, row.get::<_, i64>(1)?, row.get::<_, i64>(2)?, row.get::<_, i64>(3)?))
-    }).map_err(|e| e.to_string())?;
+    }).map_err(|_| collection_error())?;
     for row in rows {
-        let (content_type, content_hash, hash_version, deleted_at) = row.map_err(|e| e.to_string())?;
+        let (content_type, content_hash, hash_version, deleted_at) = row.map_err(|_| collection_error())?;
         if content_hash == 0 || content_type == "emoji_sync" || !prefs.allows(&content_type) {
             continue;
         }
@@ -401,7 +432,7 @@ async fn push_history_ops(
     core: &Core, client: &reqwest::Client, cfg: &Config, paths: &Paths, head: &mut SyncHead,
     rows: &HistoryRows<'_>,
 ) -> Result<usize, String> {
-    let (deltas, collapsed) = incremental(core, &rows.items)?;
+    let (deltas, index) = incremental(core, &rows.items)?;
     let revision = rows.revision;
     let mut cache = load_map(core, BLOB_CACHE);
     let mut uploaded = 0;
@@ -425,7 +456,7 @@ async fn push_history_ops(
         bump(head, &cfg.device_id, |device| device.latest_op_seq = device.latest_op_seq.max(next_seq));
         head.updated_at = cloud::now_ms();
         put_head(client, cfg, &paths.head, head).await?;
-        replace_index(core, &collapsed)?;
+        update_index(core, index)?;
         uploaded += count;
     }
 
@@ -1675,18 +1706,25 @@ fn bump(head: &mut SyncHead, device_id: &str, update: impl FnOnce(&mut DeviceHea
     update(head.devices.entry(device_id.to_string()).or_default());
 }
 
-fn incremental(core: &Core, local: &[Item]) -> Result<(Vec<Item>, BTreeMap<String, Item>), String> {
+struct DigestChanges {
+    upserts: Vec<(String, String)>,
+    removed: HashMap<String, String>,
+}
+
+fn incremental(core: &Core, local: &[Item]) -> Result<(Vec<Item>, DigestChanges), String> {
     let collapsed = collapse(local);
-    let previous = load_index(core)?;
+    let mut previous = load_index(core)?;
     let mut deltas = Vec::new();
-    for (key, item) in &collapsed {
-        let digest = digest_for(item);
-        if previous.get(key).map(String::as_str) != Some(digest.as_str()) {
-            deltas.push(item.clone());
+    let mut upserts = Vec::new();
+    for (key, item) in collapsed {
+        let digest = digest_for(&item);
+        if previous.remove(&key).as_deref() != Some(digest.as_str()) {
+            upserts.push((key, digest));
+            deltas.push(item);
         }
     }
     deltas.sort_by_key(revision);
-    Ok((deltas, collapsed))
+    Ok((deltas, DigestChanges { upserts, removed: previous }))
 }
 
 fn collapse(items: &[Item]) -> BTreeMap<String, Item> {
@@ -1749,37 +1787,55 @@ fn revision(item: &Item) -> i64 {
 }
 
 fn load_index(core: &Core) -> Result<HashMap<String, String>, String> {
-    let conn = core.db.conn.lock().map_err(|e| e.to_string())?;
-    let mut stmt = conn.prepare("SELECT sync_key, digest FROM cloud_sync_local_index").map_err(|e| e.to_string())?;
-    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(|e| e.to_string())?;
+    let reader = core.db.repo.sync_reader();
+    let writer;
+    let conn = if let Some(conn) = &reader { conn } else {
+        writer = core.db.conn.lock().map_err(|_| collection_error())?;
+        &*writer
+    };
+    let mut stmt = conn.prepare("SELECT sync_key, digest FROM cloud_sync_local_index").map_err(|_| collection_error())?;
+    let rows = stmt.query_map([], |row| Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))).map_err(|_| collection_error())?;
     let mut map = HashMap::new();
     for row in rows {
-        let (key, digest) = row.map_err(|e| e.to_string())?;
+        let (key, digest) = row.map_err(|_| collection_error())?;
         map.insert(key, digest);
     }
     Ok(map)
 }
 
-fn replace_index(core: &Core, collapsed: &BTreeMap<String, Item>) -> Result<(), String> {
-    let mut conn = core.db.conn.lock().map_err(|e| e.to_string())?;
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
-    tx.execute("DELETE FROM cloud_sync_local_index", []).map_err(|e| e.to_string())?;
-    for (key, item) in collapsed {
-        tx.execute(
-            "INSERT INTO cloud_sync_local_index (sync_key, digest) VALUES (?1, ?2)",
-            rusqlite::params![key, digest_for(item)],
-        ).map_err(|e| e.to_string())?;
+// Called only after publishing the log and its head. Keep the same atomic
+// transition, without re-hashing attachments or rewriting unchanged rows.
+fn update_index(core: &Core, changes: DigestChanges) -> Result<(), String> {
+    let failed = || tiez_core::error::AppError::Database(
+        "云端已更新，本机同步记录未能保存。下次同步会重试操作日志。".into()
+    ).to_string();
+    let mut conn = core.db.conn.lock().map_err(|_| failed())?;
+    let tx = conn.transaction().map_err(|_| failed())?;
+    {
+        let mut remove = tx.prepare_cached("DELETE FROM cloud_sync_local_index WHERE sync_key=?1 AND digest=?2")
+            .map_err(|_| failed())?;
+        let mut save = tx.prepare_cached(
+            "INSERT INTO cloud_sync_local_index (sync_key, digest) VALUES (?1, ?2)
+             ON CONFLICT(sync_key) DO UPDATE SET digest = excluded.digest"
+        ).map_err(|_| failed())?;
+        for (key, old) in &changes.removed {
+            remove.execute([key, old]).map_err(|_| failed())?;
+        }
+        for (key, digest) in &changes.upserts {
+            save.execute([key, digest]).map_err(|_| failed())?;
+        }
     }
-    tx.commit().map_err(|e| format!("更新本地同步索引失败：{e}。云端 head 可能已更新，本地会在下次重试操作日志。"))
+    tx.commit().map_err(|_| failed())
 }
 
 pub fn record_digest(core: &Core, item: &Item) {
     let Some(key) = sync_key(item) else { return };
+    let digest = digest_for(item);
     let Ok(conn) = core.db.conn.lock() else { return };
     let _ = conn.execute(
         "INSERT INTO cloud_sync_local_index (sync_key, digest) VALUES (?1, ?2)
          ON CONFLICT(sync_key) DO UPDATE SET digest = excluded.digest",
-        rusqlite::params![key, digest_for(item)],
+        rusqlite::params![key, digest],
     );
 }
 

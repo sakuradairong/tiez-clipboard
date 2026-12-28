@@ -452,21 +452,46 @@ impl SqliteClipboardRepository {
         Ok((results, incomplete))
     }
 
-    pub fn public_sync_rows(
-        &self, conn: &Connection, limit: i64, offset: i64,
-    ) -> Result<Vec<SyncHistoryRow>, String> {
+    /// Reuse the independently bound WAL reader for a collection pass. It
+    /// never carries a cursor or read transaction across an attachment read.
+    pub fn sync_reader(&self) -> Option<Connection> {
+        self.index.history_reader()
+    }
+
+    pub fn public_sync_page(
+        &self, conn: &Connection, after: Option<i64>,
+    ) -> rusqlite::Result<(Option<i64>, Vec<SyncHistoryRow>)> {
+        // Bound the input before applying the public predicate. A long run
+        // of protected rows must also yield on the non-WAL fallback path.
+        let lower = if after.is_some() { "WHERE id > ?1" } else { "" };
+        let upper: Option<i64> = conn.prepare_cached(&format!(
+            "SELECT max(id) FROM (SELECT id FROM clipboard_history {lower} ORDER BY id LIMIT 256)"
+        ))?.query_row(rusqlite::params_from_iter(after), |row| row.get(0))?;
+        let Some(upper) = upper else { return Ok((None, Vec::new())); };
+        let lower = if after.is_some() { "AND ch.id > ?2" } else { "" };
         let mut stmt = conn.prepare_cached(&format!(
             "SELECT content_type, content, content_hash, html_content, source_app, timestamp,
                     sync_updated_at, sync_updated_by, preview, is_pinned, tags, use_count, pinned_order,
-                    content_hash_version, source_app_path, is_external FROM clipboard_history ch WHERE {}
-                    ORDER BY id ASC LIMIT ?1 OFFSET ?2", crate::database::public_history_payload_sql()
-        )).map_err(|err| err.to_string())?;
-        let rows = stmt.query_map(params![limit, offset], |row| Ok((
-            row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?,
-            row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?,
-            row.get(12)?, row.get(13)?, row.get(14)?, row.get(15)?,
-        ))).map_err(|err| err.to_string())?;
-        rows.collect::<Result<Vec<_>, _>>().map_err(|err| err.to_string())
+                    content_hash_version, source_app_path, is_external, id FROM clipboard_history ch
+             WHERE ch.id <= ?1 {lower} AND {} ORDER BY ch.id",
+            crate::database::public_history_payload_sql()
+        ))?;
+        let mut rows = stmt.query(rusqlite::params_from_iter(std::iter::once(upper).chain(after)))?;
+        let mut page = Vec::new();
+        let mut bytes = 0usize;
+        while let Some(row) = rows.next()? {
+            let item: SyncHistoryRow = (
+                row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?, row.get(5)?,
+                row.get(6)?, row.get(7)?, row.get(8)?, row.get(9)?, row.get(10)?, row.get(11)?,
+                row.get(12)?, row.get(13)?, row.get(14)?, row.get(15)?,
+            );
+            bytes += item.0.len() + item.1.len() + item.3.as_ref().map_or(0, String::len)
+                + item.4.len() + item.7.len() + item.8.len() + item.10.len()
+                + item.14.as_ref().map_or(0, String::len);
+            page.push(item);
+            if bytes >= 512 * 1024 { return Ok((Some(row.get(16)?), page)); }
+        }
+        Ok((Some(upper), page))
     }
 
     pub fn encrypt_entry_with_conn(&self, conn: &Connection, id: i64) -> Result<(), String> {
