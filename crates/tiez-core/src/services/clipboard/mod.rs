@@ -1600,27 +1600,30 @@ pub(crate) fn import_sync_entry(
     } else {
         database::calc_text_hash(content) as i64
     };
-    let data_dir = core.data_dir.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.clone();
-    let mut conn = core.db.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
-    if core.settings.capture_notice_generation.load(Ordering::Acquire) != generation {
-        return Err(AppError::Validation("采集隐私设置已更改，稍后再同步。".into()));
-    }
-    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-    let found = tx.query_row(
-        "SELECT id FROM clipboard_history WHERE content_type = ?1
-           AND (content_hash = ?2 OR content = ?3)
-           AND NOT (content_type = 'image' AND source_app = ?4 AND content NOT LIKE 'data:image/%')
-         LIMIT 1",
-        rusqlite::params![kind, hash, content, CLOUD_SYNC_SOURCE], |row| row.get::<_, i64>(0),
-    ).optional()?;
-    if found.is_some() {
-        return Ok(Some((hash, false)));
-    }
-
-    // Only the already-validated inline image is materialized. Hold the stage
-    // until the owner transaction commits, then grant managed provenance.
-    let staged_image = if kind == "image" {
-        crate::infrastructure::repository::clipboard_repo::before_reference_write()?;
+    let current = || {
+        if core.settings.capture_notice_generation.load(Ordering::Acquire) != generation {
+            return Err(AppError::Validation("采集隐私设置已更改，稍后再同步。".into()));
+        }
+        Ok(())
+    };
+    let duplicate = |conn: &rusqlite::Connection| -> crate::error::AppResult<bool> {
+        current()?;
+        Ok(conn.query_row(
+            "SELECT id FROM clipboard_history WHERE content_type = ?1
+               AND (content_hash = ?2 OR content = ?3)
+               AND NOT (content_type = 'image' AND source_app = ?4 AND content NOT LIKE 'data:image/%')
+             LIMIT 1",
+            rusqlite::params![kind, hash, content, CLOUD_SYNC_SOURCE], |row| row.get::<_, i64>(0),
+        ).optional()?.is_some())
+    };
+    // Keep a no-delete/no-write handle across the commit. An incoming
+    // duplicate or a changed policy drops only this operation's own stage.
+    let mut staged_image = if kind == "image" {
+        {
+            let conn = core.db.conn.lock().map_err(|_| AppError::Database("历史库暂不可用。".into()))?;
+            if duplicate(&conn)? { return Ok(Some((hash, false))); }
+        }
+        let data_dir = core.data_dir.0.lock().map_err(|_| AppError::Internal("数据目录不可用。".into()))?.clone();
         Some(database::stage_image_file(content, &data_dir)
             .ok_or_else(|| AppError::Validation("无法保存同步图片到托管附件目录，稍后可重试。".into()))?)
     } else {
@@ -1646,13 +1649,14 @@ pub(crate) fn import_sync_entry(
         pinned_order: 0,
         file_preview_exists: staged_image.is_some(),
     };
-    if core.settings.capture_notice_generation.load(Ordering::Acquire) != generation {
-        return Err(AppError::Validation("采集隐私设置已更改，稍后再同步。".into()));
-    }
+    let mut conn = core.db.conn.lock().map_err(|_| AppError::Database("历史库暂不可用。".into()))?;
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    if duplicate(&tx)? { return Ok(Some((hash, false))); }
     core.db.repo.save_with_verified_hash(&tx, &entry, None, hash)?;
     tx.commit()?;
-    if let Some(image) = staged_image { image.keep(); }
     drop(conn);
+    if let Some(image) = staged_image.as_mut() { image.keep(); }
+    drop(staged_image);
     core.host.publish(crate::Event::ClipboardChanged);
     Ok(Some((hash, true)))
 }

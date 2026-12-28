@@ -81,6 +81,7 @@ pub struct PipelineContext {
     captured_app_policies: Option<String>,
     captured_cleanup: Option<String>,
     current_policy: CapturePolicy,
+    image_hash: Option<i64>,
     pub(super) stored: bool,
     privacy_pending: bool,
 }
@@ -117,6 +118,7 @@ impl PipelineContext {
             captured_app_policies: None,
             captured_cleanup: None,
             current_policy,
+            image_hash: None,
             stored: false,
             privacy_pending: false,
         }
@@ -376,11 +378,15 @@ impl PipelineStage for ValidationStage {
             }
         }
 
+        // Decode before taking any storage lock. Deduplication and the
+        // final write must agree on the hash of the same captured image.
+        if let Some(entry) = ctx.entry.as_ref().filter(|entry| entry.content_type == "image") {
+            ctx.image_hash = calc_image_hash(&entry.content);
+        }
         // Deduplication
         if settings.deduplicate.load(Ordering::Relaxed) {
             let persistent_enabled = ctx.persistent;
             let db_state = &ctx.core.db;
-            let conn = db_state.conn.lock().unwrap();
 
             let mut existing_id = None;
             let entry = ctx.entry.as_ref().unwrap();
@@ -390,7 +396,7 @@ impl PipelineStage for ValidationStage {
 
             // Try precise match and line-ending-normalized/hash match.
             let normalized_html = |html: &str| html.trim().replace("\r\n", "\n");
-            let normalized_content_hash = calc_text_hash(content) as i64;
+            let normalized_content_hash = std::cell::LazyCell::new(|| calc_text_hash(content) as i64);
             let recent_self_copy_window = {
                 let last_app_time = crate::LAST_APP_SET_TIMESTAMP.load(Ordering::Relaxed);
                 let now_secs = SystemTime::now()
@@ -406,6 +412,10 @@ impl PipelineStage for ValidationStage {
                     _ => false,
                 }
             };
+            if content_type == "rich_text" {
+                std::cell::LazyCell::force(&normalized_content_hash);
+            }
+            let conn = db_state.conn.lock().unwrap();
             let rich_text_html_matches = |id: i64| -> bool {
                 if let Ok(Some((stored_content, c_type, h_content))) = db_state
                     .repo
@@ -418,7 +428,7 @@ impl PipelineStage for ValidationStage {
                         return true;
                     }
                     return recent_self_copy_window
-                        && calc_text_hash(&stored_content) as i64 == normalized_content_hash;
+                        && calc_text_hash(&stored_content) as i64 == *normalized_content_hash;
                 }
                 false
             };
@@ -434,7 +444,7 @@ impl PipelineStage for ValidationStage {
                 if let Ok(Some(id)) =
                     db_state
                         .repo
-                        .find_by_content_with_conn(&conn, content, Some(t))
+                        .find_with_image_hash(&conn, content, Some(t), ctx.image_hash)
                 {
                     if content_type == "rich_text"
                         && t == "rich_text"
@@ -448,15 +458,6 @@ impl PipelineStage for ValidationStage {
             }
             drop(conn);
 
-            if persistent_enabled {
-                if let Some(id) = existing_id {
-                    // Instead of deleting, we set the entry ID so PersistenceStage performs an UPDATE
-                    // This ensures the item is "moved to top" without risking data loss
-                    let entry_mut = ctx.entry.as_mut().unwrap();
-                    entry_mut.id = id;
-                }
-            }
-
             // Session history cleanup
             let session_history = &ctx.core.session;
             let mut removed_ids = Vec::new();
@@ -464,16 +465,12 @@ impl PipelineStage for ValidationStage {
             {
                 let session = session_history.0.lock().unwrap();
                 let entry = ctx.entry.as_ref().expect("entry exists");
-                let entry_image_hash = if entry.content_type == "image" && !session.is_empty() {
-                    calc_image_hash(&entry.content)
-                } else {
-                    None
-                };
+                let entry_image_hash = ctx.image_hash;
                 for item in session.iter() {
                     // A notification code is never a candidate for capture
                     // deduplication, promotion or replacement.
                     if session.code.as_ref().is_some_and(|c| c.id == item.id) { continue; }
-                    let hash_matches = || calc_text_hash(&item.content) as i64 == normalized_content_hash;
+                    let hash_matches = || calc_text_hash(&item.content) as i64 == *normalized_content_hash;
                     let image_match = entry.content_type == "image"
                         && item.content_type == "image"
                         && entry_image_hash.is_some()
@@ -496,14 +493,15 @@ impl PipelineStage for ValidationStage {
                     }
                 }
             }
-            if !persistent_enabled {
-                if let Some(reuse_id) = reuse_session_id {
-                    ctx.reuse_session_id = Some(reuse_id);
-                    if let Some(entry_mut) = ctx.entry.as_mut() {
-                        entry_mut.id = reuse_id;
-                    }
-                    removed_ids.retain(|id| *id != reuse_id);
+            if persistent_enabled {
+                // Let persistence update the same row instead of deleting it.
+                if let Some(id) = existing_id {
+                    ctx.entry.as_mut().expect("entry exists").id = id;
                 }
+            } else if let Some(reuse_id) = reuse_session_id {
+                ctx.reuse_session_id = Some(reuse_id);
+                ctx.entry.as_mut().expect("entry exists").id = reuse_id;
+                removed_ids.retain(|id| *id != reuse_id);
             }
             ctx.pending_removals.extend(removed_ids);
         }
@@ -544,6 +542,11 @@ impl PipelineStage for PersistenceStage {
         let db_state = &ctx.core.db;
 
         let home = ctx.core.data_dir.0.lock().unwrap().clone();
+        let mut image = if ctx.persistent && !ctx.privacy_pending
+            && ctx.core.settings.capture_notice_generation.load(Ordering::Acquire) == ctx.current_policy.generation
+        { db_state.repo.prepare_image(entry, &home) } else { None };
+        let hash = if entry.content_type == "image" { ctx.image_hash.unwrap_or(0) }
+            else { calc_text_hash(&entry.content) as i64 };
         let db = ctx.persistent.then(|| db_state.conn.lock().unwrap());
         if ctx.persistent && ctx.core.settings.capture_notice_generation.load(Ordering::Acquire) != ctx.current_policy.generation {
             ctx.persistent = false;
@@ -555,7 +558,7 @@ impl PipelineStage for PersistenceStage {
             // Preserve HTML references. The capture path must not fetch remote
             // assets or leave rich attachments behind before the SQL commit.
             let needs_stored_metadata = entry.id > 0 || entry.content_type == "image";
-            if let Ok(id) = db_state.repo.save_with_conn(&conn, entry, Some(&data_dir)) {
+            if let Ok(id) = db_state.repo.save_with_verified_hash(&conn, entry, image.as_mut(), hash) {
                 entry.id = id;
                 ctx.stored = true;
                 if needs_stored_metadata && db_state.repo.read_capture_metadata(&conn, entry).is_err() {
@@ -567,6 +570,7 @@ impl PipelineStage for PersistenceStage {
                     .enforce_limit_with_conn(&conn, Some(&mut pending))
                 {
                     drop(conn);
+                    drop(image);
                     pending.finish(&db_state.repo, &data_dir.join("attachments"));
                     for rid in deleted_ids {
                         crate::services::clipboard::invalidate_capture_dedup();
@@ -586,6 +590,7 @@ impl PipelineStage for PersistenceStage {
             }
         } else {
             drop(db);
+            drop(image);
             // A stale persistence snapshot may have looked up a positive ID.
             entry.id = 0;
             ctx.pending_removals.clear();

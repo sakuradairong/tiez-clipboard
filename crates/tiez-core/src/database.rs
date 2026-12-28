@@ -288,17 +288,24 @@ pub(crate) struct StagedImage {
     root: std::path::PathBuf,
     pub(crate) path: std::path::PathBuf,
     created: bool,
+    #[cfg(windows)]
+    owned: Option<crate::managed_file::OwnedFile>,
+    existing: Option<std::fs::File>,
 }
 
 impl StagedImage {
-    pub(crate) fn keep(mut self) { self.created = false; }
+    // Record the commit without closing a Windows handle under the DB lock.
+    pub(crate) fn keep(&mut self) { self.created = false; }
 }
 
 impl Drop for StagedImage {
     fn drop(&mut self) {
-        if self.created && crate::managed_file::remove(&self.root, &self.path).is_err() {
-            eprintln!("Could not clean up an unpublished managed image.");
-        }
+        if !self.created { return; }
+        #[cfg(windows)]
+        let failed = self.owned.take().is_none_or(|file| file.delete().is_err());
+        #[cfg(not(windows))]
+        let failed = crate::managed_file::remove(&self.root, &self.path).is_err();
+        if failed { eprintln!("暂存图片无法按原文件身份清理。"); }
     }
 }
 
@@ -318,20 +325,30 @@ pub(crate) fn stage_image_file(data_url: &str, data_dir: &std::path::Path) -> Op
     let extension = stored_image_extension(data_url, &decoded);
     let name = format!("img_{:x}.{extension}", hasher.finish());
     let path = data_dir.join("attachments").join(name);
-    let mut staged = StagedImage { root, path, created: false };
-    match crate::managed_file::create_new(&staged.root, &staged.path) {
-        Ok(mut file) => {
+    let mut staged = StagedImage { root, path, created: false, existing: None, #[cfg(windows)] owned: None };
+    #[cfg(windows)]
+    let new_file = crate::managed_file::OwnedFile::create_private(&staged.root, &staged.path);
+    #[cfg(not(windows))]
+    let new_file = crate::managed_file::create_new(&staged.root, &staged.path);
+    match new_file {
+        Ok(file) => {
             staged.created = true;
-            let written = file.write_all(&decoded);
-            drop(file);
-            written.ok()?;
+            #[cfg(windows)]
+            let file = &mut staged.owned.insert(file).file;
+            #[cfg(not(windows))]
+            let mut file = file;
+            crate::managed_file::require_single_link(&file).ok()?;
+            file.write_all(&decoded).ok()?;
+            file.sync_data().ok()?;
         }
         Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => {
-            let file = crate::managed_file::open_image_source(&staged.root, &staged.path).ok()?;
+            let mut file = crate::managed_file::open_image_source(&staged.root, &staged.path).ok()?;
+            crate::managed_file::require_single_link(&file).ok()?;
             if file.metadata().ok()?.len() != decoded.len() as u64 { return None; }
             let mut existing = Vec::new();
-            file.take(decoded.len() as u64 + 1).read_to_end(&mut existing).ok()?;
+            (&mut file).take(decoded.len() as u64 + 1).read_to_end(&mut existing).ok()?;
             if existing != decoded { return None; }
+            staged.existing = Some(file);
         }
         Err(_) => return None,
     }
@@ -339,7 +356,7 @@ pub(crate) fn stage_image_file(data_url: &str, data_dir: &std::path::Path) -> Op
 }
 
 pub fn save_image_to_file(data_url: &str, data_dir: &std::path::Path) -> Option<String> {
-    let staged = stage_image_file(data_url, data_dir)?;
+    let mut staged = stage_image_file(data_url, data_dir)?;
     let path = staged.path.to_str()?.to_owned();
     staged.keep();
     Some(path)

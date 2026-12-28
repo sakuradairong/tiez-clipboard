@@ -47,7 +47,7 @@ pub fn toggle_clipboard_pin(
     core: &crate::Core,
     state: &DbState,
     session: &SessionHistory,
-    app_data_dir: &AppDataDir,
+    _app_data_dir: &AppDataDir,
     id: i64,
     is_pinned: bool,
 ) -> AppResult<EntryMutation> {
@@ -71,11 +71,16 @@ pub fn toggle_clipboard_pin(
     }
 
     let original = session_snapshot_for_persistence(session, id)?;
-    let data_dir = app_data_dir.0.lock().map_err(|err| AppError::Internal(err.to_string()))?.clone();
+    if original.has_legacy_sync_image_path() {
+        return Err(AppError::Validation("旧同步图片的文件来源无法确认。".into()));
+    }
+    let hash = if original.content_type == "image" {
+        database::calc_image_hash(&original.content).unwrap_or(0)
+    } else { database::calc_text_hash(&original.content) as i64 };
     let new_id = {
         let mut conn = state.conn.lock().map_err(|err| AppError::Database(err.to_string()))?;
         let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
-        let new_id = state.repo.save_with_conn(&tx, &original, Some(&data_dir))?;
+        let new_id = state.repo.save_with_verified_hash(&tx, &original, None, hash)?;
         state.repo.toggle_pin_with_conn(&tx, new_id, true)?;
         tx.commit()?;
         new_id

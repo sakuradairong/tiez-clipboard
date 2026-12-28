@@ -16,7 +16,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use urlencoding::decode;
 
 mod attachments;
-pub(crate) use attachments::{before_reference_write, PendingAttachments};
+use attachments::before_reference_write;
+pub(crate) use attachments::PendingAttachments;
 
 const RICH_IMAGE_FALLBACK_PREFIX: &str = "<!--TIEZ_RICH_IMAGE:";
 const RICH_IMAGE_FALLBACK_SUFFIX: &str = "-->";
@@ -888,7 +889,7 @@ impl SqliteClipboardRepository {
         &self,
         conn: &Connection,
         entry: &ClipboardEntry,
-        data_dir: Option<&std::path::Path>,
+        _data_dir: Option<&std::path::Path>,
     ) -> Result<i64, String> {
         if entry.has_legacy_sync_image_path() {
             return Err("旧同步图片的文件来源无法确认。".into());
@@ -899,17 +900,39 @@ impl SqliteClipboardRepository {
             calc_text_hash(&entry.content) as i64
         };
 
-        self.save_with_verified_hash(conn, entry, data_dir, calculated_hash)
+        // An outer transaction cannot promise a successful commit here.
+        // The caller that owns the transaction must prepare any attachment.
+        self.save_with_verified_hash(conn, entry, None, calculated_hash)
+    }
+
+    pub(crate) fn prepare_image(
+        &self, entry: &ClipboardEntry, dir: &std::path::Path,
+    ) -> Option<crate::database::StagedImage> {
+        if entry.content_type != "image" || !entry.content.starts_with("data:image/")
+            || has_sensitive_tag(&clean_tags(&entry.tags)) || entry.has_legacy_sync_image_path()
+        { return None; }
+        // An existing entry may already be protected even when the new
+        // capture has no tags. Check before creating any file. The writer
+        // independently rechecks the current tags before using the stage.
+        if entry.id > 0 {
+            let conn = self.conn.lock().ok()?;
+            if !conn.query_row(&format!(
+                "SELECT {} FROM clipboard_history ch WHERE ch.id=?1 AND ch.content_type='image'",
+                crate::database::public_history_payload_sql(),
+            ), [entry.id], |row| row.get::<_, bool>(0)).ok()? { return None; }
+        }
+        stage_image_file(&entry.content, dir)
     }
 
     pub(crate) fn save_with_verified_hash(
         &self,
         conn: &Connection,
         entry: &ClipboardEntry,
-        data_dir: Option<&std::path::Path>,
+        staged: Option<&mut crate::database::StagedImage>,
         calculated_hash: i64,
     ) -> Result<i64, String> {
         use std::borrow::Cow;
+        if entry.has_legacy_sync_image_path() { return Err("旧同步图片的文件来源无法确认。".into()); }
         if entry.is_external || entry.content_type == "image" || entry.html_content.is_some() {
             before_reference_write()?;
         }
@@ -938,13 +961,9 @@ impl SqliteClipboardRepository {
         // Protected images stay inline and are protected by the history
         // transaction. An outer owner transaction must also keep the image
         // inline, since only that owner can confirm its final commit.
-        let staged_image = if !should_encrypt && conn.is_autocommit()
+        let staged_image = staged.filter(|image| !should_encrypt && conn.is_autocommit()
             && entry.content_type == "image" && entry.content.starts_with("data:image/")
-        {
-            data_dir.and_then(|dir| stage_image_file(&entry.content, dir))
-        } else {
-            None
-        };
+            && image.path.to_str().is_some());
         if let Some(path) = staged_image.as_ref().and_then(|image| image.path.to_str()) {
             final_content = Cow::Borrowed(path);
             final_is_external = true;
@@ -1053,6 +1072,8 @@ impl SqliteClipboardRepository {
 
     /// A successful capture may reuse an existing row or externalize an
     /// image. Publish its stored ordering and attachment path in the delta.
+    /// Protected images keep the exact captured payload inline. Never read
+    /// that encrypted data back or invoke DPAPI to reconstruct this delta.
     pub(crate) fn read_capture_metadata(
         &self,
         conn: &Connection,
@@ -1060,7 +1081,9 @@ impl SqliteClipboardRepository {
     ) -> Result<(), rusqlite::Error> {
         let (pinned, order, tags, uses, external, image) = conn.prepare_cached(
             "SELECT is_pinned, pinned_order, tags, use_count, is_external,
-                    CASE WHEN content_type = 'image' AND substr(content, 1, 5) <> 'data:'
+                    CASE WHEN is_external = 1 AND content_type = 'image'
+                         AND content NOT LIKE 'dpapi:%' AND content NOT LIKE 'enc:%'
+                         AND content NOT LIKE 'data:%'
                          THEN content END
              FROM clipboard_history WHERE id = ?1",
         )?.query_row([entry.id], |row| {
@@ -1081,7 +1104,7 @@ impl SqliteClipboardRepository {
         entry.use_count = uses;
         entry.is_external = external;
         if let Some(image) = image {
-            entry.content = self.decrypt_owned(image);
+            entry.content = image;
         }
         Ok(())
     }
@@ -1190,12 +1213,19 @@ impl SqliteClipboardRepository {
         content: &str,
         content_type: Option<&str>,
     ) -> Result<Option<i64>, String> {
+        let image_hash = if content_type == Some("image") { calc_image_hash(content) } else { None };
+        self.find_with_image_hash(conn, content, content_type, image_hash)
+    }
+
+    pub(crate) fn find_with_image_hash(
+        &self, conn: &Connection, content: &str, content_type: Option<&str>, image_hash: Option<i64>,
+    ) -> Result<Option<i64>, String> {
         if content_type == Some("image") {
-            if let Some(hash) = calc_image_hash(content) {
+            if let Some(hash) = image_hash {
                 let mut stmt = conn
                     .prepare_cached(
                         "SELECT id FROM clipboard_history \
-                     WHERE (content_type = 'image' AND content_hash = ?) OR content = ?",
+                     WHERE content_type = 'image' AND (content_hash = ? OR content = ?)",
                     )
                     .map_err(|e| e.to_string())?;
                 let mut rows = stmt
@@ -1577,8 +1607,12 @@ impl ClipboardRepository for SqliteClipboardRepository {
         entry: &ClipboardEntry,
         data_dir: Option<&std::path::Path>,
     ) -> Result<i64, String> {
+        if entry.has_legacy_sync_image_path() { return Err("旧同步图片的文件来源无法确认。".into()); }
+        let hash = if entry.content_type == "image" { calc_image_hash(&entry.content).unwrap_or(0) }
+            else { calc_text_hash(&entry.content) as i64 };
+        let mut image = data_dir.and_then(|dir| self.prepare_image(entry, dir));
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        self.save_with_conn(&conn, entry, data_dir)
+        self.save_with_verified_hash(&conn, entry, image.as_mut(), hash)
     }
 
     fn get_history_page(
@@ -1765,8 +1799,9 @@ impl ClipboardRepository for SqliteClipboardRepository {
         content: &str,
         content_type: Option<&str>,
     ) -> Result<Option<i64>, String> {
+        let hash = if content_type == Some("image") { calc_image_hash(content) } else { None };
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        self.find_by_content_with_conn(&conn, content, content_type)
+        self.find_with_image_hash(&conn, content, content_type, hash)
     }
 
     fn update_entry_content(&self, id: i64, content: &str, preview: &str) -> Result<(), String> {

@@ -256,6 +256,11 @@ pub(crate) struct OwnedFile {
 
 #[cfg(windows)]
 impl OwnedFile {
+    pub fn create_private(root: &Path, path: &Path) -> io::Result<Self> {
+        let root = directory(root)?;
+        Ok(Self { file: create(&root, path, Creation::Private)?, root })
+    }
+
     pub fn create(root: &Path, path: &Path) -> io::Result<Self> {
         let root = directory(root)?;
         Ok(Self { file: create(&root, path, Creation::Owned)?, root })
@@ -309,8 +314,7 @@ pub(crate) struct PrivateStage(OwnedFile);
 #[cfg(windows)]
 impl PrivateStage {
     pub fn create(root: &Path, path: &Path) -> io::Result<Self> {
-        let root = directory(root)?;
-        let owned = OwnedFile { file: create(&root, path, Creation::Private)?, root };
+        let owned = OwnedFile::create_private(root, path)?;
         if let Err(error) = require_single_link(&owned.file).and_then(|_| mark_deletion(&owned.file)) {
             owned.delete()?;
             return Err(error);

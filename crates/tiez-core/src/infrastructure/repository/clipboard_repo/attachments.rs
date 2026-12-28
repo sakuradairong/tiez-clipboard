@@ -2,7 +2,8 @@
 //! A deletion owns the file handoff only from its last revision check to the
 //! final handle disposition. It must release that handoff before taking any
 //! database lock again. A writer that can create a reference crosses the same
-//! barrier with its connection locked, before staging or publishing that row.
+//! barrier with its connection locked, before publishing that row. Managed
+//! images staged outside SQLite deny delete access through the commit.
 use super::*;
 use crate::services::local_image_resource::VerifiedAttachment;
 use std::collections::BTreeMap;
