@@ -1,7 +1,7 @@
 use super::*;
 
-const RULES: &str = "app.cleanup_rules";
-const POLICIES: &str = "app.app_cleanup_policies";
+pub(super) const RULES: &str = "app.cleanup_rules";
+pub(super) const POLICIES: &str = "app.app_cleanup_policies";
 const CUSTOM: &str = "app.privacy_protection_custom_rules";
 const KINDS: &str = "app.privacy_protection_kinds";
 const LIMIT: &str = "app.persistent_limit";
@@ -198,7 +198,16 @@ impl SettingsModel {
         let policies = self.val(POLICIES);
         root.child(self.area(CUSTOM, "额外隐私正则，每行一条", self.val(CUSTOM), 84., window, cx))
             .child(self.save_field(CUSTOM, "保存隐私正则", cx))
+            .child(self.area("privacy-sample", "隐私识别样本，请用虚构内容（不保存）", String::new(), 68., window, cx))
+            .child(nav_card("try-privacy", "预览敏感识别", "使用上方勾选的类型和正则草稿，仅显示是否命中。", cx.listener(|m, _, _, cx| {
+                m.submit(Command::PreviewPrivacy {
+                    kinds: m.val(KINDS), rules: m.value(CUSTOM, cx), sample: m.value("privacy-sample", cx),
+                }, cx);
+            }), cx))
+            .when_some(self.hint.clone(), |root, hint| root.child(note(hint, cx)))
             .child(section_title("正则清洗"))
+            .child(nav_card("cleanup-editor", "逐条编辑全局规则", "可命名、调整顺序、忽略或替换。清洗改写正文时只保留纯文本。",
+                cx.listener(|m, _, _, cx| m.open_cleanup(RULES, cx)), cx))
             .child(note("每行一条，格式为 正则 => 替换内容。支持 $1 捕获组，# 开头为注释。替换为 __IGNORE_CAPTURE__ 会忽略整条。删除对应行即可移除规则。", cx))
             .child(self.area(RULES, "全局规则", self.val(RULES), 120., window, cx))
             .child(self.area("sample", "预览样本，仅在本机处理，不会保存", String::new(), 80., window, cx))
@@ -207,6 +216,8 @@ impl SettingsModel {
             }), cx))
             .child(self.save_field(RULES, "保存全局规则", cx))
             .child(section_title("按来源应用处理"))
+            .child(nav_card("policy-editor", "管理应用策略和独立规则", "按应用名、路径和内容类型处理，可停用、编辑或移除。",
+                cx.listener(|m, _, _, cx| m.open_cleanup(POLICIES, cx)), cx))
             .child(note("输入程序名，例如 editor.exe。可追加忽略策略，或复制上方全局规则草稿作为该程序的独立规则。可直接编辑下方列表，删除对应对象即移除。", cx))
             .child(self.field("process", "应用名或 /正则/", String::new(), false, window, cx))
             .child(nav_card("ignore-process", "添加忽略策略", "", cx.listener(|m, _, w, cx| m.add_policy(true, w, cx)), cx))

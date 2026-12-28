@@ -7,6 +7,7 @@ pub(crate) enum Command {
     Hotkeys(HashMap<String, String>),
     SearchStatus,
     Preview(String, String),
+    PreviewPrivacy { kinds: String, rules: String, sample: String },
     PreviewSource { global: String, policies: String, app: String, path: String, sample: String },
     Preference(&'static str, String),
     Exchange(tiez_core::services::exchange::Action, String, String),
@@ -43,6 +44,9 @@ impl Command {
             Self::Preview(rules, sample) => {
                 tiez_core::services::clipboard::validate_rules(&rules, Some(&sample))
             }
+            Self::PreviewPrivacy { kinds, rules, sample } => {
+                tiez_core::services::clipboard::preview_privacy(&kinds, &rules, &sample)
+            }
             Self::PreviewSource { global, policies, app, path, sample } => {
                 tiez_core::services::clipboard::preview_for_source(&global, &policies, &app, &path, &sample)
             }
@@ -59,6 +63,8 @@ impl Command {
 pub(super) struct Draft {
     pub fields: HashMap<&'static str, Entity<InputState>>,
     pub areas: HashMap<&'static str, Entity<TextareaState>>,
+    pub cleanup: Option<cleanup::Editor>,
+    pub cleanup_save: Option<(&'static str, String)>,
     pub import: Option<(tiez_core::services::exchange::Action, String)>,
     pub location: Option<tiez_core::startup::location::Action>,
     pub ai_edit: Option<String>,

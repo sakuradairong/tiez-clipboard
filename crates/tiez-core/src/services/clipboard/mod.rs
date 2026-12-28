@@ -1524,6 +1524,25 @@ pub(crate) fn indexable_text(text: &str, kinds: &[String]) -> bool {
     privacy_scan_complete(text) && !contains_sensitive_info(text, kinds, &[])
 }
 
+/// Evaluate only the submitted draft. The response does not echo the sample
+/// or the expressions, even when the input is classified as sensitive.
+pub fn preview_privacy(kinds: &str, rules: &str, sample: &str) -> crate::error::AppResult<String> {
+    use crate::error::AppError;
+    if sample.is_empty() || sample.len() > 8192 || kinds.len() > 1024 {
+        return Err(AppError::Validation("请填写 8 KiB 以内的预览样本并检查识别类型。".into()));
+    }
+    let kinds = kinds.split(',').map(str::trim).filter(|k| !k.is_empty()).map(str::to_owned).collect::<Vec<_>>();
+    super::settings::check_privacy_kinds(&kinds)?;
+    let custom = super::settings::checked_privacy_rules(rules)?;
+    if !privacy_scan_complete(sample) {
+        Ok("无法完整检查样本，开启隐私保护时仅保留在本次会话。".into())
+    } else if contains_sensitive_info(sample, &kinds, &custom) {
+        Ok("命中所选类型或自定义正则，开启隐私保护时会标为敏感。".into())
+    } else {
+        Ok("当前草稿未命中此样本。清洗后的内容仍会单独核对。".into())
+    }
+}
+
 /// Scan a manual edit without holding a database or session lock. The writer
 /// checks the returned generation again after acquiring its storage lock.
 pub(crate) fn scan_text_edit(core: &crate::Core, text: &str) -> Option<u64> {

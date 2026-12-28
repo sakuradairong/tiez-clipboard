@@ -8,6 +8,7 @@
 
 mod forms;
 mod advanced;
+mod cleanup;
 mod assistant;
 mod mqtt;
 pub(crate) use forms::Command;
@@ -526,6 +527,13 @@ impl SettingsModel {
             }
             OpReply::Configured { result, settings } => {
                 if let Some(values) = settings { self.vals = values.clone(); }
+                if let Some((key, value)) = self.form.cleanup_save.take() {
+                    if result.is_ok() {
+                        self.vals.insert(key.into(), value);
+                        self.form.areas.remove(key);
+                        self.close_cleanup();
+                    }
+                }
                 if self.form.mqtt_apply && result.is_ok() {
                     self.form = forms::Draft::default();
                 }
@@ -593,6 +601,11 @@ impl SettingsModel {
         if self.form.import.take().is_some() { cx.notify(); return true; }
         if self.form.location.take().is_some() { cx.notify(); return true; }
         if self.form.busy { return true; }
+        if self.form.cleanup.is_some() {
+            self.back_cleanup();
+            cx.notify();
+            return true;
+        }
         if self.section.take().is_some() {
             self.form = forms::Draft::default();
             self.hint = None;
@@ -616,7 +629,7 @@ impl Render for SettingsModel {
         let surface_supported = theme::supports_surface_opacity(&theme_id);
 
         let mut root = v_flex()
-            .id("settings-root")
+            .id(if self.form.cleanup.is_some() { "settings-cleanup" } else { "settings-root" })
             .track_focus(&self.focus_handle)
             .w_full().flex_1().min_h_0()
             .bg(cx.theme().background)
@@ -667,6 +680,7 @@ impl Render for SettingsModel {
             return root;
         }
         if self.vals.is_empty() { return root.child(note("正在读取设置…", cx)); }
+        if self.form.cleanup.is_some() { return root.child(self.render_cleanup(window, cx)); }
         if self.section == Some(Section::Appearance) {
         root = root
             .child(section_title("外观"))

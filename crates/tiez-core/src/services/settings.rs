@@ -446,14 +446,19 @@ pub fn set_privacy_protection_kinds(
     db_state: &DbState,
     kinds: Vec<String>,
 ) -> AppResult<()> {
-    if kinds.len() > 6 || kinds.iter().any(|kind| !matches!(kind.as_str(),
-        "phone" | "idcard" | "email" | "secret" | "password" | "url")) {
-        return Err(AppError::Validation("隐私识别类型无效，已保留原配置。".into()));
-    }
+    check_privacy_kinds(&kinds)?;
     let serialized = kinds.join(",");
     save_capture_policy(state, db_state, "app.privacy_protection_kinds", &serialized, || {
         *state.privacy_protection_kinds.lock().unwrap() = kinds;
     })
+}
+
+pub(super) fn check_privacy_kinds(kinds: &[String]) -> AppResult<()> {
+    if kinds.len() > 6 || kinds.iter().any(|kind| !matches!(kind.as_str(),
+        "phone" | "idcard" | "email" | "secret" | "password" | "url")) {
+        return Err(AppError::Validation("隐私识别类型无效，已保留原配置。".into()));
+    }
+    Ok(())
 }
 
 pub fn set_privacy_protection_custom_rules(
@@ -461,20 +466,27 @@ pub fn set_privacy_protection_custom_rules(
     db_state: &DbState,
     rules: String,
 ) -> AppResult<()> {
+    let list = checked_privacy_rules(&rules)?;
+    save_capture_policy(state, db_state, "app.privacy_protection_custom_rules", &rules, || {
+        *state.privacy_protection_custom_rules.lock().unwrap() = list;
+    })
+}
+
+pub(super) fn checked_privacy_rules(rules: &str) -> AppResult<Vec<String>> {
+    if rules.len() > 16384 || rules.contains('\0') {
+        return Err(AppError::Validation("隐私规则限 16 KiB，不能包含空字符。".into()));
+    }
     let list = rules
         .lines()
         .map(|s| s.trim().to_string())
         .filter(|s| !s.is_empty())
         .collect::<Vec<_>>();
-    if rules.len() > 16384 || list.len() > 32 || list.iter().any(|pattern| {
+    if list.len() > 32 || list.iter().any(|pattern| {
         pattern.len() > 512 || regex::RegexBuilder::new(pattern).size_limit(512 * 1024).build().is_err()
     }) {
-        return Err(AppError::Validation("隐私规则包含无效正则，已保留上一次设置。".into()));
+        return Err(AppError::Validation("隐私规则限 32 条，每条须为不超过 512 字节的有效正则。".into()));
     }
-    let serialized = rules.clone();
-    save_capture_policy(state, db_state, "app.privacy_protection_custom_rules", &serialized, || {
-        *state.privacy_protection_custom_rules.lock().unwrap() = list;
-    })
+    Ok(list)
 }
 
 pub fn set_cleanup_rules(
@@ -507,7 +519,8 @@ pub(crate) fn checked_app_policies(policies: &str) -> AppResult<Vec<super::clipb
     let parsed: Vec<super::clipboard::AppCleanupPolicy> =
         serde_json::from_str(policies).map_err(|_| invalid())?;
     if parsed.len() > 128 { return Err(invalid()); }
-    for policy in &parsed {
+    for (index, policy) in parsed.iter().enumerate() {
+        let invalid = || AppError::Validation(format!("第 {} 条应用策略的名称、路径、动作或类型无效。", index + 1));
         if (policy.app_name.trim().is_empty() && policy.app_path.trim().is_empty())
             || !matches!(policy.action.as_str(), "clean" | "ignore")
             || policy.content_types.len() > 16 || policy.content_types.iter().any(|kind| !matches!(
@@ -521,7 +534,10 @@ pub(crate) fn checked_app_policies(policies: &str) -> AppResult<Vec<super::clipb
                 }
             }
         }
-        super::clipboard::validate_rules(&policy.cleanup_rules, None)?;
+        super::clipboard::validate_rules(&policy.cleanup_rules, None).map_err(|err| match err {
+            AppError::Validation(message) => AppError::Validation(format!("第 {} 条应用策略，{message}", index + 1)),
+            other => other,
+        })?;
     }
     Ok(parsed)
 }
