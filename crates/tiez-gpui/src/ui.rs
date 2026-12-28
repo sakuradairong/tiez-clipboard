@@ -3,6 +3,7 @@
 //! TieZ-like dark/light look built on gpui-component theme tokens.
 
 
+use crate::i18n::tr;
 use gpui::{
     div, img, px, relative, rgb, AnyElement, Context, Div, Focusable, Hsla, SharedString, Window, prelude::*,
 };
@@ -87,8 +88,8 @@ pub fn render_panel(
             .when(model.extensions.lane.is_none(), |root| root
                 .when(model.text_draft.is_some() && matches!(model.overlay, Overlay::None), |root| {
                     let draft = model.text_draft.as_ref().unwrap();
-                    let label = if draft.error.is_some() { "保存失败 · 恢复正文草稿" }
-                        else if draft.request.is_some() { "正文保存中…" } else { "继续编辑正文草稿" };
+                    let label = if draft.error.is_some() { tr("保存失败 · 恢复正文草稿") }
+                        else if draft.request.is_some() { tr("正文保存中…") } else { tr("继续编辑正文草稿") };
                     root.child(menu_item("resume-body", label, cx.theme().accent,
                         cx.listener(|m, _, w, cx| m.resume_text_edit(w, cx))))
                 })
@@ -99,7 +100,7 @@ pub fn render_panel(
             .child(render_main_column(model, window, cx))
             .when(model.status_hint.as_ref().is_some_and(|s| ["已更新表情收藏", "已复制到剪贴板", "接力", "失败", "异常", "不可用", "未全部", "不能", "无法", "错误", "已保留", "已更改"].iter().any(|word| s.contains(word))), |root| root.child(render_footer(model, cx))))
         .when(model.search_incomplete, |root| {
-            root.child(div().px_2().py_1().text_size(px(11.)).child("部分记录的标签或正文无法核对，搜索结果可能不完整。"))
+            root.child(div().px_2().py_1().text_size(px(11.)).child(tr("部分记录的标签或正文无法核对，搜索结果可能不完整。")))
         })
         .when_some(model.capture_status.clone(), |root, message| {
             root.child(div().px_2().py_1().text_size(px(11.)).child(SharedString::from(message)))
@@ -122,36 +123,36 @@ fn render_header(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
     let accent = cx.theme().accent;
     let settings_open = model.settings_open;
     let subpage = model.extensions.lane.is_some();
-    let title = if settings_open { model.settings_page.as_ref().map(|p| p.read(cx).title()).unwrap_or("设置") }
+    let title = if settings_open { model.settings_page.as_ref().map(|p| p.read(cx).title()).unwrap_or(tr("设置")) }
         else { match model.extensions.lane {
-            Some(crate::extensions::Lane::Cloud) => "云端同步",
-            Some(crate::extensions::Lane::Transfer) => "局域网文件传输",
-            Some(crate::extensions::Lane::Emoji) => "表情包",
-            Some(crate::extensions::Lane::Ocr) => "图片识别",
+            Some(crate::extensions::Lane::Cloud) => tr("云端同步"),
+            Some(crate::extensions::Lane::Transfer) => tr("局域网文件传输"),
+            Some(crate::extensions::Lane::Emoji) => tr("表情包"),
+            Some(crate::extensions::Lane::Ocr) => tr("图片识别"),
             None => "TieZ",
         }};
     h_flex().w_full().flex_none().h(px(38.)).px_3().gap(px(2.)).items_center()
-        .when(settings_open || subpage, |row| row.child(icon_button("settings-back", "back", "返回", muted, cx.listener(|m, _, w, cx| {
+        .when(settings_open || subpage, |row| row.child(icon_button("settings-back", "back", tr("返回"), muted, cx.listener(|m, _, w, cx| {
             if m.settings_open { m.settings_back(w, cx); } else { m.on_dismiss(&crate::model::DismissPanel, w, cx); }
         }))))
         .child(div().id("panel-drag-title").flex_1().h_full().flex().items_center()
             .window_control_area(gpui::WindowControlArea::Drag)
-            .text_size(px(14.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
-        .child(icon_button("pin-mode", "pin", "钉住窗口 · Alt+Shift+N", if model.pinned_mode { accent } else { muted }, cx.listener(|m, _, w, cx| m.on_toggle_pin_mode(&crate::model::TogglePinModeAct, w, cx))))
+            .text_size(px(14.)).min_w_0().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(title))
+        .child(icon_button("pin-mode", "pin", tr("钉住窗口 · Alt+Shift+N"), if model.pinned_mode { accent } else { muted }, cx.listener(|m, _, w, cx| m.on_toggle_pin_mode(&crate::model::TogglePinModeAct, w, cx))))
         .when(!settings_open && !subpage, |row| row
-            .child(icon_button("clear-history", "trash", "清空历史（保留置顶与标签） · Ctrl+Shift+Del", muted, cx.listener(|m, _, w, cx| m.on_request_clear_history(&crate::model::RequestClearHistoryAct, w, cx))))
-            .when(!model.options.search, |row| row.child(icon_button("search-toggle", "search", "显示或收起搜索栏", muted, cx.listener(|m, _, _, cx| {
+            .child(icon_button("clear-history", "trash", tr("清空历史（保留置顶与标签） · Ctrl+Shift+Del"), muted, cx.listener(|m, _, w, cx| m.on_request_clear_history(&crate::model::RequestClearHistoryAct, w, cx))))
+            .when(!model.options.search, |row| row.child(icon_button("search-toggle", "search", tr("显示或收起搜索栏"), muted, cx.listener(|m, _, _, cx| {
                 m.options.temporary_search = !m.options.temporary_search;
                 cx.notify();
             }))))
-            .when(model.options.tags, |row| row.child(icon_button("tags", "tag", "标签管理", muted, cx.listener(|m, _, w, cx| m.open_tag_manager(w, cx)))))
-            .when(model.extensions.emoji_enabled, |row| row.child(icon_button("emoji", "smile", "表情包", muted, cx.listener(|m, _, _, cx| { m.extensions_from_settings = false; m.toggle_lane(crate::extensions::Lane::Emoji, cx); }))))
-            .child(icon_button("settings", "settings", "设置 · Alt+S", muted, cx.listener(|m, _, w, cx| m.on_open_settings(&crate::model::OpenSettingsAct, w, cx)))))
+            .when(model.options.tags, |row| row.child(icon_button("tags", "tag", tr("标签管理"), muted, cx.listener(|m, _, w, cx| m.open_tag_manager(w, cx)))))
+            .when(model.extensions.emoji_enabled, |row| row.child(icon_button("emoji", "smile", tr("表情包"), muted, cx.listener(|m, _, _, cx| { m.extensions_from_settings = false; m.toggle_lane(crate::extensions::Lane::Emoji, cx); }))))
+            .child(icon_button("settings", "settings", tr("设置 · Alt+S"), muted, cx.listener(|m, _, w, cx| m.on_open_settings(&crate::model::OpenSettingsAct, w, cx)))))
         .when(!settings_open && model.extensions.transfer_enabled
             && model.extensions.lane == Some(crate::extensions::Lane::Emoji), |row| row
-            .child(icon_button("emoji-chat", "chat", "局域网文件传输", muted,
+            .child(icon_button("emoji-chat", "chat", tr("局域网文件传输"), muted,
                 cx.listener(|m, _, _, cx| m.toggle_lane(crate::extensions::Lane::Transfer, cx)))))
-        .child(icon_button("panel-close", "close", "隐藏面板 · Esc", muted, cx.listener(|m, _, _, cx| m.hide_panel(cx))))
+        .child(icon_button("panel-close", "close", tr("隐藏面板 · Esc"), muted, cx.listener(|m, _, _, cx| m.hide_panel(cx))))
 }
 
 fn render_search_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Div {
@@ -165,9 +166,9 @@ fn render_search_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> Di
             }))
             .child(h_flex().w_full().items_center().gap_1()
                 .child(gpui::svg().path("ui/search.svg").size(px(14.)).text_color(theme.muted_foreground))
-                .when(model.tag_only, |row| row.child(div().flex_none().text_size(px(10.)).text_color(theme.accent).child("仅标签")))
+                .when(model.tag_only, |row| row.child(div().flex_none().text_size(px(10.)).text_color(theme.accent).child(tr("仅标签"))))
                 .child(Input::new(&input).small().flex_1().min_w_0())))
-        .when(!model.query.is_empty(), |row| row.child(icon_button("search-clear", "close", "清空搜索", theme.muted_foreground, cx.listener(|m, _, w, cx| m.clear_search(w, cx)))))
+        .when(!model.query.is_empty(), |row| row.child(icon_button("search-clear", "close", tr("清空搜索"), theme.muted_foreground, cx.listener(|m, _, w, cx| m.clear_search(w, cx)))))
 }
 
 fn render_pinned_toggle(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> impl IntoElement {
@@ -184,7 +185,7 @@ fn render_pinned_toggle(model: &mut PanelModel, cx: &mut Context<PanelModel>) ->
             cx.notify();
         }))
         .child(gpui::svg().path(if model.pinned_collapsed { "ui/chevron-right.svg" } else { "ui/chevron-down.svg" }).size(px(12.)).text_color(color))
-        .child("置顶")
+        .child(tr("置顶"))
         .child(div().px_1().rounded_full().bg(cx.theme().accent.opacity(0.16)).text_color(cx.theme().accent).text_size(px(9.)).child(SharedString::from(count.to_string())))
 }
 
@@ -281,7 +282,7 @@ fn render_category_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> 
     for category in categories {
         let active = model.category == category;
         let c = category.clone();
-        let label = category.label().to_string();
+        let label = tr(category.label()).to_string();
         row = row.child(
             keyboard_button(div()
                 .id(SharedString::from(format!("cat-{label}"))).flex_none()
@@ -390,7 +391,7 @@ fn render_list(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> impl Int
                         m.selected = 0;
                         m.scroll.scroll_to(gpui::ListOffset::default());
                         cx.notify();
-                    })).child("↑ 回到顶部")))
+                    })).child(tr("↑ 回到顶部"))))
         })
         // Only the unused tail is a caption hitbox. An occluding full-list
         // layer would suppress ListState wheel handling and row drop targets.
@@ -400,7 +401,7 @@ fn render_list(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> impl Int
             .top(px(content_height + 4.)).bottom(px(4.)).left(px(4.)).right(px(8.))
             .window_control_area(gpui::WindowControlArea::Drag)))
         .when(count == 0, |d| {
-            let empty = if model.loading { "加载中…" } else { if model.query.is_empty() { "还没有内容，复制文字或图片即可开始" } else { "没有找到内容，试试更短的关键词" } };
+            let empty = if model.loading { tr("加载中…") } else { if model.query.is_empty() { tr("还没有内容，复制文字或图片即可开始") } else { tr("没有找到内容，试试更短的关键词") } };
             d.child(
                 v_flex().id("empty-list-drag").window_control_area(gpui::WindowControlArea::Drag)
                     .absolute().inset_0().px_4()
@@ -435,7 +436,7 @@ fn render_card(model: &mut PanelModel, row: usize, window: &Window, cx: &mut Con
     if code {
         body = body.child(div().w_full().min_w_0().truncate()
             .text_size(px(model.item_font_size as f32)).text_color(theme.foreground)
-            .child("验证码 · 点击直接输入"));
+            .child(tr("验证码 · 点击直接输入")));
     } else if hidden {
         body = body.child(div().w_full().min_w_0().truncate()
             .text_size(px(model.item_font_size as f32)).text_color(theme.muted_foreground)
@@ -448,7 +449,7 @@ fn render_card(model: &mut PanelModel, row: usize, window: &Window, cx: &mut Con
                 d.child(img(image).h(px(IMAGE_HEIGHT)).w(px(width)).max_w_full().object_fit(gpui::ObjectFit::Contain))
             })
             .when(thumbnail.as_ref().is_none_or(Option::is_none), |d| d.text_size(px(12.)).text_color(theme.muted_foreground)
-                .child(if thumbnail.is_some() { "图片 · 无法读取预览" } else { "图片 · 正在准备预览" })));
+                .child(if thumbnail.is_some() { tr("图片 · 无法读取预览") } else { tr("图片 · 正在准备预览") })));
     } else {
         for line in entry.preview.lines().take(layout.text_lines) {
             body = body.child(div().w_full().min_w_0().truncate().text_size(px(model.item_font_size as f32))
@@ -488,19 +489,19 @@ fn render_card(model: &mut PanelModel, row: usize, window: &Window, cx: &mut Con
                         .text_color(theme.muted_foreground).into_any_element(),
                 })
                 .child(div().flex_1().min_w_0())
-                .when(code, |row| row.child(div().text_size(px(11.)).text_color(theme.muted_foreground).child("5 分钟内有效")))
+                .when(code, |row| row.child(div().text_size(px(11.)).text_color(theme.muted_foreground).child(tr("5 分钟内有效"))))
                 .when(!code, |row| row
-                .when(matches!(entry.content_type.as_str(), "text" | "rich_text"), |row| row.child(card_button("act-plain", "copy", "纯文本粘贴 · Shift+Enter", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.paste_selected(false, w, cx); } }))))
-                .child(card_button("act-open", "external-link", if model.options.choose_app(entry) { "选择打开程序 · Alt+D" }
-                    else { "使用默认程序打开 · Alt+D" }, theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.on_open_default(&crate::model::OpenDefaultAct, w, cx); } })))
-                .child(card_button("act-pin", "pin", "置顶 / 取消置顶 · Alt+P", if pinned { theme.accent } else { theme.muted_foreground }, cx.listener(move |m, _, w, cx| {
+                .when(matches!(entry.content_type.as_str(), "text" | "rich_text"), |row| row.child(card_button("act-plain", "copy", tr("纯文本粘贴 · Shift+Enter"), theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.paste_selected(false, w, cx); } }))))
+                .child(card_button("act-open", "external-link", if model.options.choose_app(entry) { tr("选择打开程序 · Alt+D") }
+                    else { tr("使用默认程序打开 · Alt+D") }, theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.on_open_default(&crate::model::OpenDefaultAct, w, cx); } })))
+                .child(card_button("act-pin", "pin", tr("置顶 / 取消置顶 · Alt+P"), if pinned { theme.accent } else { theme.muted_foreground }, cx.listener(move |m, _, w, cx| {
                     if m.select_entry(id) { m.on_pin_selected(&crate::model::PinSelectedAct, w, cx); }
                 })))
-                .child(card_button("act-tag", "tag", "管理条目标签 · Alt+G", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.on_tag_editor(&crate::model::TagEditorAct, w, cx); } })))
-                .when(is_image, |row| row.child(card_button("act-ocr", "scan", "识别图片文字", theme.muted_foreground, cx.listener(move |m, _, _, cx| { if m.select_entry(id) { m.recognize_selected(cx); } }))))
+                .child(card_button("act-tag", "tag", tr("管理条目标签 · Alt+G"), theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.on_tag_editor(&crate::model::TagEditorAct, w, cx); } })))
+                .when(is_image, |row| row.child(card_button("act-ocr", "scan", tr("识别图片文字"), theme.muted_foreground, cx.listener(move |m, _, _, cx| { if m.select_entry(id) { m.recognize_selected(cx); } }))))
                 )
-                .child(card_button("act-delete", "close", "删除条目（需要确认） · Alt+X", theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.on_delete_selected(&crate::model::DeleteSelectedAct, w, cx); } })))
-                .when(!code, |row| row.child(card_button("act-more", "more", "更多操作", theme.muted_foreground, cx.listener(move |m, _, _, cx| { m.open_entry_menu(id, cx) }))))
+                .child(card_button("act-delete", "close", tr("删除条目（需要确认） · Alt+X"), theme.muted_foreground, cx.listener(move |m, _, w, cx| { if m.select_entry(id) { m.on_delete_selected(&crate::model::DeleteSelectedAct, w, cx); } })))
+                .when(!code, |row| row.child(card_button("act-more", "more", tr("更多操作"), theme.muted_foreground, cx.listener(move |m, _, _, cx| { m.open_entry_menu(id, cx) }))))
                 .child(div().flex_none().w(px(46.)).text_right().text_size(px(10.)).text_color(theme.muted_foreground).child(SharedString::from(relative_time(entry.timestamp)))))
             .child(div().h(px(4.)).flex_none())
             .child(body)
@@ -519,7 +520,7 @@ struct PinDragPreview;
 impl gpui::Render for PinDragPreview {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         div().px_3().py_2().rounded(px(8.)).bg(cx.theme().popover).text_color(cx.theme().foreground)
-            .text_size(px(12.)).child("调整置顶顺序")
+            .text_size(px(12.)).child(tr("调整置顶顺序"))
     }
 }
 
@@ -529,7 +530,7 @@ fn pin_grip(id: i64, enabled: bool, cx: &Context<PanelModel>) -> AnyElement {
     div().id("pin-grip").size(px(18.)).flex_none().flex().items_center().justify_center()
         .occlude().rounded(px(4.)).opacity(if enabled { 1.0 } else { 0.4 })
         .when(enabled, |grip| grip.cursor_pointer().hover(|s| s.bg(color.opacity(0.12))))
-        .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new("拖动调整置顶顺序 · Alt+↑/↓").build(window, cx))
+        .tooltip(|window, cx| gpui_component::tooltip::Tooltip::new(tr("拖动调整置顶顺序 · Alt+↑/↓")).build(window, cx))
         .when(enabled, |grip| grip.on_drag(PinnedDrag { id }, move |drag, _, window, cx| {
             let _ = weak.update(cx, |m, cx| {
                 m.start_pin_drag(drag.id, cx); m.pin_drag_edge(window.mouse_position(), cx);
@@ -543,8 +544,8 @@ fn pin_grip(id: i64, enabled: bool, cx: &Context<PanelModel>) -> AnyElement {
 fn relative_time(ms: i64) -> String {
     let now = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d| d.as_millis() as i64).unwrap_or(ms);
     let minutes = now.saturating_sub(ms).max(0) / 60_000;
-    if minutes < 1 { "<1分钟".into() } else if minutes < 60 { format!("{minutes}分钟前") }
-    else if minutes < 1440 { format!("{}小时前", minutes / 60) } else { format!("{}天前", minutes / 1440) }
+    if minutes < 1 { tr("<1分钟").into() } else if minutes < 60 { format!("{minutes}{}", tr("分钟前")) }
+    else if minutes < 1440 { format!("{}{}", minutes / 60, tr("小时前")) } else { format!("{}{}", minutes / 1440, tr("天前")) }
 }
 
 fn render_menu(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElement {
@@ -552,66 +553,66 @@ fn render_menu(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEleme
     let theme = cx.theme().clone();
     let mut menu = v_flex().w_full().gap_1();
     if model.tools_open {
-        menu = menu.child(menu_item("tool-tag", "仅搜索标签", theme.accent, cx.listener(|m, _, _, cx| { m.tag_only = !m.tag_only; m.selected = 0; m.request_list(); m.tools_open = false; cx.notify(); })))
-            .child(menu_item("tool-theme", "切换明暗主题", theme.accent, cx.listener(|m, _, w, cx| { m.tools_open = false; m.on_toggle_theme(&crate::model::ToggleThemeAct, w, cx); })))
-            .child(menu_item("tool-desktop", "桌面、托盘与更新", theme.accent, cx.listener(|m, _, w, cx| { m.tools_open = false; crate::desktop::dispatch(m, crate::desktop::UiEvent::OpenDesktopSettings, w, cx); })))
-            .child(menu_item("tool-clear", "清空历史…", theme.accent, cx.listener(|m, _, w, cx| { m.tools_open = false; m.on_request_clear_history(&crate::model::RequestClearHistoryAct, w, cx); })));
-        for (id, title, lane) in [("tool-cloud", "云端同步", crate::extensions::Lane::Cloud), ("tool-transfer", "局域网传输", crate::extensions::Lane::Transfer), ("tool-emoji", "表情包", crate::extensions::Lane::Emoji)] {
+        menu = menu.child(menu_item("tool-tag", tr("仅搜索标签"), theme.accent, cx.listener(|m, _, _, cx| { m.tag_only = !m.tag_only; m.selected = 0; m.request_list(); m.tools_open = false; cx.notify(); })))
+            .child(menu_item("tool-theme", tr("切换明暗主题"), theme.accent, cx.listener(|m, _, w, cx| { m.tools_open = false; m.on_toggle_theme(&crate::model::ToggleThemeAct, w, cx); })))
+            .child(menu_item("tool-desktop", tr("桌面、托盘与更新"), theme.accent, cx.listener(|m, _, w, cx| { m.tools_open = false; crate::desktop::dispatch(m, crate::desktop::UiEvent::OpenDesktopSettings, w, cx); })))
+            .child(menu_item("tool-clear", tr("清空历史…"), theme.accent, cx.listener(|m, _, w, cx| { m.tools_open = false; m.on_request_clear_history(&crate::model::RequestClearHistoryAct, w, cx); })));
+        for (id, title, lane) in [("tool-cloud", tr("云端同步"), crate::extensions::Lane::Cloud), ("tool-transfer", tr("局域网传输"), crate::extensions::Lane::Transfer), ("tool-emoji", tr("表情包"), crate::extensions::Lane::Emoji)] {
             if lane == crate::extensions::Lane::Emoji && !model.extensions.emoji_enabled { continue; }
             menu = menu.child(menu_item(id, title, theme.accent, cx.listener(move |m, _, _, cx| { m.tools_open = false; m.extensions_from_settings = false; m.toggle_lane(lane, cx); })));
         }
-        menu = menu.child(menu_item("tool-ocr", "识别所选图片", theme.accent, cx.listener(|m, _, _, cx| { m.tools_open = false; m.recognize_selected(cx); })));
+        menu = menu.child(menu_item("tool-ocr", tr("识别所选图片"), theme.accent, cx.listener(|m, _, _, cx| { m.tools_open = false; m.recognize_selected(cx); })));
     } else if let Some(target) = model.action_menu.filter(|target| model.target_is_current(*target)) {
         let entry = model.entries.iter().find(|e| e.id == target.id);
         let ask = entry.is_some_and(|e| model.options.choose_app(e));
-        menu = menu.child(menu_item("menu-open", if ask { "使用系统默认程序打开" } else { "使用默认程序打开    Alt+D" }, theme.accent, cx.listener(move |m, _, _, cx| {
+        menu = menu.child(menu_item("menu-open", if ask { tr("使用系统默认程序打开") } else { tr("使用默认程序打开    Alt+D") }, theme.accent, cx.listener(move |m, _, _, cx| {
                 if m.take_menu_target(target) { m.open_file_for(target, crate::ops::OpenMode::System, cx); } cx.notify();
             })))
             .when(entry.is_some_and(crate::panel_options::can_choose), |menu| menu.child(menu_item("menu-choose",
-                if ask { "选择打开程序…    Alt+D" } else { "选择其他程序打开…" }, theme.accent, cx.listener(move |m, _, _, cx| {
+                if ask { tr("选择打开程序…    Alt+D") } else { tr("选择其他程序打开…") }, theme.accent, cx.listener(move |m, _, _, cx| {
                 if m.take_menu_target(target) { m.open_file_for(target, crate::ops::OpenMode::Choose, cx); }
                 cx.notify();
             }))))
             .when(model.entries.iter().any(|e| e.id == target.id && e.is_external && matches!(
                 e.content_type.as_str(), "file" | "folder" | "directory" | "video" | "image"
-            )), |menu| menu.child(menu_item("menu-reveal", "在文件夹中定位首个文件", theme.accent, cx.listener(move |m, _, _, cx| {
+            )), |menu| menu.child(menu_item("menu-reveal", tr("在文件夹中定位首个文件"), theme.accent, cx.listener(move |m, _, _, cx| {
                 if m.take_menu_target(target) { m.open_file_for(target, crate::ops::OpenMode::Reveal, cx); }
                 cx.notify();
             }))))
-            .child(menu_item("menu-copy", "复制到剪贴板", theme.accent, cx.listener(move |m, _, _, cx| m.copy_or_edit(target, false, cx))))
+            .child(menu_item("menu-copy", tr("复制到剪贴板"), theme.accent, cx.listener(move |m, _, _, cx| m.copy_or_edit(target, false, cx))))
             .when(model.ai_enabled && model.entries.iter().any(|e| e.id == target.id
                 && tiez_core::database::is_text_type(&e.content_type)
                 && !tiez_core::database::has_sensitive_tag(&e.tags)), |menu| {
-                menu.child(menu_item("menu-ai", "AI 助手 · 确认发送内容…", theme.accent,
+                menu.child(menu_item("menu-ai", tr("AI 助手 · 确认发送内容…"), theme.accent,
                     cx.listener(move |m, _, _, cx| m.open_assistant(target, cx))))
             })
             .when(model.entries.iter().any(|e| e.id == target.id && matches!(e.content_type.as_str(), "text" | "code")), |menu| {
-                menu.child(menu_item("menu-edit", "编辑正文", theme.accent, cx.listener(move |m, _, _, cx| m.copy_or_edit(target, true, cx))))
+                menu.child(menu_item("menu-edit", tr("编辑正文"), theme.accent, cx.listener(move |m, _, _, cx| m.copy_or_edit(target, true, cx))))
             })
-            .child(menu_item("menu-plain", "纯文本粘贴    Shift+Enter", theme.accent, cx.listener(move |m, _, _, cx| {
+            .child(menu_item("menu-plain", tr("纯文本粘贴    Shift+Enter"), theme.accent, cx.listener(move |m, _, _, cx| {
                 if m.take_menu_target(target) { m.paste_target_entry(target, false, cx); } cx.notify();
             })))
-            .child(menu_item("menu-tag", "管理标签             Alt+G", theme.accent, cx.listener(move |m, _, w, cx| {
+            .child(menu_item("menu-tag", tr("管理标签             Alt+G"), theme.accent, cx.listener(move |m, _, w, cx| {
                 if m.take_menu_target(target) { m.open_tag_editor_for(target, w, cx); } cx.notify();
             })))
-            .child(menu_item("menu-up", "置顶条目上移      Alt+↑", theme.accent, cx.listener(move |m, _, _, cx| {
+            .child(menu_item("menu-up", tr("置顶条目上移      Alt+↑"), theme.accent, cx.listener(move |m, _, _, cx| {
                 if m.take_menu_target(target) { m.move_pinned_entry(target.id, true, cx); } cx.notify();
             })))
-            .child(menu_item("menu-down", "置顶条目下移      Alt+↓", theme.accent, cx.listener(move |m, _, _, cx| {
+            .child(menu_item("menu-down", tr("置顶条目下移      Alt+↓"), theme.accent, cx.listener(move |m, _, _, cx| {
                 if m.take_menu_target(target) { m.move_pinned_entry(target.id, false, cx); } cx.notify();
             })))
             .when(model.extensions.emoji_enabled && model.entries.iter().any(|e| e.id == target.id && e.content_type == "image"), |menu| {
-                menu.child(menu_item("menu-collect", "收藏为表情", theme.accent, cx.listener(move |m, _, _, cx| {
+                menu.child(menu_item("menu-collect", tr("收藏为表情"), theme.accent, cx.listener(move |m, _, _, cx| {
                     if m.take_menu_target(target) {
                         m.post_ext(crate::extensions::Request::EmojiCollect { id: target.id });
                     }
                     cx.notify();
                 })))
             })
-            .child(menu_item("menu-ocr", "图片文字识别", theme.accent, cx.listener(move |m, _, _, cx| {
+            .child(menu_item("menu-ocr", tr("图片文字识别"), theme.accent, cx.listener(move |m, _, _, cx| {
                 if m.take_menu_target(target) { m.recognize_entry(target.id, cx); } cx.notify();
             })))
-            .child(menu_item("menu-delete", "删除条目             Alt+X", theme.accent, cx.listener(move |m, _, _, cx| {
+            .child(menu_item("menu-delete", tr("删除条目             Alt+X"), theme.accent, cx.listener(move |m, _, _, cx| {
                 if m.take_menu_target(target) { m.open_delete_for(target, cx); } cx.notify();
             })));
     }
@@ -660,7 +661,7 @@ fn render_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEl
     match &model.overlay {
         Overlay::None => div().into_any_element(),
         Overlay::Assistant(view) => render_assistant(view, cx),
-        Overlay::TextLoading { .. } => overlay_backdrop(cx).p_3().child("正在读取正文…").into_any_element(),
+        Overlay::TextLoading { .. } => overlay_backdrop(cx).p_3().child(tr("正在读取正文…")).into_any_element(),
         Overlay::TextEditor => {
             let Some(draft) = &model.text_draft else { return div().into_any_element(); };
             let saving = draft.request.is_some();
@@ -668,16 +669,16 @@ fn render_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEl
             let error = &draft.error;
             let accent = cx.theme().accent;
             overlay_backdrop(cx).p_3().gap_2()
-                .child(div().text_size(px(14.)).child("编辑正文"))
+                .child(div().text_size(px(14.)).child(tr("编辑正文")))
                 .when(draft.expected.entry.id > 0,
-                    |root| root.child(div().text_size(px(11.)).child("同步按内容合并。其他设备可能保留旧版，等价内容可能不更新。")))
-                .child(div().text_size(px(11.)).child("Esc 暂收，草稿仅保留到本次退出。"))
+                    |root| root.child(div().text_size(px(11.)).child(tr("同步按内容合并。其他设备可能保留旧版，等价内容可能不更新。"))))
+                .child(div().text_size(px(11.)).child(tr("Esc 暂收，草稿仅保留到本次退出。")))
                 .child(div().flex_1().min_h_0().child(gpui_component::input::Textarea::new(input)
                     .h(relative(1.)).disabled(saving)))
                 .when_some(error.clone(), |root, e| root.child(div().text_size(px(12.)).child(SharedString::from(e))))
-                .child(menu_item("save-body", if saving { "正在保存…" } else { "保存正文" }, accent,
+                .child(menu_item("save-body", if saving { tr("正在保存…") } else { tr("保存正文") }, accent,
                     cx.listener(|m, _, _, cx| m.save_text_edit(cx))))
-                .when(!saving, |root| root.child(menu_item("cancel-body", "放弃草稿", accent,
+                .when(!saving, |root| root.child(menu_item("cancel-body", tr("放弃草稿"), accent,
                     cx.listener(|m, _, _, cx| {
                         if m.text_draft.as_ref().is_some_and(|draft| draft.request.is_none()) {
                             m.text_draft = None;
@@ -687,7 +688,7 @@ fn render_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyEl
                     }))))
                 .into_any_element()
         }
-        Overlay::TagEditorLoading { .. } => overlay_backdrop(cx).p_3().child("正在读取标签…").into_any_element(),
+        Overlay::TagEditorLoading { .. } => overlay_backdrop(cx).p_3().child(tr("正在读取标签…")).into_any_element(),
         Overlay::TagEditor { .. } => render_tag_editor_overlay(model, cx).into_any_element(),
         Overlay::ConfirmClear => render_confirm_clear_overlay(model, cx).into_any_element(),
         Overlay::ConfirmDelete { .. } => render_confirm_delete(model, cx),
@@ -701,10 +702,10 @@ fn render_assistant(view: &crate::assistant::View, cx: &mut Context<PanelModel>)
     let accent = cx.theme().accent;
     let mut body = v_flex().id("assistant-body").overflow_y_scroll().flex_1().min_h_0().gap_2().text_size(px(12.));
     match &view.stage {
-        None => body = body.child("正在处理…关闭可取消等待，已发出的内容无法撤回。"),
+        None => body = body.child(tr("正在处理…关闭可取消等待，已发出的内容无法撤回。")),
         Some(Err(message)) => body = body.child(SharedString::from(message.clone())),
         Some(Ok(Stage::Prepared { origin, choices })) => {
-            body = body.child("点选任务即向对应服务发送下方正文。请先核对内容和地址。");
+            body = body.child(tr("点选任务即向对应服务发送下方正文。请先核对内容和地址。"));
             for (index, choice) in choices.iter().enumerate() {
                 let lang = if matches!(choice.task, crate::assistant::Task::Translate) {
                     format!(" · {}", choice.language)
@@ -712,7 +713,7 @@ fn render_assistant(view: &crate::assistant::View, cx: &mut Context<PanelModel>)
                 body = body.child(v_flex().flex_none().w_full().gap_1()
                     .child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground)
                         .child(SharedString::from(format!("{}{}\n{}", choice.profile.model, lang, choice.profile.base_url))))
-                    .child(menu_item(choice.task.key(), choice.task.title(), accent, cx.listener(move |m, _, _, cx| {
+                    .child(menu_item(choice.task.key(), tr(choice.task.title()), accent, cx.listener(move |m, _, _, cx| {
                         m.send_assistant(token, index, cx);
                     }))));
             }
@@ -720,16 +721,16 @@ fn render_assistant(view: &crate::assistant::View, cx: &mut Context<PanelModel>)
                 .child(SharedString::from(origin.text().to_owned())));
         }
         Some(Ok(Stage::Finished(output))) => {
-            body = body.child(menu_item("copy-answer", "复制结果", accent, cx.listener(move |m, _, _, cx| m.use_answer(token, false, cx))))
-                .child(menu_item("paste-answer", "粘贴到目标窗口", accent, cx.listener(move |m, _, _, cx| m.use_answer(token, true, cx))))
+            body = body.child(menu_item("copy-answer", tr("复制结果"), accent, cx.listener(move |m, _, _, cx| m.use_answer(token, false, cx))))
+                .child(menu_item("paste-answer", tr("粘贴到目标窗口"), accent, cx.listener(move |m, _, _, cx| m.use_answer(token, true, cx))))
                 .child(div().flex_none().p_2().rounded_md().bg(cx.theme().secondary)
                     .child(SharedString::from(output.text.clone())));
         }
     }
     overlay_backdrop(cx).p_3().gap_2()
-        .child(div().text_size(px(14.)).child(SharedString::from(format!("AI 助手 · #{}", view.id))))
+        .child(div().text_size(px(14.)).child(SharedString::from(format!("{} · #{}", tr("AI 助手"), view.id))))
         .child(body)
-        .child(menu_item("ai-close", if view.stage.is_none() { "取消 · Esc" } else { "关闭 · Esc" }, accent,
+        .child(menu_item("ai-close", if view.stage.is_none() { tr("取消 · Esc") } else { tr("关闭 · Esc") }, accent,
             cx.listener(move |m, _, _, cx| {
                 if matches!(&m.overlay, Overlay::Assistant(v) if v.token == token) {
                     m.overlay = Overlay::None;
@@ -753,10 +754,10 @@ fn render_confirm_delete(model: &mut PanelModel, cx: &mut Context<PanelModel>) -
     let Overlay::ConfirmDelete { target, token, snapshot } = &model.overlay else { return div().into_any_element(); };
     let (target, token) = (*target, *token);
     let root = overlay_backdrop(cx).justify_center().p_4().gap_3()
-        .child(div().text_size(px(14.)).child(SharedString::from(format!("删除条目 #{}？", target.id))))
-        .child(menu_item("delete-cancel", "取消 · Esc", cx.theme().accent, cx.listener(|m, _, _, cx| { m.overlay = Overlay::None; cx.notify(); })));
+        .child(div().text_size(px(14.)).child(SharedString::from(format!("{} #{}", tr("确认删除这一条记录？"), target.id))))
+        .child(menu_item("delete-cancel", tr("取消 · Esc"), cx.theme().accent, cx.listener(|m, _, _, cx| { m.overlay = Overlay::None; cx.notify(); })));
     let Some(snapshot) = snapshot else {
-        return root.child(div().text_size(px(12.)).child("正在核对待删除条目…")).into_any_element();
+        return root.child(div().text_size(px(12.)).child(tr("正在核对待删除条目…"))).into_any_element();
     };
     let entry = &snapshot.entry;
     let preview: String = if snapshot.protected() { model.options.mask.preview(entry) }
@@ -764,8 +765,8 @@ fn render_confirm_delete(model: &mut PanelModel, cx: &mut Context<PanelModel>) -
     let summary = if preview.trim().is_empty() { type_name(&entry.content_type).to_string() } else { preview };
     let protected = entry.is_pinned || !entry.tags.is_empty();
     root.child(div().text_size(px(12.)).truncate().child(SharedString::from(summary)))
-        .child(div().text_size(px(12.)).child(if protected { "这条记录已置顶或带标签。确认后将删除记录及其托管附件，无法撤销。" } else { "确认后将删除记录及其托管附件，无法撤销。" }))
-        .child(menu_item("delete-confirm", "确认删除 · Enter", cx.theme().accent, cx.listener(move |m, _, _, cx| m.confirm_delete(target, token, cx))))
+        .child(div().text_size(px(12.)).child(if protected { tr("这条记录已置顶或带标签。确认后将删除记录及其托管附件，无法撤销。") } else { tr("确认后将删除记录及其托管附件，无法撤销。") }))
+        .child(menu_item("delete-confirm", tr("确认删除 · Enter"), cx.theme().accent, cx.listener(move |m, _, _, cx| m.confirm_delete(target, token, cx))))
         .into_any_element()
 }
 
@@ -777,32 +778,32 @@ fn render_tag_manager(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> A
     let accent = cx.theme().accent;
     let mut root = overlay_backdrop(cx).p_3().gap_2()
         .child(h_flex().items_center()
-            .child(div().id("tag-manager-title").flex_1().window_control_area(gpui::WindowControlArea::Drag).child("标签管理"))
-            .child(icon_button("tag-manager-close", "close", "返回 · Esc", accent, cx.listener(|m, _, _, cx| { m.overlay = Overlay::None; cx.notify(); }))));
+            .child(div().id("tag-manager-title").flex_1().window_control_area(gpui::WindowControlArea::Drag).child(tr("标签管理")))
+            .child(icon_button("tag-manager-close", "close", tr("返回 · Esc"), accent, cx.listener(|m, _, _, cx| { m.overlay = Overlay::None; cx.notify(); }))));
     if let Some(hint) = model.status_hint.as_ref().filter(|s| s.contains("失败")) { root = root.child(div().text_size(px(12.)).child(SharedString::from(hint.clone()))); }
-    if model.tag_loading() { return root.child(div().text_size(px(12.)).child("正在读取标签版本…")).into_any_element(); }
-    if model.tag_saving() { return root.child(div().text_size(px(12.)).child("正在保存标签…")).into_any_element(); }
+    if model.tag_loading() { return root.child(div().text_size(px(12.)).child(tr("正在读取标签版本…"))).into_any_element(); }
+    if model.tag_saving() { return root.child(div().text_size(px(12.)).child(tr("正在保存标签…"))).into_any_element(); }
     if let Some(name) = deleting {
-        return root.child(div().text_size(px(12.)).child(SharedString::from(format!("删除标签“{name}”也会删除带此标签的全部记录（含置顶记录）及托管附件，无法撤销。"))))
-            .child(menu_item("tag-delete-cancel", "取消删除", accent, cx.listener(|m, _, _, cx| { if let Overlay::TagManager { deleting, .. } = &mut m.overlay { *deleting = None; } cx.notify(); })))
-            .child(menu_item("tag-delete-confirm", "确认删除标签及记录 · Enter", accent, cx.listener(|m, _, w, cx| m.on_paste_selected(&crate::model::PasteSelected, w, cx))))
+        return root.child(div().text_size(px(12.)).child(SharedString::from(format!("“{name}”\n{}", tr("删除此标签也会永久删除全部关联记录（含置顶）及受管附件。")))))
+            .child(menu_item("tag-delete-cancel", tr("取消删除"), accent, cx.listener(|m, _, _, cx| { if let Overlay::TagManager { deleting, .. } = &mut m.overlay { *deleting = None; } cx.notify(); })))
+            .child(menu_item("tag-delete-confirm", tr("确认删除标签及记录 · Enter"), accent, cx.listener(|m, _, w, cx| m.on_paste_selected(&crate::model::PasteSelected, w, cx))))
             .into_any_element();
     }
     root = root.child(div().occlude().capture_any_mouse_down(cx.listener(|m, e: &gpui::MouseDownEvent, _, cx| { if e.button == gpui::MouseButton::Left { m.activate_for_input(cx); } }))
             .child(Input::new(&input).small()))
-        .child(menu_item("tag-save", if editing.is_some() { "保存重命名 · Enter" } else { "新建标签 · Enter" }, accent, cx.listener(|m, _, w, cx| m.on_paste_selected(&crate::model::PasteSelected, w, cx))));
+        .child(menu_item("tag-save", if editing.is_some() { tr("保存重命名 · Enter") } else { tr("新建标签 · Enter") }, accent, cx.listener(|m, _, w, cx| m.on_paste_selected(&crate::model::PasteSelected, w, cx))));
     let mut items = v_flex().id("all-tags-scroll").flex_1().min_h_0().overflow_y_scroll().gap_1();
     let mut tags: Vec<_> = model.tags_info.iter().collect();
     tags.sort_by(|a, b| a.0.cmp(b.0));
-    if tags.is_empty() { items = items.child(div().text_size(px(12.)).child("还没有标签，可先新建一个。")); }
+    if tags.is_empty() { items = items.child(div().text_size(px(12.)).child(tr("还没有标签，可先新建一个。"))); }
     for (index, (name, count)) in tags.into_iter().enumerate() {
         let filter = name.clone(); let rename = name.clone(); let delete = name.clone();
         let mut row = h_flex().id(SharedString::from(format!("manage-tag-{index}"))).items_center().gap_1()
             .child(keyboard_button(div().id("tag-filter").flex_1().min_w_0().truncate().cursor_pointer().border_1().border_color(accent.opacity(0.0)), accent,
                 cx.listener(move |m, _, _, cx| { m.overlay = Overlay::None; m.set_category(Category::Tag(filter.clone()), cx); }))
                 .text_color(tag_color(&model.tag_colors, name, accent)).child(SharedString::from(format!("{name}  {count}"))))
-            .child(card_button("tag-rename", "edit", "重命名标签", accent, cx.listener(move |m, _, _, cx| m.begin_global_tag_edit(rename.clone(), false, cx))))
-            .child(card_button("tag-delete", "trash", "删除标签及全部关联记录（需要确认）", accent, cx.listener(move |m, _, _, cx| m.begin_global_tag_edit(delete.clone(), true, cx))));
+            .child(card_button("tag-rename", "edit", tr("重命名标签"), accent, cx.listener(move |m, _, _, cx| m.begin_global_tag_edit(rename.clone(), false, cx))))
+            .child(card_button("tag-delete", "trash", tr("删除标签及全部关联记录（需要确认）"), accent, cx.listener(move |m, _, _, cx| m.begin_global_tag_edit(delete.clone(), true, cx))));
         for (hex, value) in [(0x60a5fa, "#60a5fa"), (0xf472b6, "#f472b6"), (0x34d399, "#34d399")] {
             let tag = name.clone();
             row = row.child(keyboard_button(div().id(SharedString::from(format!("color-{hex}"))).size(px(14.)).rounded_full().bg(rgb(hex)).border_1().border_color(accent.opacity(0.0)).cursor_pointer(), accent,
@@ -866,9 +867,9 @@ fn render_tag_editor_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel
     }
 
     let selected_summary = if selected.is_empty() {
-        "未选标签".to_string()
+        tr("未选标签").to_string()
     } else {
-        format!("已选: {}", tags.join("、"))
+        format!("{} · {}", tr("已选"), tags.join(", "))
     };
 
     overlay_backdrop(cx)
@@ -881,7 +882,7 @@ fn render_tag_editor_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel
                 .justify_between()
                 .border_b_1()
                 .border_color(theme.border)
-                .child(div().truncate().child(SharedString::from(format!("编辑标签 · 条目 #{entry_id} · {selected_summary}"))))
+                .child(div().truncate().child(SharedString::from(format!("{} · #{entry_id} · {selected_summary}", tr("编辑标签")))))
                 .child(
                     div()
                         .id("tags-close")
@@ -891,7 +892,7 @@ fn render_tag_editor_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel
                         .text_size(px(11.))
                         .hover(|s| s.bg(theme.accent.opacity(0.15)))
                         .on_mouse_down(gpui::MouseButton::Left, cx.listener(|m, _, _, cx| { m.overlay = Overlay::None; cx.notify(); }))
-                .child("返回 (Esc)"),
+                .child(tr("返回 (Esc)")),
                 ),
         )
         .child(
@@ -918,7 +919,7 @@ fn render_tag_editor_overlay(model: &mut PanelModel, cx: &mut Context<PanelModel
                     div()
                         .text_size(px(10.))
                         .text_color(theme.muted_foreground)
-                        .child("Enter 应用 · Esc 取消 · 点击标签切换"),
+                        .child(tr("Enter 应用 · Esc 取消 · 点击标签切换")),
                 ),
         )
         .into_any_element()
@@ -943,14 +944,14 @@ fn render_confirm_clear_overlay(_model: &mut PanelModel, cx: &mut Context<PanelM
                     div()
                         .text_size(px(14.))
                         .font_weight(gpui::FontWeight::SEMIBOLD)
-                        .child("清空记录"),
+                        .child(tr("清空记录")),
                 )
                 .child(
                     div()
                         .text_size(px(12.))
                         .text_color(theme.muted_foreground)
                         .line_height(relative(1.5))
-                        .child("确定要清空历史记录吗？已置顶和带标签的内容将会被保留。"),
+                        .child(tr("确定要清空历史记录吗？已置顶和带标签的内容将会被保留。")),
                 )
                 .child(
                     h_flex().gap_2().justify_end().child(
@@ -965,7 +966,7 @@ fn render_confirm_clear_overlay(_model: &mut PanelModel, cx: &mut Context<PanelM
                             .border_color(theme.border)
                             .hover(|s| s.bg(theme.secondary.opacity(0.5)))
                             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|m, _, _, cx| { m.overlay = Overlay::None; cx.notify(); }))
-                            .child("取消 (Esc)"),
+                            .child(tr("取消 (Esc)")),
                     ),
                 )
                 .child(
@@ -982,7 +983,7 @@ fn render_confirm_clear_overlay(_model: &mut PanelModel, cx: &mut Context<PanelM
                             .border_color(theme.accent.opacity(0.6))
                             .hover(|s| s.bg(theme.accent.opacity(0.15)))
                             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|m, _, w, cx| m.on_paste_selected(&crate::model::PasteSelected, w, cx)))
-                            .child("确认清空 (Enter)"),
+                            .child(tr("确认清空 (Enter)")),
                     ),
                 ),
         )
@@ -995,25 +996,25 @@ fn render_confirm_clear_overlay(_model: &mut PanelModel, cx: &mut Context<PanelM
 
 fn type_name(content_type: &str) -> &'static str {
     match content_type {
-        "text" => "文本",
-        "rich_text" => "富文本",
-        "image" => "图片",
-        "url" => "链接",
-        "code" => "代码",
-        "file" => "文件",
-        "video" => "视频",
-        _ => "未知",
+        "text" => tr("文本"),
+        "rich_text" => tr("富文本"),
+        "image" => tr("图片"),
+        "url" => tr("链接"),
+        "code" => tr("代码"),
+        "file" => tr("文件"),
+        "video" => tr("视频"),
+        _ => tr("未知"),
     }
 }
 
 pub(crate) fn type_badge(content_type: &str, panel_bg: Hsla) -> Div {
     let (label, color): (_, Hsla) = match content_type {
-        "text" | "code" => ("文本", rgb(0x60a5fa).into()),
-        "rich_text" => ("富文", rgb(0xf472b6).into()),
-        "image" => ("图片", rgb(0x34d399).into()),
-        "url" => ("链接", rgb(0xa78bfa).into()),
-        "file" => ("文件", rgb(0xfbbf24).into()),
-        "video" => ("视频", rgb(0xfb923c).into()),
+        "text" | "code" => (tr("文本"), rgb(0x60a5fa).into()),
+        "rich_text" => (tr("富文"), rgb(0xf472b6).into()),
+        "image" => (tr("图片"), rgb(0x34d399).into()),
+        "url" => (tr("链接"), rgb(0xa78bfa).into()),
+        "file" => (tr("文件"), rgb(0xfbbf24).into()),
+        "video" => (tr("视频"), rgb(0xfb923c).into()),
         _ => ("?", rgb(0x94a3b8).into()),
     };
     div()

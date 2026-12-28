@@ -428,6 +428,7 @@ impl DisclosurePolicy {
 }
 
 const PREFS: &[&str] = &[
+    "app.language",
     "app.theme", "app.color_mode", "app.compact_mode", "app.clipboard_item_font_size",
     "app.clipboard_tag_font_size", "app.surface_opacity", "app.theme_customization",
     "app.custom_background_opacity", "app.move_to_top_after_paste", "app.paste_method",
@@ -439,6 +440,10 @@ const PREFS: &[&str] = &[
 fn preference(key: &str, value: &str) -> AppResult<()> {
     if !PREFS.contains(&key) || value.len() > 1024 { return Err(invalid()); }
     match key {
+        "app.language" => match value {
+            "zh" | "tw" | "en" => Ok(()),
+            _ => Err(invalid()),
+        },
         "app.paste_method" => match value {
             "shift_insert" | "ctrl_v" | "game_mode" => Ok(()),
             _ => Err(invalid()),

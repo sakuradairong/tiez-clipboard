@@ -12,6 +12,7 @@ pub use instance::InstanceGuard;
 pub use instance::lock_data_dir as instance_data_lock;
 pub use native::Runtime;
 
+use crate::i18n::tr;
 use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
@@ -183,9 +184,9 @@ impl State {
         self.send(Command::Notify { title: title.into(), body: body.into() });
     }
 
-    pub fn apply_settings(&mut self, settings: &HashMap<String, String>) {
+    pub fn apply_settings(&mut self, settings: &HashMap<String, String>, language_changed: bool) {
         let prefs = Preferences::from_settings(settings);
-        if prefs != self.prefs {
+        if language_changed || prefs != self.prefs {
             self.prefs = prefs;
             self.send(Command::Preferences(self.prefs.clone()));
         }
@@ -569,9 +570,9 @@ pub fn render(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElemen
     let desktop = &model.desktop;
     let prefs = desktop.prefs.clone();
     let autostart_label = match desktop.autostart {
-        Some(true) => "开机启动：已开启",
-        Some(false) => "开机启动：已关闭",
-        None => "开机启动：不可用（见状态）",
+        Some(true) => tr("开机启动：已开启"),
+        Some(false) => tr("开机启动：已关闭"),
+        None => tr("开机启动：不可用（见状态）"),
     };
     let autostart_enabled = desktop.autostart == Some(true);
     let autostart_available = desktop.native.is_some() && desktop.autostart.is_some() && !desktop.autostart_pending;
@@ -583,80 +584,80 @@ pub fn render(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElemen
 
     let mut body = v_flex().id("desktop-settings-body").flex_1().min_h_0().overflow_y_scroll()
         .p_3().gap_2().text_size(px(12.))
-        .child(SharedString::from(format!("TieZ GPUI {} · Windows 桌面集成", env!("CARGO_PKG_VERSION"))))
+        .child(SharedString::from(format!("TieZ GPUI {} · {}", env!("CARGO_PKG_VERSION"), tr("Windows 桌面集成"))))
         .child(control("desktop-autostart", autostart_label, autostart_available,
             cx.listener(move |model, _, window, cx| dispatch(model, UiEvent::SetAutostart(!autostart_enabled), window, cx))))
-        .child(control("desktop-silent", if prefs.silent { "静默启动：已开启" } else { "静默启动：已关闭" }, !pending,
+        .child(control("desktop-silent", if prefs.silent { tr("静默启动：已开启") } else { tr("静默启动：已关闭") }, !pending,
             cx.listener(move |model, _, window, cx| dispatch(model, UiEvent::SavePreference { key: "app.silent_start", enabled: !prefs.silent }, window, cx))))
-        .child(control("desktop-notifications", if prefs.notifications { "系统通知：已开启" } else { "系统通知：已关闭" }, !pending,
+        .child(control("desktop-notifications", if prefs.notifications { tr("系统通知：已开启") } else { tr("系统通知：已关闭") }, !pending,
             cx.listener(move |model, _, window, cx| dispatch(model, UiEvent::SavePreference { key: "app.desktop_notifications", enabled: !prefs.notifications }, window, cx))))
-        .child(control("desktop-tray", if prefs.hide_tray { "托盘图标：已隐藏" } else { "托盘图标：显示" }, native_available && !pending,
+        .child(control("desktop-tray", if prefs.hide_tray { tr("托盘图标：已隐藏") } else { tr("托盘图标：显示") }, native_available && !pending,
             cx.listener(move |model, _, window, cx| dispatch(model, UiEvent::SavePreference { key: "app.hide_tray_icon", enabled: !prefs.hide_tray }, window, cx))))
-        .child(control("desktop-notify", "发送示例通知", native_available && prefs.notifications && !prefs.hide_tray,
+        .child(control("desktop-notify", tr("发送示例通知"), native_available && prefs.notifications && !prefs.hide_tray,
             cx.listener(|model, _, _, cx| {
-                model.desktop.notify("TieZ", "TieZ 已在后台驻留，可通过托盘或快捷键呼出。");
+                model.desktop.notify("TieZ", tr("TieZ 已在后台驻留，可通过托盘或快捷键呼出。"));
                 model.desktop.status = "已请求 Windows 显示通知；实际显示由系统通知策略决定".into();
                 cx.notify();
             })))
         .child(div().text_color(theme.muted_foreground).child(SharedString::from(desktop.updater.description())))
-        .child(control("desktop-update", if busy { "正在处理更新…" } else { "检查更新" }, !busy && desktop.staged.is_none(),
+        .child(control("desktop-update", if busy { tr("正在处理更新…") } else { tr("检查更新") }, !busy && desktop.staged.is_none(),
             cx.listener(|model, _, window, cx| dispatch(model, UiEvent::CheckUpdates, window, cx))))
         .when(desktop.checking, |body| body.child(control("desktop-cancel-check", "取消检查", true,
             cx.listener(|model, _, window, cx| dispatch(model, UiEvent::CancelDownload, window, cx)))))
-        .child(div().text_color(theme.muted_foreground).child(updater::policy_hint()))
+        .child(div().text_color(theme.muted_foreground).child(tr(updater::policy_hint())))
         .child(div().text_color(theme.accent).child(SharedString::from(status)))
         .when_some(desktop.progress, |body, (received, total)| body.child(
             div().w_full().h(px(5.)).flex_none().rounded_full().bg(theme.secondary)
                 .child(div().h_full().rounded_full().bg(theme.accent)
                     .w(gpui::relative((received as f32 / total.max(1) as f32).min(1.))))))
-        .child(div().text_color(theme.muted_foreground).child("关闭面板会继续后台驻留。静默启动和开机启动均不主动弹出面板。"))
-        .child(div().text_color(theme.muted_foreground).child("系统通知不包含剪贴板内容；隐藏托盘时暂停通知。"));
+        .child(div().text_color(theme.muted_foreground).child(tr("关闭面板会继续后台驻留。静默启动和开机启动均不主动弹出面板。")))
+        .child(div().text_color(theme.muted_foreground).child(tr("系统通知不包含剪贴板内容；隐藏托盘时暂停通知。")));
     if let Some(update) = available {
         let releases_url = update.releases_url.clone();
         let origin = updater::https_url(&releases_url).map(|url| url.origin().ascii_serialization()).unwrap_or_default();
         body = body.child(div().id("desktop-version-notes").flex_none().max_h(px(140.)).overflow_y_scroll()
             .text_color(theme.muted_foreground).child(SharedString::from(format!(
-            "更新源报告版本 {} · 说明未经签名\n{}", update.version, update.notes))))
-            .child(div().child(SharedString::from(format!("发布页 {origin}"))))
-            .child(control("desktop-download", "在浏览器查看发布页", native_available && !busy, cx.listener(move |model, _, _, cx| {
+            "{} {} · {}\n{}", tr("更新源报告版本"), update.version, tr("说明未经签名"), update.notes))))
+            .child(div().child(SharedString::from(format!("{} {origin}", tr("发布页")))))
+            .child(control("desktop-download", tr("在浏览器查看发布页"), native_available && !busy, cx.listener(move |model, _, _, cx| {
                 model.desktop.send(Command::OpenUrl(releases_url.clone()));
                 cx.notify();
             })));
         if let Some(reason) = update.install_blocked {
             body = body.child(div().text_color(theme.muted_foreground).child(SharedString::from(reason)));
         } else if model.desktop.downloading {
-            body = body.child(control("desktop-cancel-download", "取消下载", true,
+            body = body.child(control("desktop-cancel-download", tr("取消下载"), true,
                 cx.listener(|model, _, window, cx| dispatch(model, UiEvent::CancelDownload, window, cx))));
         } else if model.desktop.staged.is_none() {
-            body = body.child(control("desktop-fetch-update", "下载并校验 GPUI 更新", true,
+            body = body.child(control("desktop-fetch-update", tr("下载并校验 GPUI 更新"), true,
                 cx.listener(|model, _, window, cx| dispatch(model, UiEvent::DownloadUpdate, window, cx))));
         } else if !model.desktop.confirm_install {
-            body = body.child(control("desktop-install-update", "安装并重启…", true,
+            body = body.child(control("desktop-install-update", tr("安装并重启…"), true,
                 cx.listener(|model, _, window, cx| dispatch(model, UiEvent::RequestInstall, window, cx))))
-                .child(control("desktop-discard-update", "放弃更新并清理暂存包", true,
+                .child(control("desktop-discard-update", tr("放弃更新并清理暂存包"), true,
                     cx.listener(|model, _, window, cx| dispatch(model, UiEvent::DiscardUpdate, window, cx))));
         } else {
-            body = body.child("安装将关闭当前 TieZ GPUI，完成后由 GPUI 安装器重启。是否继续？")
-                .child(control("desktop-confirm-install", "确认安装并重启", true,
+            body = body.child(tr("安装将关闭当前 TieZ GPUI，完成后由 GPUI 安装器重启。是否继续？"))
+                .child(control("desktop-confirm-install", tr("确认安装并重启"), true,
                     cx.listener(|model, _, window, cx| dispatch(model, UiEvent::ConfirmInstall, window, cx))))
-                .child(control("desktop-cancel-install", "暂不安装", true,
+                .child(control("desktop-cancel-install", tr("暂不安装"), true,
                     cx.listener(|model, _, window, cx| dispatch(model, UiEvent::CancelInstall, window, cx))));
         }
     }
     body = body
-        .child(control("desktop-quit", "退出 贴汁", !model.desktop.quitting,
+        .child(control("desktop-quit", tr("退出 贴汁"), !model.desktop.quitting,
             cx.listener(|model, _, window, cx| dispatch(model, UiEvent::Quit, window, cx))));
 
     v_flex().absolute().inset_0().occlude().bg(theme.background).text_color(theme.foreground)
         .rounded(px(10.)).child(h_flex().w_full().h(px(38.)).px_3().gap_1().items_center()
-            .child(crate::ui::icon_button("desktop-back", "back", "返回", theme.muted_foreground, cx.listener(|model, _, _, cx| {
+            .child(crate::ui::icon_button("desktop-back", "back", tr("返回"), theme.muted_foreground, cx.listener(|model, _, _, cx| {
                 model.desktop.dismiss_confirmation();
                 model.desktop.open = false; cx.notify();
             })))
             .child(div().id("desktop-drag-title").flex_1().min_w_0()
-                .window_control_area(gpui::WindowControlArea::Drag).text_size(px(14.)).child("桌面与更新"))
-            .child(crate::ui::icon_button("desktop-pin", "pin", "钉住窗口", theme.muted_foreground, cx.listener(|m, _, w, cx| m.on_toggle_pin_mode(&crate::model::TogglePinModeAct, w, cx))))
-            .child(crate::ui::icon_button("desktop-hide", "close", "隐藏面板", theme.muted_foreground, cx.listener(|m, _, _, cx| m.hide_panel(cx)))))
+                .window_control_area(gpui::WindowControlArea::Drag).text_size(px(14.)).child(tr("桌面与更新")))
+            .child(crate::ui::icon_button("desktop-pin", "pin", tr("钉住窗口"), theme.muted_foreground, cx.listener(|m, _, w, cx| m.on_toggle_pin_mode(&crate::model::TogglePinModeAct, w, cx))))
+            .child(crate::ui::icon_button("desktop-hide", "close", tr("隐藏面板"), theme.muted_foreground, cx.listener(|m, _, _, cx| m.hide_panel(cx)))))
         .child(body).into_any_element()
 }
 

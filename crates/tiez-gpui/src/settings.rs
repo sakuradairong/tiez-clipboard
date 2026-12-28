@@ -12,6 +12,7 @@ mod cleanup;
 mod assistant;
 mod mqtt;
 pub(crate) use forms::Command;
+use crate::i18n::tr;
 use forms::note;
 use std::collections::HashMap;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
@@ -201,7 +202,8 @@ enum Section { General, Clipboard, Appearance, Mqtt, Ai, DefaultApps, Data, Adva
 
 /// Defaults are taken from database::seed_defaults. Only settings actively
 /// owned by this host are reset; connection details and user assets survive.
-pub const INITIAL_PREFERENCES: [(&str, &str); 10] = [
+pub const INITIAL_PREFERENCES: [(&str, &str); 11] = [
+    (crate::i18n::KEY, "zh"),
     ("app.persistent", "false"), ("app.deduplicate", "true"),
     ("app.delete_after_paste", "false"), ("app.move_to_top_after_paste", "true"),
     ("app.capture_files", "false"), ("app.capture_rich_text", "false"),
@@ -260,11 +262,11 @@ impl SettingsModel {
     ) -> Self {
 
         let accent_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("强调色，例如 #7b9bd1")
+            InputState::new(window, cx).placeholder(tr("强调色，例如 #7b9bd1"))
         });
         let preset_input =
-            cx.new(|cx| InputState::new(window, cx).placeholder("输入预设名称"));
-        let backup_input = cx.new(|cx| InputState::new(window, cx).placeholder("备份文件完整路径（.tiez-backup）"));
+            cx.new(|cx| InputState::new(window, cx).placeholder(tr("输入预设名称")));
+        let backup_input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("备份文件完整路径（.tiez-backup）")));
         let this = Self {
             material_status: config.material_status,
             desktop_ui: config.desktop_ui,
@@ -290,6 +292,17 @@ impl SettingsModel {
     /// Current raw value of a settings key ("" when absent).
     pub fn val(&self, key: &str) -> String {
         self.vals.get(key).cloned().unwrap_or_default()
+    }
+
+    pub(crate) fn refresh_language(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        for (input, hint) in [
+            (&self.accent_input, "强调色，例如 #7b9bd1"),
+            (&self.preset_input, "输入预设名称"),
+            (&self.backup_input, "备份文件完整路径（.tiez-backup）"),
+        ] {
+            input.update(cx, |field, cx| field.set_placeholder(tr(hint), window, cx));
+        }
+        cx.notify();
     }
 
     fn val_bool(&self, key: &str) -> bool {
@@ -374,7 +387,7 @@ impl SettingsModel {
                 self.accent_input.update(cx, |input, cx| {
                     input.set_value("", window, cx);
                 });
-                self.hint = Some("强调色已保存".into());
+                self.hint = Some(tr("强调色已保存").into());
             }
             None => self.hint = Some("强调色格式无效，应为 #rrggbb".into()),
         }
@@ -386,7 +399,7 @@ impl SettingsModel {
         let mut cust = self.customization();
         cust.accent_hex = None;
         self.save_customization(cust, cx);
-        self.hint = Some("强调色已恢复主题默认".into());
+        self.hint = Some(tr("强调色已恢复主题默认").into());
         cx.notify();
     }
 
@@ -402,14 +415,14 @@ impl SettingsModel {
     /// Remove the whole customization override.
     pub fn clear_customization(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
         self.save_customization(theme::Customization::default(), cx);
-        self.hint = Some("自定义强调色与圆角已清除".into());
+        self.hint = Some(tr("自定义强调色与圆角已清除").into());
         cx.notify();
     }
 
     /// Clear the custom background path (the image file is never deleted).
     pub fn clear_background(&mut self, _w: &mut Window, cx: &mut Context<Self>) {
         self.set_key("app.custom_background", String::new(), cx);
-        self.hint = Some("自定义背景已停用".into());
+        self.hint = Some(tr("自定义背景已停用").into());
         cx.notify();
     }
 
@@ -446,7 +459,7 @@ impl SettingsModel {
             serde_json::Value::Array(rest).to_string(),
         );
         self.save_appearance(settings, cx);
-        self.hint = Some("预设已删除".into());
+        self.hint = Some(tr("预设已删除").into());
         cx.notify();
     }
 
@@ -455,7 +468,7 @@ impl SettingsModel {
     pub fn save_current_preset(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = self.preset_input.read(cx).value().trim().to_string();
         if name.is_empty() {
-            self.hint = Some("请输入预设名称".into());
+            self.hint = Some(tr("请输入预设名称").into());
             cx.notify();
             return;
         }
@@ -466,7 +479,7 @@ impl SettingsModel {
             Some(id) => id,
             None => {
                 if presets.len() >= 20 {
-                    self.hint = Some("最多保存 20 个预设".into());
+                    self.hint = Some(tr("最多保存 20 个预设").into());
                     cx.notify();
                     return;
                 }
@@ -551,7 +564,7 @@ impl SettingsModel {
             }
             OpReply::PreferencesReset { error } => {
                 self.reset_pending = false;
-                self.hint = Some(match error { Some(e) => format!("部分设置可能已恢复，未全部完成：{e}"), None => "已恢复本机常规、剪贴板与界面初始设置。历史、凭据、连接配置及外观预设均保留。".into() });
+                self.hint = Some(match error { Some(e) => format!("部分设置可能已恢复，未全部完成：{e}"), None => tr("已恢复本机常规、剪贴板与界面初始设置。历史、凭据、连接配置及外观预设均保留。").into() });
                 let _ = self.ops_tx.send(OpRequest::GetSettings);
                 cx.notify();
             }
@@ -561,7 +574,7 @@ impl SettingsModel {
                     Ok(info) => match action {
                         BackupAction::Inspect => { self.restore_candidate = Some(info.clone()); self.hint = None; }
                         BackupAction::Create => self.hint = Some(format!("备份已保存：{}（{} 条记录）", info.path, info.entry_count)),
-                        BackupAction::Restore(_) => { self.restore_candidate = None; self.hint = Some("已安排恢复。请从托盘正常退出，下次打开当前数据目录时会替换其中的数据并保留回滚副本。".into()); }
+                        BackupAction::Restore(_) => { self.restore_candidate = None; self.hint = Some(tr("已安排恢复。请从托盘正常退出，下次打开当前数据目录时会替换其中的数据并保留回滚副本。").into()); }
                     },
                     Err(e) => { self.restore_candidate = None; self.hint = Some(format!("备份操作失败：{e}")); }
                 }
@@ -592,7 +605,7 @@ impl SettingsModel {
     }
 
     pub fn title(&self) -> &'static str {
-        match self.section { None => "设置", Some(Section::Appearance) => "界面设置", Some(Section::General) => "常规设置", Some(Section::Clipboard) => "剪贴板设置", Some(Section::About) => "关于与快捷键", Some(Section::Mqtt) => "验证码同步（MQTT）", Some(Section::Ai) => "AI 助手设置", Some(Section::DefaultApps) => "默认打开程序", Some(Section::Data) => "数据管理", Some(Section::Advanced) => "高级设置" }
+        match self.section { None => tr("设置"), Some(Section::Appearance) => tr("界面设置"), Some(Section::General) => tr("常规设置"), Some(Section::Clipboard) => tr("剪贴板设置"), Some(Section::About) => tr("关于与快捷键"), Some(Section::Mqtt) => tr("验证码同步（MQTT）"), Some(Section::Ai) => tr("AI 助手设置"), Some(Section::DefaultApps) => tr("默认打开程序"), Some(Section::Data) => tr("数据管理"), Some(Section::Advanced) => tr("高级设置") }
     }
 
     pub fn go_back(&mut self, cx: &mut Context<Self>) -> bool {
@@ -641,59 +654,60 @@ impl Render for SettingsModel {
 
         if self.section.is_none() {
             if self.confirm_reset {
-                return root.child(section_title("恢复初始设置？"))
-                    .child(div().text_size(px(12.)).child("恢复本机常规、剪贴板采集与界面偏好。不会删除历史、标签、收藏、外观预设、连接配置或任何凭据；不会修改开机启动等系统设置。"))
-                    .child(nav_card("reset-cancel", "取消", "", cx.listener(|m, _, _, cx| { m.confirm_reset = false; cx.notify(); }), cx))
-                    .child(nav_card("reset-confirm", "确认恢复", "", cx.listener(|m, _, _, cx| {
+                return root.child(section_title(tr("恢复初始设置？")))
+                    .child(div().text_size(px(12.)).child(tr("恢复本机常规、剪贴板采集与界面偏好。不会删除历史、标签、收藏、外观预设、连接配置或任何凭据；不会修改开机启动等系统设置。")))
+                    .child(nav_card("reset-cancel", tr("取消"), "", cx.listener(|m, _, _, cx| { m.confirm_reset = false; cx.notify(); }), cx))
+                    .child(nav_card("reset-confirm", tr("确认恢复"), "", cx.listener(|m, _, _, cx| {
                         if m.reset_pending || !m.writes_enabled.load(Ordering::SeqCst) { return; }
                         m.confirm_reset = false;
                         m.reset_pending = m.ops_tx.send(OpRequest::ResetPreferences).is_ok();
-                        m.hint = Some(if m.reset_pending { "正在恢复设置…".into() } else { "恢复失败：设置工作线程已停止".into() });
+                        m.hint = Some(if m.reset_pending { tr("正在恢复设置…").into() } else { "恢复失败：设置工作线程已停止".into() });
                         cx.notify();
                     }), cx));
             }
             for (id, title, detail, section) in [
-                ("nav-general", "常规设置", "快捷键、桌面与更新", Section::General),
-                ("nav-clipboard", "剪贴板设置", "", Section::Clipboard),
-                ("nav-appearance", "界面设置", "", Section::Appearance),
-                ("nav-mqtt", "验证码同步（MQTT）", "", Section::Mqtt),
+                ("nav-general", tr("常规设置"), tr("快捷键、桌面与更新"), Section::General),
+                ("nav-clipboard", tr("剪贴板设置"), "", Section::Clipboard),
+                ("nav-appearance", tr("界面设置"), "", Section::Appearance),
+                ("nav-mqtt", tr("验证码同步（MQTT）"), "", Section::Mqtt),
             ] {
                 root = root.child(nav_card(id, title, detail, cx.listener(move |m, _, _, cx| { m.section = Some(section); cx.notify(); }), cx));
             }
-            root = root.child(self.lane_card("nav-cloud", "云端同步  Beta", crate::extensions::Lane::Cloud, cx))
-                .child(nav_card("nav-ai", "AI 助手设置", "", cx.listener(|m, _, _, cx| { m.section = Some(Section::Ai); m.hint = None; cx.notify(); }), cx))
-                .child(self.lane_card("nav-transfer", "局域网文件传输", crate::extensions::Lane::Transfer, cx));
+            root = root.child(self.lane_card("nav-cloud", tr("云端同步  Beta"), crate::extensions::Lane::Cloud, cx))
+                .child(nav_card("nav-ai", tr("AI 助手设置"), "", cx.listener(|m, _, _, cx| { m.section = Some(Section::Ai); m.hint = None; cx.notify(); }), cx))
+                .child(self.lane_card("nav-transfer", tr("局域网文件传输"), crate::extensions::Lane::Transfer, cx));
             for (id, title, detail, section) in [
-                ("nav-apps", "默认打开程序", "", Section::DefaultApps),
-                ("nav-data", "数据管理", "", Section::Data),
-                ("nav-advanced", "高级设置", "应用策略、隐私规则、正则清洗与预览", Section::Advanced),
+                ("nav-apps", tr("默认打开程序"), "", Section::DefaultApps),
+                ("nav-data", tr("数据管理"), "", Section::Data),
+                ("nav-advanced", tr("高级设置"), tr("应用策略、隐私规则、正则清洗与预览"), Section::Advanced),
             ] {
                 root = root.child(nav_card(id, title, detail, cx.listener(move |m, _, _, cx| { m.section = Some(section); m.hint = None; cx.notify(); }), cx));
             }
             root = root.child(h_flex().justify_center().gap_3().pt_3()
-                .child(footer_button("nav-feedback", "feedback", "问题反馈", cx.listener(|m, _, _, _| { let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenFeedback)); }), cx))
-                .child(footer_button("nav-reset", "reset", "恢复初始设置", cx.listener(|m, _, _, cx| { if !m.reset_pending { m.confirm_reset = true; cx.notify(); } }), cx)))
+                .child(footer_button("nav-feedback", "feedback", tr("问题反馈"), cx.listener(|m, _, _, _| { let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenFeedback)); }), cx))
+                .child(footer_button("nav-reset", "reset", tr("恢复初始设置"), cx.listener(|m, _, _, cx| { if !m.reset_pending { m.confirm_reset = true; cx.notify(); } }), cx)))
                 .child(div().pt_3().text_center().text_size(px(11.)).text_color(cx.theme().muted_foreground)
                     .child(SharedString::from(format!("TieZ v{}", env!("CARGO_PKG_VERSION")))))
-                .child(nav_card("nav-about", "关于与快捷键", "", cx.listener(|m, _, _, cx| { m.section = Some(Section::About); cx.notify(); }), cx));
+                .child(nav_card("nav-about", tr("关于与快捷键"), "", cx.listener(|m, _, _, cx| { m.section = Some(Section::About); cx.notify(); }), cx));
             if let Some(hint) = &self.hint { root = root.child(div().text_size(px(11.)).child(SharedString::from(hint.clone()))); }
             return root;
         }
-        if self.vals.is_empty() { return root.child(note("正在读取设置…", cx)); }
+        if self.vals.is_empty() { return root.child(note(tr("正在读取设置…"), cx)); }
         if self.form.cleanup.is_some() { return root.child(self.render_cleanup(window, cx)); }
         if self.section == Some(Section::Appearance) {
         root = root
-            .child(section_title("外观"))
+            .child(section_title(tr("外观")))
             .child(self.render_theme_picker(cx))
-            .child(note("在「数据管理 → 本地 JSON 交换」可导入或导出主题配置。", cx))
+            .child(note(tr("在「数据管理 → 本地 JSON 交换」可导入或导出主题配置。"), cx))
             .child(self.render_color_mode_picker(cx))
-            .child(self.render_toggle_row("app.show_source_app_icon", "在卡片显示来源应用图标", self.val_bool("app.show_source_app_icon"), cx))
-            .child(self.render_toggle_row("app.show_app_border", "显示面板边框", self.val_bool("app.show_app_border"), cx))
-            .child(self.render_toggle_row("app.compact_mode", "悬停显示内容预览", compact, cx));
+            .child(self.language_picker(cx))
+            .child(self.render_toggle_row("app.show_source_app_icon", tr("在卡片显示来源应用图标"), self.val_bool("app.show_source_app_icon"), cx))
+            .child(self.render_toggle_row("app.show_app_border", tr("显示面板边框"), self.val_bool("app.show_app_border"), cx))
+            .child(self.render_toggle_row("app.compact_mode", tr("悬停显示内容预览"), compact, cx));
 
         let material = crate::win32::material::KEY;
         if surface_supported || self.val_bool(material) {
-            root = root.child(self.render_toggle_row(material, "使用 Windows 11 原生材质", self.val_bool(material), cx))
+            root = root.child(self.render_toggle_row(material, tr("使用 Windows 11 原生材质"), self.val_bool(material), cx))
                 .child(note(self.material_status, cx));
         }
         // The opacity setting controls tint strength above the DWM layer.
@@ -701,9 +715,9 @@ impl Render for SettingsModel {
             if key == "app.surface_opacity" && !surface_supported {
                 continue;
             }
-            root = root.child(self.render_stepper(key, if key == "app.surface_opacity" { "材质遮罩强度" } else { label }, step, cx));
+            root = root.child(self.render_stepper(key, if key == "app.surface_opacity" { tr("材质遮罩强度") } else { label }, step, cx));
             if key == "app.surface_opacity" {
-                root = root.child(note("仅在原生材质生效时使用。数值越高，底色越实。最低仍保留文字对比度。", cx));
+                root = root.child(note(tr("仅在原生材质生效时使用。数值越高，底色越实。最低仍保留文字对比度。"), cx));
             }
         }
         if !surface_supported {
@@ -711,7 +725,7 @@ impl Render for SettingsModel {
                 div()
                     .text_size(px(10.5))
                     .text_color(cx.theme().muted_foreground)
-                    .child("当前主题使用实色背景。"),
+                    .child(tr("当前主题使用实色背景。")),
             );
         }
 
@@ -721,7 +735,7 @@ impl Render for SettingsModel {
                     .text_size(px(10.5))
                     .text_color(cx.theme().muted_foreground)
                     .child(SharedString::from(format!(
-                        "旧版主题 {theme_id} 暂以默认配色显示，已保留原选择。"
+                        "{} {theme_id} · {}", tr("旧版主题"), tr("暂以默认配色显示，已保留原选择。")
                     ))),
             );
         }
@@ -729,11 +743,11 @@ impl Render for SettingsModel {
         let background_supported = theme::supports_custom_background(&theme_id);
         if background_supported {
             root = root
-                .child(section_title("自定义背景"))
+                .child(section_title(tr("自定义背景")))
                 .child(self.render_background_row(cx))
                 .child(self.render_counter_row(
                     "bg-opacity",
-                    "背景不透明度",
+                    tr("背景不透明度"),
                     self.val_i32("app.custom_background_opacity", 45),
                     "%",
                     cx.listener(|this, _ev, _w, cx| this.step_background_opacity(-10, cx)),
@@ -743,11 +757,11 @@ impl Render for SettingsModel {
         }
 
         root = root
-            .child(section_title("自定义强调色与圆角"))
+            .child(section_title(tr("自定义强调色与圆角")))
             .child(self.render_accent_row(cx))
             .child(self.render_counter_row(
                 "radius",
-                    "自定义圆角",
+                    tr("自定义圆角"),
                     self.customization().corner_radius.unwrap_or(10.0) as i32,
                     "px",
                     cx.listener(|this, _ev, _w, cx| this.step_radius(-2, cx)),
@@ -756,7 +770,7 @@ impl Render for SettingsModel {
             ));
 
         root = root
-            .child(section_title("外观预设"))
+            .child(section_title(tr("外观预设")))
             .child(self.render_presets(cx));
 
         }
@@ -780,12 +794,12 @@ impl Render for SettingsModel {
             );
         }
         if self.section == Some(Section::General) {
-            root = root.child(self.panel_options(cx)).child(self.hotkeys(window, cx)).child(nav_card("settings-desktop", "桌面与更新", "", cx.listener(|m, _, _, _| {
+            root = root.child(self.panel_options(cx)).child(self.hotkeys(window, cx)).child(nav_card("settings-desktop", tr("桌面与更新"), "", cx.listener(|m, _, _, _| {
                 let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenDesktopSettings));
             }), cx));
         }
         if self.section == Some(Section::Clipboard) {
-            root = root.child(note("在界面设置开启悬停预览后，富文本可显示原生表格、标题和列表。不会加载网页或链接图片。", cx))
+            root = root.child(note(tr("在界面设置开启悬停预览后，富文本可显示原生表格、标题和列表。不会加载网页或链接图片。"), cx))
                 .child(self.clipboard_options(window, cx));
         }
         if self.section == Some(Section::Mqtt) {
@@ -793,30 +807,30 @@ impl Render for SettingsModel {
         }
         if self.section == Some(Section::Ai) {
             root = root.child(self.ai_settings(window, cx))
-                .child(self.lane_card("ai-ocr", "图片文字识别", crate::extensions::Lane::Ocr, cx));
+                .child(self.lane_card("ai-ocr", tr("图片文字识别"), crate::extensions::Lane::Ocr, cx));
         }
         if self.section == Some(Section::DefaultApps) {
-            root = root.child(section_title("打开时询问使用哪个程序"))
-                .child(note("关闭时跟随系统默认程序。开启后由 Windows 在每次打开时让你选择。右键也可为本次打开单独选择。", cx));
+            root = root.child(section_title(tr("打开时询问使用哪个程序")))
+                .child(note(tr("关闭时跟随系统默认程序。开启后由 Windows 在每次打开时让你选择。右键也可为本次打开单独选择。"), cx));
             for (_, key, label) in crate::panel_options::ASK_APPS {
                 root = root.child(self.render_toggle_row(key, label, self.val_bool(key), cx));
             }
-            root = root.child(note("链接、文件夹使用系统默认程序。旧版自定义程序路径保留，暂不调用。文件可右键定位。临时副本的编辑不会写回历史，请用“编辑正文”保存修改。", cx));
+            root = root.child(note(tr("链接、文件夹使用系统默认程序。旧版自定义程序路径保留，暂不调用。文件可右键定位。临时副本的编辑不会写回历史，请用“编辑正文”保存修改。"), cx));
         }
         if self.section == Some(Section::Data) {
-            root = root.child(section_title("数据位置"))
+            root = root.child(section_title(tr("数据位置")))
                 .child(div().text_size(px(11.)).child(SharedString::from(self.data_dir.replace('\\', "\\\u{200b}"))))
-                .child(nav_card("search-cache-status", "查看本地全文索引状态", "仅查看本次运行的进度和计数。短词和大量匹配会直接查询数据库。",
+                .child(nav_card("search-cache-status", tr("查看本地全文索引状态"), tr("仅查看本次运行的进度和计数。短词和大量匹配会直接查询数据库。"),
                     cx.listener(|m, _, _, cx| m.submit(Command::SearchStatus, cx)), cx))
-                .child(nav_card("open-data", "打开数据文件夹", "", cx.listener(|m, _, _, cx| {
+                .child(nav_card("open-data", tr("打开数据文件夹"), "", cx.listener(|m, _, _, cx| {
                     m.submit(Command::OpenFolder { exchange: false }, cx);
                 }), cx))
-                .child(nav_card("open-exchange", "打开 JSON 交换文件夹", "", cx.listener(|m, _, _, cx| {
+                .child(nav_card("open-exchange", tr("打开 JSON 交换文件夹"), "", cx.listener(|m, _, _, cx| {
                     m.submit(Command::OpenFolder { exchange: true }, cx);
                 }), cx))
                 .child(self.choose_location(window, cx))
-                .child(section_title("备份与恢复"))
-                .child(div().text_size(px(12.)).child("填写完整备份文件路径。创建备份使用新文件名；恢复会在下次启动替换当前数据，先保留自己的备份。备份可能包含私人记录，请妥善保存。"))
+                .child(section_title(tr("备份与恢复")))
+                .child(div().text_size(px(12.)).child(tr("填写完整备份文件路径。创建备份使用新文件名；恢复会在下次启动替换当前数据，先保留自己的备份。备份可能包含私人记录，请妥善保存。")))
                 .child(div().block_mouse_except_scroll().capture_any_mouse_down(cx.listener(|_, e: &gpui::MouseDownEvent, window, _| {
                     #[cfg(windows)]
                     if e.button == gpui::MouseButton::Left {
@@ -824,41 +838,41 @@ impl Render for SettingsModel {
                     }
                 })).child(Input::new(&self.backup_input).small()));
             if self.backup_pending {
-                root = root.child(div().text_size(px(12.)).child("正在处理备份，请稍候…"));
+                root = root.child(div().text_size(px(12.)).child(tr("正在处理备份，请稍候…")));
             } else if let Some(info) = self.restore_candidate.clone() {
-                root = root.child(div().text_size(px(12.)).child(SharedString::from(format!("待恢复：{}\n{} 条记录，{} 个文件，{} 字节。此操作替换下次启动时的当前数据，不能与恢复初始设置混淆。", info.path, info.entry_count, info.file_count, info.total_bytes))))
-                    .child(nav_card("restore-cancel", "取消恢复", "", cx.listener(|m, _, _, cx| { m.restore_candidate = None; cx.notify(); }), cx))
-                    .child(nav_card("restore-confirm", "确认安排恢复", "", cx.listener(|m, _, _, cx| {
+                root = root.child(div().text_size(px(12.)).child(SharedString::from(format!("{} · {}\n{} {} · {} {} · {} {}\n{}", tr("待恢复"), info.path, info.entry_count, tr("条记录"), info.file_count, tr("个文件"), info.total_bytes, tr("字节"), tr("此操作将在下次启动替换当前数据。")))))
+                    .child(nav_card("restore-cancel", tr("取消恢复"), "", cx.listener(|m, _, _, cx| { m.restore_candidate = None; cx.notify(); }), cx))
+                    .child(nav_card("restore-confirm", tr("确认安排恢复"), "", cx.listener(|m, _, _, cx| {
                         if let Some(info) = m.restore_candidate.take() { m.post_backup(info.path.clone(), BackupAction::Restore(info), cx); }
                     }), cx));
             } else {
-                root = root.child(nav_card("backup-create", "创建备份", "", cx.listener(|m, _, _, cx| {
+                root = root.child(nav_card("backup-create", tr("创建备份"), "", cx.listener(|m, _, _, cx| {
                     let path = m.backup_input.read(cx).value().trim().to_string(); m.post_backup(path, BackupAction::Create, cx);
                 }), cx))
-                .child(nav_card("backup-inspect", "读取备份信息并准备恢复", "", cx.listener(|m, _, _, cx| {
+                .child(nav_card("backup-inspect", tr("读取备份信息并准备恢复"), "", cx.listener(|m, _, _, cx| {
                     let path = m.backup_input.read(cx).value().trim().to_string(); m.post_backup(path, BackupAction::Inspect, cx);
                 }), cx));
             }
             root = root.child(self.exchange(window, cx));
         }
         if self.section == Some(Section::Advanced) {
-            root = root.child(section_title("高级设置"))
-                .child(self.render_toggle_row("app.privacy_protection", "采集时保护敏感内容，超出检查范围的文本仅保留在本次会话", self.val_bool("app.privacy_protection"), cx))
+            root = root.child(section_title(tr("高级设置")))
+                .child(self.render_toggle_row("app.privacy_protection", tr("采集时保护敏感内容，超出检查范围的文本仅保留在本次会话"), self.val_bool("app.privacy_protection"), cx))
                 .child(self.advanced(window, cx))
-                .child(self.render_toggle_row("app.emoji_panel_enabled", "启用表情与收藏", self.val_bool("app.emoji_panel_enabled"), cx))
-                .when(self.val_bool("app.emoji_panel_enabled"), |root| root.child(self.lane_card("advanced-emoji", "表情与收藏", crate::extensions::Lane::Emoji, cx)))
-                .child(nav_card("advanced-desktop", "桌面与更新", "", cx.listener(|m, _, _, _| { let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenDesktopSettings)); }), cx))
-                .child(nav_card("advanced-about", "关于与快捷键", "", cx.listener(|m, _, _, cx| { m.section = Some(Section::About); cx.notify(); }), cx));
+                .child(self.render_toggle_row("app.emoji_panel_enabled", tr("启用表情与收藏"), self.val_bool("app.emoji_panel_enabled"), cx))
+                .when(self.val_bool("app.emoji_panel_enabled"), |root| root.child(self.lane_card("advanced-emoji", tr("表情与收藏"), crate::extensions::Lane::Emoji, cx)))
+                .child(nav_card("advanced-desktop", tr("桌面与更新"), "", cx.listener(|m, _, _, _| { let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenDesktopSettings)); }), cx))
+                .child(nav_card("advanced-about", tr("关于与快捷键"), "", cx.listener(|m, _, _, cx| { m.section = Some(Section::About); cx.notify(); }), cx));
         }
         if self.section == Some(Section::About) {
-            root = root.child(section_title("关于 TieZ"))
+            root = root.child(section_title(tr("关于 TieZ")))
                 .child(self.update_settings(window, cx))
                 .child(div().text_size(px(13.)).child(SharedString::from(format!("TieZ GPUI v{}", env!("CARGO_PKG_VERSION")))))
                 .child(div().text_size(px(12.)).line_height(relative(1.7)).child(SharedString::from(format!(
-                    "呼出面板：{}\n↑ ↓ 选择 · Enter 粘贴\nShift+Enter 纯文本粘贴\nAlt+P 置顶 · Alt+G 标签\nAlt+D 使用默认程序打开 · Alt+X 删除\nAlt+↑ ↓ 调整置顶顺序\nAlt+S 设置 · Esc 返回\nCtrl+Shift+Del 清空历史", self.hotkey_label))))
-                .child(section_title("数据位置"))
+                    "{}  {}\n↑ ↓ {} · Enter {}\nShift+Enter {}\nAlt+P {} · Alt+G {}\nAlt+D {} · Alt+X {}\nAlt+↑ ↓ {}\nAlt+S {} · Esc {}\nCtrl+Shift+Del {}", tr("呼出面板"), self.hotkey_label, tr("选择"), tr("粘贴"), tr("纯文本粘贴"), tr("置顶"), tr("标签"), tr("使用默认程序打开"), tr("删除"), tr("调整置顶顺序"), tr("设置"), tr("返回"), tr("清空历史")))))
+                .child(section_title(tr("数据位置")))
                 .child(div().w_full().text_size(px(11.)).overflow_hidden().child(SharedString::from(self.data_dir.replace('\\', "\\\u{200b}"))))
-                .child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).child("设置自动保存。关闭面板后，TieZ 会继续在托盘运行。"));
+                .child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).child(tr("设置自动保存。关闭面板后，TieZ 会继续在托盘运行。")));
         }
 
         root
@@ -866,6 +880,29 @@ impl Render for SettingsModel {
 }
 
 impl SettingsModel {
+    fn language_picker(&self, cx: &mut Context<Self>) -> AnyElement {
+        let current = match self.vals.get(crate::i18n::KEY).map(String::as_str) {
+            Some("tw") => "tw",
+            Some("en") => "en",
+            _ => "zh",
+        };
+        let mut choices = h_flex().w_full().flex_wrap().gap_1();
+        for (code, label) in [("zh", "简体中文"), ("tw", "繁體中文"), ("en", "English")] {
+            let selected = current == code;
+            let color = if selected { cx.theme().accent } else { cx.theme().secondary_foreground };
+            choices = choices.child(ui::keyboard_button(div().id(code).px_2().py_1().rounded_md()
+                .text_size(px(12.)).text_color(color).bg(cx.theme().secondary)
+                .border_1().border_color(color.opacity(if selected { 0.8 } else { 0.0 })).cursor_pointer(),
+                cx.theme().accent, cx.listener(move |m, _, _, cx| {
+                    m.set_key(crate::i18n::KEY, code.into(), cx);
+                })).child(label));
+        }
+        v_flex().w_full().flex_none().gap_1()
+            .child(section_title(tr("显示语言"))).child(choices)
+            .child(note(tr("更改主要界面和托盘菜单的语言。错误提示及部分运行状态仍为简体中文。"), cx))
+            .into_any_element()
+    }
+
     fn lane_card(&self, id: &'static str, title: &'static str, lane: crate::extensions::Lane, cx: &Context<Self>) -> AnyElement {
         nav_card(id, title, "", cx.listener(move |m, _, _, _| { let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenExtension(lane))); }), cx)
     }
@@ -913,7 +950,7 @@ impl SettingsModel {
                     .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _ev, _w, cx| {
                         this.set_key("app.theme", id.to_string(), cx);
                     }))
-                    .child(SharedString::from(meta.label)),
+                    .child(SharedString::from(tr(meta.label))),
             );
         }
         row
@@ -923,7 +960,7 @@ impl SettingsModel {
         let accent = cx.theme().accent;
         let current = self.color_mode();
         let mut row = h_flex().gap_1();
-        for (mode, label) in [("system", "跟随系统"), ("light", "浅色"), ("dark", "深色")] {
+        for (mode, label) in [("system", tr("跟随系统")), ("light", tr("浅色")), ("dark", tr("深色"))] {
             let active = current == mode;
             row = row.child(
                 div()
@@ -976,7 +1013,7 @@ impl SettingsModel {
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _ev, _w, cx| {
                 this.toggle_key(key, cx);
             }))
-            .child(div().flex_1().min_w_0().text_size(px(12.)).child(SharedString::from(label.to_string())))
+            .child(div().flex_1().min_w_0().text_size(px(12.)).child(SharedString::from(tr(label).to_string())))
             .child(
                 // Simple TieZ-like switch: track + knob.
                 div()
@@ -1021,7 +1058,7 @@ impl SettingsModel {
             .child(
                 h_flex()
                     .gap_1()
-                    .child(div().flex_1().min_w_0().text_size(px(12.)).child(SharedString::from(label.to_string()))),
+                    .child(div().flex_1().min_w_0().text_size(px(12.)).child(SharedString::from(tr(label).to_string()))),
             )
             .child(
                 h_flex()
@@ -1067,7 +1104,7 @@ impl SettingsModel {
             .py_1()
             .px_1()
             .gap_2()
-            .child(div().flex_1().min_w_0().text_size(px(12.)).child(SharedString::from(label.to_string())))
+            .child(div().flex_1().min_w_0().text_size(px(12.)).child(SharedString::from(tr(label).to_string())))
             .child(
                 h_flex()
                     .gap_1()
@@ -1098,10 +1135,10 @@ impl SettingsModel {
             .map(|n| n.to_string_lossy().to_string())
             .unwrap_or_default();
         let (status, has) = if path.is_empty() {
-            ("未设置".to_string(), false)
+            (tr("未设置").to_string(), false)
         } else {
             // The decoder reports failures from the background executor.
-            (format!("已选择 {file_name}，加载失败时使用默认背景"), true)
+            (format!("{} {file_name} · {}", tr("已选择"), tr("加载失败时使用默认背景")), true)
         };
         h_flex()
             .w_full().items_center().gap_2()
@@ -1137,7 +1174,7 @@ impl SettingsModel {
                             .on_mouse_down(gpui::MouseButton::Left, cx.listener(
                                 |this, _ev, _window, cx| this.pick_background(cx),
                             ))
-                            .child(if has { "更换图片…" } else { "选择图片…" }),
+                            .child(if has { tr("更换图片…") } else { tr("选择图片…") }),
                     )
                     .when(has, |row| {
                         row.child(
@@ -1154,7 +1191,7 @@ impl SettingsModel {
                                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(
                                     |this, _ev, window, cx| this.clear_background(window, cx),
                                 ))
-                                .child("清除"),
+                                .child(tr("清除")),
                         )
                     }),
             )
@@ -1174,7 +1211,7 @@ impl SettingsModel {
             files: true,
             directories: false,
             multiple: false,
-            prompt: Some("选择背景图".into()),
+            prompt: Some(tr("选择背景图").into()),
         };
         let rx = cx.prompt_for_paths(options);
         cx.spawn(async move |this, cx| {
@@ -1199,7 +1236,7 @@ impl SettingsModel {
                 return;
             }
             let _ = this.update(cx, |this, cx| {
-                this.hint = Some("正在校验所选图片…".into());
+                this.hint = Some(tr("正在校验所选图片…").into());
                 cx.notify();
             });
             // Usable-image check before saving: reuse the renderer's own
@@ -1249,7 +1286,7 @@ impl SettingsModel {
             .customization()
             .accent_hex
             .map(|hex| format!("#{hex:06x}"))
-            .unwrap_or_else(|| "未设置".to_string());
+            .unwrap_or_else(|| tr("未设置").to_string());
         h_flex()
             .w_full().flex_wrap()
             .gap_2()
@@ -1284,7 +1321,7 @@ impl SettingsModel {
                     .on_mouse_down(gpui::MouseButton::Left, cx.listener(
                         |this, _ev, window, cx| this.apply_accent_input(window, cx),
                     ))
-                    .child("应用"),
+                    .child(tr("应用")),
             )
             .child(
                 div()
@@ -1300,7 +1337,7 @@ impl SettingsModel {
                     .on_mouse_down(gpui::MouseButton::Left, cx.listener(
                         |this, _ev, window, cx| this.clear_accent(window, cx),
                     ))
-                    .child("清除"),
+                    .child(tr("清除")),
             )
             .child(
                 // Old "恢复主题默认": drop the whole customization override.
@@ -1317,13 +1354,13 @@ impl SettingsModel {
                     .on_mouse_down(gpui::MouseButton::Left, cx.listener(
                         |this, _ev, window, cx| this.clear_customization(window, cx),
                     ))
-                    .child("恢复默认"),
+                    .child(tr("恢复默认")),
             )
             .child(
                 div()
                     .text_size(px(10.5))
                     .text_color(cx.theme().muted_foreground)
-                    .child(SharedString::from(format!("当前: {current_accent}"))),
+                    .child(SharedString::from(format!("{} · {current_accent}", tr("当前")))),
             )
             .into_any_element()
     }
@@ -1368,7 +1405,7 @@ impl SettingsModel {
                         .on_mouse_down(gpui::MouseButton::Left, cx.listener(
                             |this, _ev, window, cx| this.save_current_preset(window, cx),
                         ))
-                        .child("保存当前"),
+                        .child(tr("保存当前")),
                 )
                 .child(
                     div()
@@ -1382,7 +1419,7 @@ impl SettingsModel {
                 div()
                     .text_size(px(10.5))
                     .text_color(cx.theme().muted_foreground)
-                    .child("暂无保存的预设，可将当前配置保存为快捷预设"),
+                    .child(tr("暂无保存的预设，可将当前配置保存为快捷预设")),
             );
         }
         for preset in &presets {
@@ -1419,7 +1456,7 @@ impl SettingsModel {
                                     .on_mouse_down(gpui::MouseButton::Left, cx.listener(
                                         move |this, _ev, _w, cx| this.apply_preset(&id, cx),
                                     ))
-                                    .child("应用"),
+                                    .child(tr("应用")),
                             )
                             .child(
                                 div()
@@ -1435,7 +1472,7 @@ impl SettingsModel {
                                     .on_mouse_down(gpui::MouseButton::Left, cx.listener(
                                         move |this, _ev, _w, cx| this.delete_preset(&id_for_delete, cx),
                                     ))
-                                    .child("删除"),
+                                    .child(tr("删除")),
                             ),
                     ),
             );

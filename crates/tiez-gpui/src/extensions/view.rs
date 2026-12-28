@@ -1,6 +1,7 @@
 //! GPUI for the four extension lanes. The model binds paste targets and
 //! posts work to the ops thread. This file does not touch `Core`.
 
+use crate::i18n::tr;
 use std::sync::Arc;
 
 use gpui::{div, img, px, AnyElement, Context, SharedString, Window, prelude::*};
@@ -33,20 +34,20 @@ fn render_cloud(model: &mut PanelModel, window: &mut Window, cx: &mut Context<Pa
         h_flex()
             .gap_1()
             .flex_wrap()
-            .child(toggle("cloud-on", "启用云同步", enabled, cx.listener(|this, _e, _w, cx| {
+            .child(toggle("cloud-on", tr("启用云同步"), enabled, cx.listener(|this, _e, _w, cx| {
                 let next = !this.extensions.cloud_enabled;
                 this.extensions.cloud_enabled = next;
                 this.save_flag("cloud_sync_enabled", next, cx);
             })))
-            .child(toggle("cloud-auto", "自动同步", auto, cx.listener(|this, _e, _w, cx| {
+            .child(toggle("cloud-auto", tr("自动同步"), auto, cx.listener(|this, _e, _w, cx| {
                 let next = !this.extensions.cloud_auto;
                 this.extensions.cloud_auto = next;
                 this.save_flag("cloud_sync_auto", next, cx);
             })))
-            .child(toggle("sync-text", "文本类", text, cx.listener(|this, _e, _w, cx| this.toggle_sync_pref("text", cx))))
-            .child(toggle("sync-image", "图片", image, cx.listener(|this, _e, _w, cx| this.toggle_sync_pref("image", cx))))
-            .child(toggle("sync-file", "文件路径", file, cx.listener(|this, _e, _w, cx| this.toggle_sync_pref("file", cx))))
-            .child(toggle("sync-emoji", "表情收藏", emoji, cx.listener(|this, _e, _w, cx| this.toggle_sync_pref("emoji", cx)))),
+            .child(toggle("sync-text", tr("文本类"), text, cx.listener(|this, _e, _w, cx| this.toggle_sync_pref("text", cx))))
+            .child(toggle("sync-image", tr("图片"), image, cx.listener(|this, _e, _w, cx| this.toggle_sync_pref("image", cx))))
+            .child(toggle("sync-file", tr("文件路径"), file, cx.listener(|this, _e, _w, cx| this.toggle_sync_pref("file", cx))))
+            .child(toggle("sync-emoji", tr("表情收藏"), emoji, cx.listener(|this, _e, _w, cx| this.toggle_sync_pref("emoji", cx)))),
     );
     body = body.child(field_row(model, Field::WebdavUrl, cx));
     body = body.child(field_row(model, Field::WebdavUser, cx));
@@ -56,7 +57,7 @@ fn render_cloud(model: &mut PanelModel, window: &mut Window, cx: &mut Context<Pa
     {
         body = body.child(div().id("clear-webdav-password").cursor_pointer().text_size(px(11.))
             .text_color(theme_accent).p_1()
-            .child("清除已保存的 WebDAV 密码（保留旧版同步 API 密钥）")
+            .child(tr("清除已保存的 WebDAV 密码（保留旧版同步 API 密钥）"))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|m, _, w, cx| {
                 m.cancel_extension_draft(w, cx);
                 m.post_ext(crate::extensions::Request::WebdavPassword(String::new().into()));
@@ -79,16 +80,16 @@ fn render_cloud(model: &mut PanelModel, window: &mut Window, cx: &mut Context<Pa
             .hover(|s| s.bg(theme_accent.opacity(0.12)))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _e, _w, cx| {
                 this.post_ext(crate::extensions::Request::CloudNow);
-                this.status_hint = Some("正在同步…".into());
+                this.status_hint = Some(tr("正在同步…").into());
                 cx.notify();
             }))
-            .child("立即同步"),
+            .child(tr("立即同步")),
     );
     body = body.child(note(&status));
-    body = body.child(note("同一数据库只运行一个主机。远程文档如果解析失败或带有不认识的字段，这里不会覆盖它。"));
+    body = body.child(note(tr("同一数据库只运行一个主机。远程文档如果解析失败或带有不认识的字段，这里不会覆盖它。")));
     lane_shell(
-        "云同步",
-        "WebDAV 走操作日志、附件、完整快照和设置快照。只有 cloud_sync_provider=http 且没有 WebDAV 地址时才走 HTTP。",
+        tr("云同步"),
+        tr("WebDAV 走操作日志、附件、完整快照和设置快照。只有 cloud_sync_provider=http 且没有 WebDAV 地址时才走 HTTP。"),
         model,
         window,
         cx,
@@ -117,27 +118,27 @@ fn render_transfer(model: &mut PanelModel, window: &mut Window, cx: &mut Context
     let page = if running && port > 0 {
         format!("http://{ip}:{port}/")
     } else {
-        "接收服务未开启".into()
+        tr("接收服务未开启").into()
     };
     let qr = if running && port > 0 { qr_image(&page) } else { None };
 
     let mut body = v_flex().gap_1().child(
         h_flex().gap_1().flex_wrap()
-            .child(toggle("xfer-on", "启用接收服务", running, cx.listener(|this, _e, _w, cx| {
+            .child(toggle("xfer-on", tr("启用接收服务"), running, cx.listener(|this, _e, _w, cx| {
                 let next = !this.extensions.transfer.enabled;
                 this.toggle_transfer(next, cx);
             })))
-            .child(toggle("xfer-open", "接收后自动打开文件夹", auto_open, cx.listener(|this, _e, _w, cx| {
+            .child(toggle("xfer-open", tr("接收后自动打开文件夹"), auto_open, cx.listener(|this, _e, _w, cx| {
                 let next = !this.extensions.transfer_auto_open;
                 this.extensions.transfer_auto_open = next;
                 this.save_flag("file_transfer_auto_open", next, cx);
             })))
-            .child(toggle("xfer-copy", "接收文件后自动拷贝", auto_copy, cx.listener(|this, _e, _w, cx| {
+            .child(toggle("xfer-copy", tr("接收文件后自动拷贝"), auto_copy, cx.listener(|this, _e, _w, cx| {
                 let next = !this.extensions.transfer_auto_copy;
                 this.extensions.transfer_auto_copy = next;
                 this.save_flag("file_transfer_auto_copy", next, cx);
             })))
-            .child(toggle("xfer-close", "5分钟无传输自动关闭", auto_close, cx.listener(|this, _e, _w, cx| {
+            .child(toggle("xfer-close", tr("5分钟无传输自动关闭"), auto_close, cx.listener(|this, _e, _w, cx| {
                 let next = !this.extensions.transfer_auto_close;
                 this.extensions.transfer_auto_close = next;
                 this.save_flag("file_transfer_auto_close", next, cx);
@@ -145,13 +146,13 @@ fn render_transfer(model: &mut PanelModel, window: &mut Window, cx: &mut Context
     );
     body = body.child(field_row(model, Field::TransferPort, cx));
     body = body.child(field_row(model, Field::TransferPath, cx));
-    body = body.child(note(&format!("保存目录：{path}")));
-    body = body.child(relay_button("open-transfer", "打开保存文件夹", cx.theme().accent, cx.listener(|m, _, _, _| {
+    body = body.child(note(&format!("{} · {path}", tr("保存目录"))));
+    body = body.child(relay_button("open-transfer", tr("打开保存文件夹"), cx.theme().accent, cx.listener(|m, _, _, _| {
         m.post_ext(crate::extensions::Request::TransferLocation { id: None });
     })));
     body = body.child(note(&page));
     if auto_close {
-        body = body.child(note("开启后，5 分钟没有活动会自动关闭接收服务。"));
+        body = body.child(note(tr("开启后，5 分钟没有活动会自动关闭接收服务。")));
     }
     if !error.is_empty() {
         body = body.child(note(&format!("异常：{error}")));
@@ -186,31 +187,31 @@ fn render_transfer(model: &mut PanelModel, window: &mut Window, cx: &mut Context
     body = body.child(ip_row);
     body = body.child(field_row(model, Field::TransferChat, cx));
     body = body.child(field_row(model, Field::TransferFile, cx));
-    body = body.child(note("把文件拖到路径行只填入路径，按 Enter 才会读取或发送。不打开系统文件框。"));
-    body = body.child(note("剪贴板接力 · 在常规设置指定收发热键，在云同步填写 HTTPS WebDAV 地址和账户。两端应手动导入相同的共享密钥。"));
+    body = body.child(note(tr("把文件拖到路径行只填入路径，按 Enter 才会读取或发送。不打开系统文件框。")));
+    body = body.child(note(tr("剪贴板接力 · 在常规设置指定收发热键，在云同步填写 HTTPS WebDAV 地址和账户。两端应手动导入相同的共享密钥。")));
     body = body.child(note(&model.extensions.relay_status));
     let theme_accent = cx.theme().accent;
     body = body.child(
         h_flex().gap_1().flex_wrap()
-            .child(relay_button("relay-status", "查询密钥", theme_accent, cx.listener(|this, _e, _w, cx| {
+            .child(relay_button("relay-status", tr("查询密钥"), theme_accent, cx.listener(|this, _e, _w, cx| {
                 this.post_ext(crate::extensions::Request::RelayStatus);
                 cx.notify();
             })))
-            .child(relay_button("relay-generate", "生成密钥", theme_accent, cx.listener(|this, _e, _w, cx| {
+            .child(relay_button("relay-generate", tr("生成密钥"), theme_accent, cx.listener(|this, _e, _w, cx| {
                 this.post_ext(crate::extensions::Request::RelayGenerate);
                 cx.notify();
             })))
-            .child(relay_button("relay-clear", "清除密钥", theme_accent, cx.listener(|this, _e, _w, cx| {
+            .child(relay_button("relay-clear", tr("清除密钥"), theme_accent, cx.listener(|this, _e, _w, cx| {
                 this.post_ext(crate::extensions::Request::RelayClear);
                 cx.notify();
             })))
-            .child(relay_button("relay-migrate", "迁入旧密钥", theme_accent, cx.listener(|this, _e, _w, cx| {
+            .child(relay_button("relay-migrate", tr("迁入旧密钥"), theme_accent, cx.listener(|this, _e, _w, cx| {
                 this.post_ext(crate::extensions::Request::RelayMigrate);
                 cx.notify();
             }))),
     );
     body = body.child(field_row(model, Field::RelayKey, cx));
-    body = body.child(note("密钥须为 64 位小写十六进制。按 Enter 写入系统密钥库，不写入数据库，界面不回显。便携数据目录会拒绝。"));
+    body = body.child(note(tr("密钥须为 64 位小写十六进制。按 Enter 写入系统密钥库，不写入数据库，界面不回显。便携数据目录会拒绝。")));
     for (index, (file, line)) in messages.iter().enumerate() {
         body = body.child(
             h_flex().w_full().gap_1()
@@ -218,14 +219,14 @@ fn render_transfer(model: &mut PanelModel, window: &mut Window, cx: &mut Context
                 .text_size(px(11.))
                 .text_color(theme.muted_foreground)
                 .child(div().flex_1().min_w_0().truncate().child(SharedString::from(line.clone())))
-                .when_some(*file, |row, id| row.child(relay_button("locate-file", "定位", theme.accent, cx.listener(move |m, _, _, _| {
+                .when_some(*file, |row, id| row.child(relay_button("locate-file", tr("定位"), theme.accent, cx.listener(move |m, _, _, _| {
                     m.post_ext(crate::extensions::Request::TransferLocation { id: Some(id) });
                 })))),
         );
     }
     lane_shell(
-        "局域网文件传输",
-        "在同一局域网用浏览器收发文件。请仅连接可信设备。",
+        tr("局域网文件传输"),
+        tr("在同一局域网用浏览器收发文件。请仅连接可信设备。"),
         model,
         window,
         cx,
@@ -238,7 +239,7 @@ fn render_ocr(model: &mut PanelModel, window: &mut Window, cx: &mut Context<Pane
     let theme = cx.theme().clone();
     let mut body = v_flex().gap_1();
     if snap.loading {
-        body = body.child(note("正在本地识别…"));
+        body = body.child(note(tr("正在本地识别…")));
     }
     if let Some(err) = &snap.error {
         body = body.child(note(&format!("识别失败：{err}")));
@@ -247,30 +248,30 @@ fn render_ocr(model: &mut PanelModel, window: &mut Window, cx: &mut Context<Pane
         body = body.child(note(err));
     }
     if let Some(lang) = &snap.language {
-        body = body.child(note(&format!("语言：{lang}")));
+        body = body.child(note(&format!("{} · {lang}", tr("语言"))));
     }
     if snap.text.is_empty() && snap.qr_codes.is_empty() && !snap.loading && snap.error.is_none() {
-        body = body.child(note("未识别到文字或二维码"));
+        body = body.child(note(tr("未识别到文字或二维码")));
     }
     if !snap.persisted && snap.entry_id != 0 && !snap.loading {
-        body = body.child(note("敏感图片的识别结果不会保存或加入搜索索引"));
+        body = body.child(note(tr("敏感图片的识别结果不会保存或加入搜索索引")));
     }
     if !snap.text.is_empty() {
         let copy_text = snap.text.clone();
-        body = body.child(note("识别文字"));
+        body = body.child(note(tr("识别文字")));
         body = body.child(
             div()
                 .text_size(px(12.))
                 .child(SharedString::from(snap.text.clone())),
         );
-        body = body.child(copy_button("ocr-copy-text", "复制文字", copy_text, cx));
+        body = body.child(copy_button("ocr-copy-text", tr("复制文字"), copy_text, cx));
     }
     for (index, code) in snap.qr_codes.iter().enumerate() {
         let copy_text = code.clone();
-        body = body.child(note(&format!("二维码：{code}")));
+        body = body.child(note(&format!("{} · {code}", tr("二维码"))));
         body = body.child(copy_button(
             SharedString::from(format!("ocr-qr-{index}")),
-            "复制二维码",
+            tr("复制二维码"),
             copy_text,
             cx,
         ));
@@ -289,15 +290,15 @@ fn render_ocr(model: &mut PanelModel, window: &mut Window, cx: &mut Context<Pane
             .border_color(theme.accent.opacity(0.45))
             .on_mouse_down(gpui::MouseButton::Left, cx.listener(move |this, _e, _w, cx| {
                 if entry_id == 0 {
-                    this.status_hint = Some("请选择图片".into());
+                    this.status_hint = Some(tr("请选择图片").into());
                     cx.notify();
                     return;
                 }
                 this.recognize_image(entry_id, true, cx);
             }))
-            .child("重新识别"),
+            .child(tr("重新识别")),
     );
-    lane_shell("图片识别", "识别在本机完成。复制写入剪贴板，不直接粘贴。", model, window, cx, body)
+    lane_shell(tr("图片识别"), tr("识别在本机完成。复制写入剪贴板，不直接粘贴。"), model, window, cx, body)
 }
 
 fn lane_shell(
@@ -331,7 +332,7 @@ fn draft_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElement
     let Some((field, draft)) = model.extensions.editing.clone() else {
         return div().into_any_element();
     };
-    let label = crate::extensions::field_label(field);
+    let label = tr(crate::extensions::field_label(field));
     let theme = cx.theme().clone();
     h_flex()
         .gap_1()
@@ -362,7 +363,7 @@ fn draft_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElement
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _e, window, cx| {
                     this.commit_extension_draft(window, cx);
                 }))
-                .child("保存"),
+                .child(tr("保存")),
         )
         .child(
             div()
@@ -374,21 +375,21 @@ fn draft_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElement
                 .on_mouse_down(gpui::MouseButton::Left, cx.listener(|this, _e, window, cx| {
                     this.cancel_extension_draft(window, cx);
                 }))
-                .child("取消"),
+                .child(tr("取消")),
         )
         .into_any_element()
 }
 
 fn field_row(model: &mut PanelModel, field: Field, cx: &mut Context<PanelModel>) -> AnyElement {
     let theme = cx.theme().clone();
-    let label = crate::extensions::field_label(field);
+    let label = tr(crate::extensions::field_label(field));
     let value = model.extensions.field_value(field);
     let shown = if field == Field::RelayKey {
-        "不回显".to_string()
+        tr("不回显").to_string()
     } else if field == Field::WebdavPassword && model.extensions.webdav_password_set {
-        "已设置 · 点击重填".to_string()
+        tr("已设置 · 点击重填").to_string()
     } else if value.is_empty() {
-        "未设置".to_string()
+        tr("未设置").to_string()
     } else {
         value
     };
@@ -508,17 +509,17 @@ fn copy_button(
 fn cloud_status_line(model: &PanelModel) -> String {
     let status = &model.extensions.cloud;
     let state = match status.state.as_str() {
-        "disabled" => "未启用",
-        "idle" => "空闲",
-        "error" => "异常",
-        "syncing" => "同步中",
+        "disabled" => tr("未启用"),
+        "idle" => tr("空闲"),
+        "error" => tr("异常"),
+        "syncing" => tr("同步中"),
         other => other,
     };
     let when = status.last_sync_at.map(|ms| ms.to_string()).unwrap_or_else(|| "-".into());
     if status.error.is_empty() {
-        format!("状态 {state} · 上传 {} · 拉取 {} · 上次 {when}", status.uploaded, status.received)
+        format!("{} {state} · {} {} · {} {} · {} {when}", tr("状态"), tr("上传"), status.uploaded, tr("拉取"), status.received, tr("上次"))
     } else {
-        format!("状态 {state} · 上传 {} · 拉取 {} · {}", status.uploaded, status.received, status.error)
+        format!("{} {state} · {} {} · {} {} · {}", tr("状态"), tr("上传"), status.uploaded, tr("拉取"), status.received, status.error)
     }
 }
 

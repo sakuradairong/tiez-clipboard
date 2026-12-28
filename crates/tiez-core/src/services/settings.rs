@@ -35,6 +35,9 @@ pub fn save_setting(
         ));
     }
     match key.as_str() {
+        "app.language" if !matches!(value.as_str(), "zh" | "tw" | "en") => {
+            return Err(AppError::Validation("不支持此界面语言。".into()));
+        }
         "app.sensitive_mask_prefix_visible" | "app.sensitive_mask_suffix_visible" => {
             let count = value.parse::<u8>().ok().filter(|n| *n <= 20)
                 .ok_or_else(|| AppError::Validation("遮罩可见字符数应为 0 到 20。".into()))?;

@@ -3,6 +3,7 @@
 //! lifecycle. All storage access flows through `ops::OpRequest` replies and
 //! `tiez_core::Event`s — the UI thread never touches the database directly.
 
+use crate::i18n::tr;
 use std::collections::HashMap;
 use std::sync::Arc;
 
@@ -1193,7 +1194,7 @@ impl PanelModel {
                 if !self.target_is_current(target) { cx.notify(); return; }
                 match expected {
                     Ok(expected) => {
-                        let input = cx.new(|cx| InputState::new(window, cx).placeholder("新标签名，回车应用"));
+                        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("新标签名，回车应用")));
                         self.overlay = Overlay::TagEditor {
                             entry_id: target.id, tags: expected.tags().to_vec(), expected, input: input.clone(),
                         };
@@ -1563,7 +1564,6 @@ impl PanelModel {
             }
             OpReply::Settings(map) => {
                 let transfer_was_enabled = self.extensions.transfer_enabled;
-                self.desktop.apply_settings(&map);
                 self.apply_settings_snapshot(&map, window, cx);
                 self.extensions.ingest(&map);
                 if !self.extensions.emoji_enabled {
@@ -1652,6 +1652,16 @@ impl PanelModel {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let language_changed = crate::i18n::apply(map);
+        // The native tray reads the active locale when it receives Preferences.
+        self.desktop.apply_settings(map, language_changed);
+        if language_changed {
+            self.input.update(cx, |input, cx| input.set_placeholder(tr("搜索剪贴板…"), window, cx));
+            if let Some(page) = &self.settings_page {
+                page.update(cx, |page, cx| page.refresh_language(window, cx));
+            }
+            cx.notify();
+        }
         self.options.apply(map);
         self.configure_docking(map, window, cx);
         self.icons.enable(map.get("app.show_source_app_icon").is_none_or(|v| v != "false"), cx);
@@ -2192,7 +2202,7 @@ impl PanelModel {
         self.pin_drop_target = None;
         self.tools_open = false;
         self.action_menu = None;
-        let input = cx.new(|cx| InputState::new(window, cx).placeholder("新建标签，或选择标签重命名"));
+        let input = cx.new(|cx| InputState::new(window, cx).placeholder(tr("新建标签，或选择标签重命名")));
         self.overlay_token = self.overlay_token.wrapping_add(1);
         self.global_tag_edit = None;
         self.global_tag_load = None;
@@ -2630,7 +2640,7 @@ impl PanelModel {
     fn edit_extension(&mut self, field: crate::extensions::Field, value: String, masked: bool,
         window: &mut Window, cx: &mut Context<Self>) {
         let input = cx.new(|cx| InputState::new(window, cx)
-            .placeholder(if masked { "输入新值，留空不更改" } else { "扩展输入，Enter 保存" })
+            .placeholder(if masked { tr("输入新值，留空不更改") } else { tr("扩展输入，Enter 保存") })
             .masked(masked).default_value(value));
         let focus = input.focus_handle(cx);
         self.extensions.editing = Some((field, input));

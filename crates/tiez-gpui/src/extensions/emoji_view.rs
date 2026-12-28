@@ -1,4 +1,5 @@
 //! Fixed switcher above independently scrolling Unicode and image grids.
+use crate::i18n::tr;
 use super::{shutdown, EmojiRequest, Lane, Request};
 use crate::{model::PanelModel, thumbnails, ui::keyboard_button};
 use gpui::{
@@ -87,7 +88,7 @@ pub(super) fn render(model: &mut PanelModel, window: &Window, cx: &mut Context<P
         .bg(c.element);
     for (key, label, selected) in [
         ("emoji", "Emoji", !favorites),
-        ("favorites", "收藏", favorites),
+        ("favorites", tr("收藏"), favorites),
     ] {
         tabs = tabs.child(
             keyboard_button(
@@ -168,7 +169,7 @@ pub(super) fn render(model: &mut PanelModel, window: &Window, cx: &mut Context<P
                         .bg(c.body)
                         .text_color(c.accent)
                         .text_size(px(14.))
-                        .child("拖拽添加表情"),
+                        .child(tr("拖拽添加表情")),
                 ),
         )
 }
@@ -248,7 +249,7 @@ fn unicode_grid(
         );
     }
     if model.extensions.groups.iter().all(|g| g.emojis.is_empty()) {
-        body = body.child(div().text_center().text_color(c.muted).child("暂无表情"));
+        body = body.child(div().text_center().text_color(c.muted).child(tr("暂无表情")));
     }
     div()
         .relative()
@@ -343,7 +344,7 @@ fn favorite_grid(
                     .text_size(px(13.))
                     .text_color(c.muted)
                     .opacity(0.65)
-                    .child("点击添加或直接拖拽图片到这里"),
+                    .child(tr("点击添加或直接拖拽图片到这里")),
             )
         })
         .when(count > 0, |body| {
@@ -355,7 +356,7 @@ fn favorite_grid(
                     .text_color(c.muted)
                     .opacity(0.7)
                     .text_size(px(11.))
-                    .child("可直接拖拽表情添加"),
+                    .child(tr("可直接拖拽表情添加")),
             )
         })
         .into_any_element()
@@ -375,7 +376,7 @@ fn add_button(side: f32, c: Colors, cx: &mut Context<PanelModel>) -> AnyElement 
             .cursor_pointer()
             .group("add-emoji")
             .hover(|s| s.border_color(c.accent).bg(c.panel))
-            .tooltip(|w, cx| Tooltip::new("添加表情").build(w, cx)),
+            .tooltip(|w, cx| Tooltip::new(tr("添加表情")).build(w, cx)),
         c.accent,
         cx.listener(|m, _, _, cx| {
             if m.file_picker_active || m.desktop.quitting {
@@ -390,7 +391,7 @@ fn add_button(side: f32, c: Colors, cx: &mut Context<PanelModel>) -> AnyElement 
                 files: true,
                 directories: false,
                 multiple: true,
-                prompt: Some("添加表情".into()),
+                prompt: Some(tr("添加表情").into()),
             });
             cx.spawn(async move |this, cx| {
                 let result = rx.await;
@@ -468,7 +469,7 @@ fn favorite_card(
             div()
                 .text_size(px(11.))
                 .text_color(c.muted)
-                .child("图片不可用"),
+                .child(tr("图片不可用")),
         ),
         None => preview.child(div().text_color(c.muted).child("…")),
     };
@@ -496,7 +497,7 @@ fn favorite_card(
                     .bg(color(0xff4757))
                     .border_color(color(0xff4757))
             })
-            .tooltip(|w, cx| Tooltip::new("删除").build(w, cx)),
+            .tooltip(|w, cx| Tooltip::new(tr("删除")).build(w, cx)),
         c.accent,
         cx.listener(move |m, _, _, cx| {
             m.extensions.remove_target = None;

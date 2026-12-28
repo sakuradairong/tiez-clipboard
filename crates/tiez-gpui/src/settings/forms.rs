@@ -39,7 +39,7 @@ impl Command {
             ),
             Self::OpenFolder { exchange } => {
                 tiez_core::services::exchange::open_folder(core, exchange, crate::win32::open_default)?;
-                Ok("已打开目录。".into())
+                Ok(tr("已打开目录。").into())
             }
             Self::Preview(rules, sample) => {
                 tiez_core::services::clipboard::validate_rules(&rules, Some(&sample))
@@ -53,7 +53,7 @@ impl Command {
             Self::Preference("app.quick_paste_modifier", value) => crate::win32::hotkeys::save_quick(core, value),
             Self::Preference(key, value) => {
                 core.save_setting(key.to_owned(), value)?;
-                Ok("设置已保存。".into())
+                Ok(tr("设置已保存。").into())
             }
         }
     }
@@ -91,7 +91,7 @@ impl SettingsModel {
             self.form.fields.remove("mqtt-user");
         }
         self.form.busy = self.ops_tx.send(OpRequest::Configure(command)).is_ok();
-        self.hint = Some(if self.form.busy { "正在处理…".into() } else { "设置工作线程不可用。".into() });
+        self.hint = Some(if self.form.busy { tr("正在处理…").into() } else { "设置工作线程不可用。".into() });
         cx.notify();
     }
 
@@ -103,7 +103,7 @@ impl SettingsModel {
             cx.new(|cx| InputState::new(window, cx).masked(secret).default_value(default))
         });
         v_flex().flex_none().w_full().gap_1()
-            .child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).child(label))
+            .child(div().text_size(px(11.)).text_color(cx.theme().muted_foreground).child(tr(label)))
             .child(input_frame(cx).child(Input::new(input).small().disabled(self.form.busy)))
             .into_any_element()
     }
@@ -138,26 +138,26 @@ impl SettingsModel {
         let automatic = self.form.automatic_check.unwrap_or_else(|| self.val_bool(AUTO));
         let enabled = self.val_bool(ENABLED);
         v_flex().w_full().flex_none().gap_2()
-            .child(section_title("GPUI 版本更新"))
-            .child(note(crate::desktop::updater::policy_hint(), cx))
-            .child(note("仅填写维护者提供的 GPUI 专用 HTTPS 地址，不含凭据、查询参数或片段。不要使用旧版 Tauri 更新源。", cx))
-            .child(self.field(ENDPOINT, "版本清单地址", self.val(ENDPOINT), false, window, cx))
-            .child(self.field(RELEASES, "发布页地址", self.val(RELEASES), false, window, cx))
-            .child(nav_card("updates-startup", if automatic { "启动检查 ✓" } else { "启动检查已关闭" },
-                "点击切换，保存后生效。仅检查一次，不自动下载或打开面板。", cx.listener(move |m, _, _, cx| {
+            .child(section_title(tr("GPUI 版本更新")))
+            .child(note(tr(crate::desktop::updater::policy_hint()), cx))
+            .child(note(tr("仅填写维护者提供的 GPUI 专用 HTTPS 地址，不含凭据、查询参数或片段。不要使用旧版 Tauri 更新源。"), cx))
+            .child(self.field(ENDPOINT, tr("版本清单地址"), self.val(ENDPOINT), false, window, cx))
+            .child(self.field(RELEASES, tr("发布页地址"), self.val(RELEASES), false, window, cx))
+            .child(nav_card("updates-startup", if automatic { tr("启动检查 ✓") } else { tr("启动检查已关闭") },
+                tr("点击切换，保存后生效。仅检查一次，不自动下载或打开面板。"), cx.listener(move |m, _, _, cx| {
                     if !m.form.busy { m.form.automatic_check = Some(!automatic); cx.notify(); }
                 }), cx))
-            .child(nav_card("updates-save", "保存地址并启用检查", "", cx.listener(move |m, _, _, cx| {
+            .child(nav_card("updates-save", tr("保存地址并启用检查"), "", cx.listener(move |m, _, _, cx| {
                 let change = Change::Save { endpoint: m.value(ENDPOINT, cx), releases: m.value(RELEASES, cx), automatic };
                 m.submit(Command::Updates(change), cx);
             }), cx))
-            .when(enabled, |group| group.child(nav_card("updates-disable", "关闭更新检查", "保留地址，放弃未安装的更新。",
+            .when(enabled, |group| group.child(nav_card("updates-disable", tr("关闭更新检查"), tr("保留地址，放弃未安装的更新。"),
                 cx.listener(|m, _, _, cx| {
                     m.form.automatic_check = Some(false);
                     m.submit(Command::Updates(Change::Disable), cx);
                 }), cx)))
             .when_some(self.hint.clone(), |group, hint| group.child(note(hint, cx)))
-            .child(nav_card("updates-open", "桌面与更新", "查看检查结果和下载进度。", cx.listener(|m, _, _, _| {
+            .child(nav_card("updates-open", tr("桌面与更新"), tr("查看检查结果和下载进度。"), cx.listener(|m, _, _, _| {
                 let _ = m.desktop_ui.try_send(crate::UiMsg::Desktop(crate::desktop::UiEvent::OpenDesktopSettings));
             }), cx)).into_any_element()
     }
@@ -165,11 +165,12 @@ impl SettingsModel {
     pub(super) fn hotkeys(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         use crate::win32::hotkeys::FIELDS;
         let mut root = v_flex().flex_none().w_full().gap_2()
-            .child(section_title("全局快捷键"))
-            .child(note("输入组合，如 Ctrl+Shift+Space。除呼出键外可留空停用。填写顺序键会开启队列，清空会关闭队列。保存后立即生效。", cx));
+            .child(section_title(tr("全局快捷键")))
+            .child(note(tr("输入组合，如 Ctrl+Shift+Space。除呼出键外可留空停用。填写顺序键会开启队列，清空会关闭队列。保存后立即生效。"), cx));
+        root = root.child(note(tr("Win+V 仅尝试普通注册。系统占用时请换用其他组合，不更改系统剪贴板设置。"), cx));
         for (key, label) in FIELDS {
             if key == "app.relay_send_hotkey" {
-                root = root.child(note("接力热键默认留空。设置后按键会直接向所配 HTTPS WebDAV 发送当前公开文本（32 KiB 以内），或将最新接力复制到剪贴板。请先在「文件传输」配置共享密钥。便携模式不支持。", cx));
+                root = root.child(note(tr("接力热键默认留空。设置后按键会直接向所配 HTTPS WebDAV 发送当前公开文本（32 KiB 以内），或将最新接力复制到剪贴板。请先在「文件传输」配置共享密钥。便携模式不支持。"), cx));
             }
             let default = if (key == "app.sequential_hotkey" && !self.val_bool("app.sequential_mode"))
                 || (key.starts_with("app.relay_") && !self.val_bool(crate::win32::hotkeys::RELAY)) {
@@ -177,7 +178,7 @@ impl SettingsModel {
             } else { self.val(key) };
             root = root.child(self.field(key, label, default, false, window, cx));
         }
-        root.child(nav_card("apply-hotkeys", "注册并保存", "有冲突时保留之前的组合。",
+        root.child(nav_card("apply-hotkeys", tr("注册并保存"), tr("有冲突时保留之前的组合。"),
             cx.listener(|m, _, _, cx| {
                 let values = FIELDS.into_iter().map(|(k, _)| (k.to_string(), m.value(k, cx))).collect();
                 m.submit(Command::Hotkeys(values), cx);

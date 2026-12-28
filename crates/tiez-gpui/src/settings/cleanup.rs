@@ -283,20 +283,20 @@ impl SettingsModel {
         let pattern = row.map(|r| r.pattern.clone()).unwrap_or_default();
         let replacement = row.filter(|r| r.replacement != IGNORE).map(|r| r.replacement.clone()).unwrap_or_default();
         let mut root = v_flex().w_full().flex_none().gap_2()
-            .child(note(format!("第 {} 条 · 先加入草稿，最后统一保存。", i + 1), cx))
-            .child(self.field("rule-label", "规则名（可选，最多 256 字节）", name, false, window, cx))
-            .child(self.field("rule-pattern", "匹配正则（最多 512 字节）", pattern, false, window, cx))
-            .child(nav_card("rule-ignore", if ignore { "命中时忽略整条 ✓" } else { "命中时替换 ✓" },
-                "点击切换动作。", cx.listener(|m, _, _, cx| {
+            .child(note(format!("{} {} · {}", tr("规则"), i + 1, tr("先加入草稿，最后统一保存。")), cx))
+            .child(self.field("rule-label", tr("规则名（可选，最多 256 字节）"), name, false, window, cx))
+            .child(self.field("rule-pattern", tr("匹配正则（最多 512 字节）"), pattern, false, window, cx))
+            .child(nav_card("rule-ignore", if ignore { tr("命中时忽略整条 ✓") } else { tr("命中时替换 ✓") },
+                tr("点击切换动作。"), cx.listener(|m, _, _, cx| {
                     if m.form.busy { return; }
                     if let Some(edit) = &mut m.form.cleanup { edit.rules.ignore = !edit.rules.ignore; }
                     cx.notify();
                 }), cx));
         if !ignore {
-            root = root.child(self.field("rule-replace", "替换内容，留空删除匹配部分，支持 $1、\\n、\\t", replacement, false, window, cx));
+            root = root.child(self.field("rule-replace", tr("替换内容，留空删除匹配部分，支持 $1、\\n、\\t"), replacement, false, window, cx));
         }
-        root.child(nav_card("rule-ok", "加入规则草稿", "", cx.listener(|m, _, _, cx| m.accept_rule(cx)), cx))
-            .child(nav_card("rule-back", "取消本条修改", "", cx.listener(|m, _, _, cx| { m.back_cleanup(); cx.notify(); }), cx))
+        root.child(nav_card("rule-ok", tr("加入规则草稿"), "", cx.listener(|m, _, _, cx| m.accept_rule(cx)), cx))
+            .child(nav_card("rule-back", tr("取消本条修改"), "", cx.listener(|m, _, _, cx| { m.back_cleanup(); cx.notify(); }), cx))
             .into_any_element()
     }
 
@@ -312,9 +312,9 @@ impl SettingsModel {
         let mut kinds = h_flex().flex_wrap().w_full().gap_1();
         for (kind, title) in KINDS {
             let selected = p.content_types.iter().any(|key| key == kind);
-            kinds = kinds.child(chip(kind, if selected { title } else { match kind {
-                "text" => "+ 文本", "code" => "+ 代码", "url" => "+ 链接", "rich_text" => "+ 富文本",
-                "image" => "+ 图片", "file" => "+ 文件", _ => "+ 视频",
+            kinds = kinds.child(chip(kind, if selected { tr(title) } else { match kind {
+                "text" => tr("+ 文本"), "code" => tr("+ 代码"), "url" => tr("+ 链接"), "rich_text" => tr("+ 富文本"),
+                "image" => tr("+ 图片"), "file" => tr("+ 文件"), _ => tr("+ 视频"),
             } }, selected, cx.listener(move |m, _, _, cx| {
                 if m.form.busy { return; }
                 if let Some(target) = m.form.cleanup.as_mut().and_then(|e| e.target.as_mut()) {
@@ -325,11 +325,11 @@ impl SettingsModel {
             }), cx));
         }
         v_flex().flex_none().w_full().gap_2()
-            .child(self.field("target-name", "来源应用名或 /正则/", name, false, window, cx))
-            .child(self.field("target-path", "应用路径或 /正则/（可选）", path, false, window, cx))
-            .child(note("仅用于匹配，名称、程序文件名或路径任一命中即可。只对文字内容执行替换，忽略可用于全部类型。", cx))
+            .child(self.field("target-name", tr("来源应用名或 /正则/"), name, false, window, cx))
+            .child(self.field("target-path", tr("应用路径或 /正则/（可选）"), path, false, window, cx))
+            .child(note(tr("仅用于匹配，名称、程序文件名或路径任一命中即可。只对文字内容执行替换，忽略可用于全部类型。"), cx))
             .child(h_flex().w_full().flex_wrap().gap_1()
-                .child(chip("policy-enabled", if enabled { "已启用 ✓" } else { "已停用" }, enabled,
+                .child(chip("policy-enabled", if enabled { tr("已启用 ✓") } else { tr("已停用") }, enabled,
                     cx.listener(|m, _, _, cx| {
                         if m.form.busy { return; }
                         if let Some(target) = m.form.cleanup.as_mut().and_then(|e| e.target.as_mut()) {
@@ -337,7 +337,7 @@ impl SettingsModel {
                         }
                         cx.notify();
                     }), cx))
-                .child(chip("policy-ignore", if ignore { "忽略此来源" } else { "使用规则清洗" }, true,
+                .child(chip("policy-ignore", if ignore { tr("忽略此来源") } else { tr("使用规则清洗") }, true,
                     cx.listener(move |m, _, _, cx| {
                         if m.form.busy { return; }
                         if let Some(target) = m.form.cleanup.as_mut().and_then(|e| e.target.as_mut()) {
@@ -345,7 +345,7 @@ impl SettingsModel {
                         }
                         cx.notify();
                     }), cx)))
-            .child(note("适用类型 · 带 + 的类型尚未选中", cx))
+            .child(note(tr("适用类型 · 带 + 的类型尚未选中"), cx))
             .child(kinds)
             .into_any_element()
     }
@@ -357,12 +357,12 @@ impl SettingsModel {
             (edit.page, edit.policies.as_ref().map_or(0, Vec::len))
         } else { (edit.rules.page, edit.rules.rows.len()) };
         let mut root = v_flex().w_full().flex_none().gap_2()
-            .child(nav_card("new-rule", if list { "新增应用策略" } else { "新增规则" },
+            .child(nav_card("new-rule", if list { tr("新增应用策略") } else { tr("新增规则") },
                 "", cx.listener(move |m, _, _, cx| m.edit_row(count, cx)), cx));
         if count > PAGE {
             let mut bar = h_flex().gap_2().w_full().flex_wrap().justify_between().child(
                 div().text_size(px(12.)).child(SharedString::from(format!("{}/{}", page + 1, count.div_ceil(PAGE)))));
-            for (key, title, dest) in [("prev", "上一页", page.saturating_sub(1)), ("next", "下一页", page + 1)] {
+            for (key, title, dest) in [("prev", tr("上一页"), page.saturating_sub(1)), ("next", tr("下一页"), page + 1)] {
                 if dest == page || dest >= count.div_ceil(PAGE) { continue; }
                 bar = bar.child(chip(key, title, false, cx.listener(move |m, _, _, cx| {
                     if let Some(e) = &mut m.form.cleanup {
@@ -377,21 +377,21 @@ impl SettingsModel {
             let (title, detail) = if list {
                 let Some(row) = edit.policies.as_ref().and_then(|v| v.get(i)) else { continue; };
                 let title = row["appName"].as_str().filter(|s| !s.is_empty())
-                    .or_else(|| row["appPath"].as_str()).unwrap_or("未命名应用");
-                let mode = if row["enabled"] == false { "已停用" }
-                    else if row["action"] == "ignore" { "忽略" } else { "清洗" };
+                    .or_else(|| row["appPath"].as_str()).unwrap_or(tr("未命名应用"));
+                let mode = if row["enabled"] == false { tr("已停用") }
+                    else if row["action"] == "ignore" { tr("忽略") } else { tr("清洗") };
                 (title, mode.to_owned())
             } else {
                 let row = &edit.rules.rows[i];
                 let title = if row.label.is_empty() { &row.pattern } else { &row.label };
-                let detail = if row.replacement == IGNORE { "忽略整条".into() }
+                let detail = if row.replacement == IGNORE { tr("忽略整条").into() }
                     else { format!("{} → {}", row.pattern, row.replacement) };
                 (title.as_str(), detail)
             };
-            let mut buttons = h_flex().w_full().gap_1().flex_wrap().child(chip("edit", "编辑", true,
+            let mut buttons = h_flex().w_full().gap_1().flex_wrap().child(chip("edit", tr("编辑"), true,
                 cx.listener(move |m, _, _, cx| m.edit_row(i, cx)), cx));
             for (id, title, action) in [
-                ("up", "上移", RowAction::Earlier), ("down", "下移", RowAction::Later), ("remove", "移除", RowAction::Delete)
+                ("up", tr("上移"), RowAction::Earlier), ("down", tr("下移"), RowAction::Later), ("remove", tr("移除"), RowAction::Delete)
             ] {
                 if (id == "up" && i == 0) || (id == "down" && i + 1 == count) { continue; }
                 buttons = buttons.child(chip(id, title, false, cx.listener(move |m, _, _, cx| {
@@ -416,15 +416,15 @@ impl SettingsModel {
         let target = edit.target.is_some();
         let ignored = edit.target.as_ref().is_some_and(|t| t.policy.action == "ignore");
         let mut root = v_flex().w_full().flex_none().gap_2()
-            .child(section_title(if list { "应用策略" } else if target { "此应用的策略" } else { "全局清洗" }))
+            .child(section_title(if list { tr("应用策略") } else if target { tr("此应用的策略") } else { tr("全局清洗") }))
             .when_some(self.hint.clone(), |group, hint| group.child(note(hint, cx)));
         if edit.discard {
-            return root.child(note("放弃逐条编辑的内容？返回后仍保留进入前的原始草稿。", cx))
-                .child(nav_card("continue-cleanup", "继续编辑", "", cx.listener(|m, _, _, cx| {
+            return root.child(note(tr("放弃逐条编辑的内容？返回后仍保留进入前的原始草稿。"), cx))
+                .child(nav_card("continue-cleanup", tr("继续编辑"), "", cx.listener(|m, _, _, cx| {
                     if let Some(edit) = &mut m.form.cleanup { edit.discard = false; }
                     cx.notify();
                 }), cx))
-                .child(nav_card("discard-cleanup", "放弃并返回", "", cx.listener(|m, _, _, cx| {
+                .child(nav_card("discard-cleanup", tr("放弃并返回"), "", cx.listener(|m, _, _, cx| {
                     m.close_cleanup();
                     cx.notify();
                 }), cx)).into_any_element();
@@ -434,24 +434,24 @@ impl SettingsModel {
         }
         if target {
             root = root.child(self.target_inputs(window, cx))
-                .child(nav_card("apply-target", "加入应用策略草稿", "请在应用列表确认顺序并保存。",
+                .child(nav_card("apply-target", tr("加入应用策略草稿"), tr("请在应用列表确认顺序并保存。"),
                     cx.listener(|m, _, _, cx| m.accept_target(cx)), cx))
-                .child(nav_card("back-to-list", "取消本应用修改", "", cx.listener(|m, _, _, cx| {
+                .child(nav_card("back-to-list", tr("取消本应用修改"), "", cx.listener(|m, _, _, cx| {
                     m.back_cleanup(); cx.notify();
                 }), cx));
         } else {
-            root = root.child(nav_card("save-cleanup", if list { "保存全部应用策略" } else { "保存全局规则" },
-                "按从上到下的顺序生效，校验失败时保留原设置。", cx.listener(|m, _, _, cx| m.save_cleanup(cx)), cx))
-                .child(nav_card("leave-cleanup", "不保存并返回…", "", cx.listener(|m, _, _, cx| {
+            root = root.child(nav_card("save-cleanup", if list { tr("保存全部应用策略") } else { tr("保存全局规则") },
+                tr("按从上到下的顺序生效，校验失败时保留原设置。"), cx.listener(|m, _, _, cx| m.save_cleanup(cx)), cx))
+                .child(nav_card("leave-cleanup", tr("不保存并返回…"), "", cx.listener(|m, _, _, cx| {
                     m.back_cleanup(); cx.notify();
                 }), cx));
         }
         if ignored {
-            return root.child(note("忽略模式暂不执行本应用的清洗规则，切回清洗可继续编辑。", cx)).into_any_element();
+            return root.child(note(tr("忽略模式暂不执行本应用的清洗规则，切回清洗可继续编辑。"), cx)).into_any_element();
         }
         if !list {
-            root = root.child(self.area("sample", "本地预览样本，仅试用这组规则，不保存样本", String::new(), 76., window, cx))
-                .child(nav_card("try-cleanup", "预览此组清洗结果", "", cx.listener(|m, _, _, cx| {
+            root = root.child(self.area("sample", tr("本地预览样本，仅试用这组规则，不保存样本"), String::new(), 76., window, cx))
+                .child(nav_card("try-cleanup", tr("预览此组清洗结果"), "", cx.listener(|m, _, _, cx| {
                     if let Some(edit) = &m.form.cleanup {
                         m.submit(Command::Preview(edit.rules.text(), m.value("sample", cx)), cx);
                     }

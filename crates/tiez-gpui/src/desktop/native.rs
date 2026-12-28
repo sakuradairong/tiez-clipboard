@@ -1,6 +1,7 @@
 //! A dedicated Win32 message loop owns the tray, popup menu and balloons.
 //! No database access or GPUI calls happen on this thread.
 
+use crate::i18n::tr;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::thread::JoinHandle;
@@ -253,7 +254,7 @@ impl State {
         data.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
         data.hIcon = self.icon;
         data.uCallbackMessage = CALLBACK;
-        copy_wide(&mut data.szTip, "TieZ · 左键切换显隐，右键菜单");
+        copy_wide(&mut data.szTip, tr("TieZ · 左键切换显隐，右键菜单"));
         if !Shell_NotifyIconW(if self.added { NIM_MODIFY } else { NIM_ADD }, &data).as_bool() {
             if self.added { let _ = Shell_NotifyIconW(NIM_DELETE, &data); }
             self.added = false;
@@ -319,13 +320,13 @@ impl State {
     unsafe fn menu(&self, hwnd: HWND) {
         let Ok(menu) = CreatePopupMenu() else { return; };
         let items = [
-            (SHOW, "显示主界面", false, true),
-            (SETTINGS, "桌面设置", false, true),
-            (AUTOSTART, "开机启动", self.autostart_enabled == Some(true), self.autostart_enabled.is_some()),
-            (SILENT, "静默启动", self.prefs.silent, true),
-            (NOTIFICATIONS, "系统通知", self.prefs.notifications, true),
-            (UPDATE, "检查更新", false, true),
-            (QUIT, "退出 贴汁", false, true),
+            (SHOW, tr("显示主界面"), false, true),
+            (SETTINGS, tr("桌面设置"), false, true),
+            (AUTOSTART, tr("开机启动"), self.autostart_enabled == Some(true), self.autostart_enabled.is_some()),
+            (SILENT, tr("静默启动"), self.prefs.silent, true),
+            (NOTIFICATIONS, tr("系统通知"), self.prefs.notifications, true),
+            (UPDATE, tr("检查更新"), false, true),
+            (QUIT, tr("退出 贴汁"), false, true),
         ];
         for (id, label, checked, enabled) in items {
             let text: Vec<u16> = label.encode_utf16().chain(Some(0)).collect();

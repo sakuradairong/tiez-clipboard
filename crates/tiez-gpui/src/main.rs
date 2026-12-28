@@ -30,6 +30,7 @@ mod ops;
 mod panel_options;
 mod preview;
 mod settings;
+mod i18n;
 mod smoke;
 mod source_icons;
 mod theme;
@@ -42,6 +43,7 @@ mod desktop;
 #[cfg(windows)]
 mod win32;
 
+use crate::i18n::tr;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -207,6 +209,7 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
 
     // Settings snapshot before the window exists (sync DB read at boot).
     let settings = assistant::ui_settings(&core).unwrap_or_default();
+    i18n::apply(&settings);
     let color_mode = settings.get("app.color_mode").cloned().unwrap_or_else(|| "system".into());
     let system_light = settings.get(win32::material::SYSTEM_LIGHT).is_some_and(|s| s == "true");
     let start_light = theme::prefers_light(&color_mode, system_light);
@@ -324,7 +327,7 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
                 .open_window(options, move |window, cx| {
                     let input = cx.new(|cx| {
                         gpui_component::input::InputState::new(window, cx)
-                            .placeholder("搜索剪贴板…")
+                            .placeholder(tr("搜索剪贴板…"))
                     });
                     cx.new(|cx| {
                         model::PanelModel::new(
