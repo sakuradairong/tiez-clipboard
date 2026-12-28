@@ -174,10 +174,7 @@ impl Cache {
         self.watermark = watermark;
         self.cursor = cursor;
         self.ready = ready;
-        if ready {
-            self.reviewing = false;
-            self.reader = None;
-        }
+        if ready { self.reviewing = false; }
         Ok(())
     }
 
@@ -361,13 +358,10 @@ impl Index {
             let (_, raw) = tracking::policy(&conn)?;
             drop(conn);
             let initial = self.initial.lock().map_err(|_| "搜索缓存状态不可用")?.take();
-            let (mut cache, count) = disk::open(
+            let (cache, count) = disk::open(
                 self.dir.get().ok_or("缺少索引目录")?, initial.as_deref(), version, Privacy::parse(raw)?,
                 worker.ok_or("索引正在关闭")?,
             )?;
-            if !cache.ready {
-                cache.reader = self.history.get().and_then(disk::History::reader);
-            }
             let conn = db.conn.lock().map_err(|_| "数据库锁不可用")?;
             tracking::count_start(&conn, count, version.1)?;
             drop(conn);
@@ -388,38 +382,48 @@ impl Index {
             cache.cursor = None;
             cache.ready = false;
             cache.reviewing = true;
-            cache.reader = self.history.get().and_then(disk::History::reader);
             return Ok(false);
         }
-        if finishing && !tracking::has_dirty(&conn)? { return Ok(true); }
-        let started = Instant::now();
-        let counted = finishing || tracking::count_step(&conn)?;
-        let dirty = tracking::has_dirty(&conn)?;
-        let rows = if let Some(reader) = cache.reader.as_ref().filter(|_| !dirty && !cache.ready) {
-            // This statement holds its own short WAL snapshot. Changes after
-            // has_dirty() remain in the transactional dirty set for the next
-            // step, including IDs behind the new cursor. No read transaction
-            // survives tokenization, an idle wait or the final checkpoint.
-            drop(conn);
-            match tracking::read(reader, cache.cursor, false, *batch, false) {
-                Ok(rows) => rows,
-                Err(_) => {
-                    cache.reader = None;
-                    return Ok(false);
-                }
-            }
+        let pending = tracking::pending(&conn, *batch)?;
+        let count = if finishing || !pending.is_empty() {
+            None
         } else {
-            let rows = tracking::read(&conn, cache.cursor, cache.ready, *batch, dirty)?;
-            drop(conn);
-            rows
+            tracking::CountWindow::next(&conn)?
         };
+        drop(conn);
+        if pending.is_empty() && (finishing || (cache.ready && count.is_none())) {
+            // Drop the WAL reader when caught up and before any checkpoint.
+            cache.reader = None;
+            return Ok(true);
+        }
+        if cache.reader.is_none() {
+            cache.reader = self.history.get().and_then(disk::History::reader);
+        }
+        let reader = cache.reader.as_ref().ok_or("无法取得历史只读连接")?;
+        let started = Instant::now();
+        let counted = if let Some(window) = count {
+            let part = window.read(reader)?;
+            match db.conn.try_lock() {
+                Ok(writer) => window.publish(&writer, part)?,
+                Err(TryLockError::WouldBlock) => false,
+                Err(_) => return Err("数据库锁不可用".into()),
+            }
+        } else { true };
+        // The tickets were copied before this WAL read. A subsequent edit
+        // either appears in this statement or is seen later, and its newer
+        // revision always survives publish(). No cursor or read transaction
+        // spans tokenization, an idle wait, or the final checkpoint.
+        let rows = tracking::read(reader, cache.cursor, cache.ready, *batch, &pending)?;
         let elapsed = started.elapsed();
         if elapsed > LOCK_BUDGET {
             *batch = (*batch / 2).max(1);
         } else if elapsed < LOCK_BUDGET / 2 {
             *batch = (*batch + 8).min(BATCH);
         }
-        let Batch::Rows { dirty, changes } = rows else { return Ok(counted); };
+        let Batch::Rows { dirty, changes } = rows else {
+            if counted { cache.reader = None; }
+            return Ok(counted);
+        };
         cache.apply(dirty, &changes)?;
         // Publish before the dirty IDs disappear. A lookup racing with this
         // commit will either include the dirty rows or discard its snapshot.

@@ -118,34 +118,56 @@ pub(super) fn count_start(conn: &Connection, saved: Option<i64>, data_version: i
 
 /// Counting is independent of the tokenizer cursor. A partly built cache can
 /// resume at any ID without skipping the prefix for retention purposes.
-pub(super) fn count_step(conn: &Connection) -> Result<bool> {
-    let (phase, bound): (i64, Option<i64>) = conn.query_row(
-        "SELECT phase, bound FROM temp.tiez_state", [], |r| Ok((r.get(0)?, r.get(1)?)),
-    )?;
-    if phase != 1 { return Ok(true); }
-    let from = if bound.is_some() { "WHERE id > ?1" } else { "" };
-    let mut stmt = conn.prepare_cached(&format!(
-        "SELECT max(id), coalesce(sum({}),0) FROM
-            (SELECT id, is_pinned, tags FROM main.clipboard_history NOT INDEXED
-             {from} ORDER BY id LIMIT 256)", super::super::migrations::PRUNABLE_HISTORY,
-    ))?;
-    let (last, delta): (Option<i64>, i64) =
-        stmt.query_row(rusqlite::params_from_iter(bound), |r| Ok((r.get(0)?, r.get(1)?)))?;
-    conn.execute(
-        "UPDATE temp.tiez_state SET prunable=prunable+?1, bound=?2, phase=1+(?2 IS NULL)",
-        params![delta, last],
-    )?;
-    Ok(last.is_none())
+pub(super) struct CountWindow {
+    bound: Option<i64>,
+    changes: i64,
+}
+
+impl CountWindow {
+    pub(super) fn next(writer: &Connection) -> Result<Option<Self>> {
+        use rusqlite::OptionalExtension;
+        writer.prepare_cached("SELECT bound, total_changes() FROM temp.tiez_state WHERE phase=1")?
+            .query_row([], |r| Ok(Self { bound: r.get(0)?, changes: r.get(1)? })).optional()
+    }
+
+    pub(super) fn read(&self, reader: &Connection) -> Result<(Option<i64>, i64)> {
+        let from = if self.bound.is_some() { "WHERE id > ?1" } else { "" };
+        reader.prepare_cached(&format!(
+            "SELECT max(id), coalesce(sum({}),0) FROM
+                (SELECT id, is_pinned, tags FROM main.clipboard_history NOT INDEXED
+                 {from} ORDER BY id LIMIT 256)", super::super::migrations::PRUNABLE_HISTORY,
+        ))?.query_row(rusqlite::params_from_iter(self.bound), |r| Ok((r.get(0)?, r.get(1)?)))
+    }
+
+    pub(super) fn publish(self, writer: &Connection, (last, delta): (Option<i64>, i64)) -> Result<bool> {
+        // A concurrent pin/unpin need not change the search revision.
+        // total_changes() also covers those writes and trigger side effects.
+        // If anything raced the WAL read, retry this prefix next time.
+        let published = writer.prepare_cached(
+            "UPDATE temp.tiez_state SET prunable=prunable+?1, bound=?2, phase=1+(?2 IS NULL)
+             WHERE phase=1 AND bound IS ?3 AND remaining>0 AND total_changes()=?4",
+        )?.execute(params![delta, last, self.bound, self.changes])?;
+        Ok(published == 1 && last.is_none())
+    }
 }
 
 pub(super) fn has_dirty(conn: &Connection) -> Result<bool> {
     conn.query_row("SELECT EXISTS(SELECT 1 FROM temp.tiez_dirty)", [], |r| r.get(0))
 }
 
-pub(super) fn read(conn: &Connection, cursor: Option<i64>, ready: bool, limit: i64, dirty: bool) -> Result<Batch> {
+pub(super) fn pending(writer: &Connection, limit: i64) -> Result<Vec<(i64, i64)>> {
+    let mut query = writer.prepare_cached("SELECT id, revision FROM temp.tiez_dirty ORDER BY id LIMIT ?1")?;
+    let rows = query.query_map([limit], |row| Ok((row.get(0)?, row.get(1)?)))?;
+    rows.collect()
+}
+
+pub(super) fn read(conn: &Connection, cursor: Option<i64>, ready: bool, limit: i64,
+                   pending: &[(i64, i64)]) -> Result<Batch> {
+    let dirty = !pending.is_empty();
     if !dirty && ready { return Ok(Batch::Idle); }
     let (columns, source) = if dirty {
-        ("d.id, d.revision", "temp.tiez_dirty d LEFT JOIN main.clipboard_history ch ON ch.id=d.id ORDER BY d.id")
+        ("json_extract(d.value,'$[0]'), json_extract(d.value,'$[1]')",
+         "json_each(?2) d LEFT JOIN main.clipboard_history ch ON ch.id=json_extract(d.value,'$[0]')")
     } else if cursor.is_some() {
         ("ch.id, 0", "main.clipboard_history ch WHERE ch.id > ?2 ORDER BY ch.id")
     } else {
@@ -160,7 +182,10 @@ pub(super) fn read(conn: &Connection, cursor: Option<i64>, ready: bool, limit: i
              CASE WHEN length(CAST(ch.preview AS BLOB))<=32768 THEN ch.preview END
          FROM {source} LIMIT ?1", public_history_payload_sql(),
     ))?;
-    let mut rows = if !dirty && cursor.is_some() {
+    let mut rows = if dirty {
+        let ids = serde_json::to_string(pending).map_err(|_| rusqlite::Error::InvalidQuery)?;
+        stmt.query(params![limit, ids])?
+    } else if cursor.is_some() {
         stmt.query(params![limit, cursor])?
     } else {
         stmt.query([limit])?
@@ -196,6 +221,10 @@ pub(super) fn read(conn: &Connection, cursor: Option<i64>, ready: bool, limit: i
             }
         };
         changes.push((id, revision, item));
+    }
+    if dirty {
+        if changes.is_empty() { return Err(rusqlite::Error::InvalidQuery); }
+        changes.sort_unstable_by_key(|&(id, _, _)| id);
     }
     Ok(Batch::Rows { dirty, changes })
 }
