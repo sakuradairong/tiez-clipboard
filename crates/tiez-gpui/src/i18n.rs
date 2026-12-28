@@ -412,7 +412,7 @@ pub fn tr(source: &str) -> &str {
         "本地 JSON 交换" => ("本機 JSON 交換", "Local JSON exchange"),
         "仅使用上方数据目录的 exchange 子目录。文件是明文，请妥善保管。每页至多 512 条公开文本、代码或链接（4 MiB）。偏好仅含界面和常用操作（32 KiB），不含凭据、背景文件、同步或隐私配置。" => ("只使用上方目錄的 exchange 子目錄。請妥善保管明文檔。每頁最多 512 筆公開文字、程式碼或連結（4 MiB）。偏好僅含介面和常用操作（32 KiB），不含憑證、背景檔案、同步或隱私設定。", "Files in the exchange subfolder are unencrypted. Keep them safe. Each page holds up to 512 public text, code or link entries (4 MiB). Preferences (32 KiB) omit credentials, background files, sync and privacy settings."),
         "将应用原版外观配置（AppearanceProfile），保留本机背景文件与原生材质开关。不得包含背景路径、CSS 或脚本。" => ("套用原版外觀設定，保留本機背景檔案與材質開關。不接受背景路徑、CSS 或指令碼。", "Apply a legacy AppearanceProfile and keep the local background and material switch. No background paths, CSS or scripts."),
-        "将添加为普通历史，启用云同步时记录也会参与同步。不会替换同类重复条目。" => ("將加入一般紀錄，啟用雲端同步時也會同步。不取代重複項目。", "Adds ordinary history entries which will sync if enabled. Duplicates are kept unchanged."),
+        "将添加到本机历史，跳过同类重复条目。标记为 JSON 导入的正文不会上传到云端或发送给 AI。" => ("將加入本機紀錄，略過同類重複項目。標示為 JSON 匯入的內文不會上傳到雲端或傳送給 AI。", "Adds entries to local history and skips duplicates of the same type. Text marked as a JSON import is excluded from cloud uploads and AI requests."),
         "将更新文件中指定的界面、声音和粘贴偏好。保留热键、遮罩、账户、网络、隐私和原生材质开关。" => ("更新檔案指定的介面、音效與貼上偏好。保留快速鍵、遮罩、帳戶、網路、隱私和原生材質開關。", "Update display, sound and paste preferences only. Keep shortcuts, masking, accounts, network, privacy and native materials."),
         "确认导入" => ("確認匯入", "Confirm import"),
         "文件名，如 history-1.json（导出不会覆盖）" => ("檔名，如 history-1.json（匯出不覆寫）", "File name, e.g. history-1.json (never overwritten)"),

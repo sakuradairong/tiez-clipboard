@@ -110,7 +110,7 @@ impl SettingsModel {
         if let Some((action, name)) = self.form.import.clone() {
             let warning = match action {
                 Action::ImportTheme => tr("将应用原版外观配置（AppearanceProfile），保留本机背景文件与原生材质开关。不得包含背景路径、CSS 或脚本。"),
-                Action::ImportHistory => tr("将添加为普通历史，启用云同步时记录也会参与同步。不会替换同类重复条目。"),
+                Action::ImportHistory => tr("将添加到本机历史，跳过同类重复条目。标记为 JSON 导入的正文不会上传到云端或发送给 AI。"),
                 _ => tr("将更新文件中指定的界面、声音和粘贴偏好。保留热键、遮罩、账户、网络、隐私和原生材质开关。"),
             };
             group = group.child(note(format!("{} · exchange/{name}\n{warning}", tr("准备导入")), cx))
