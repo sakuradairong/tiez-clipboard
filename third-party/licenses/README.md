@@ -1,9 +1,9 @@
 # Local license supplements
 
-These files supplement the exact fourteen crate/version pairs listed in
-`catalog.json`. They do **not** relabel every missing upstream file as recovered.
-They are read into the installed `DEPENDENCY-LICENSES.txt`; the catalog is also
-installed as `LICENSE-PROVENANCE.json`.
+These files supplement the seventeen exact crate versions listed in
+`catalog.json`. The installed `DEPENDENCY-LICENSES.txt` includes their available
+notices and terms. The catalog, installed as `LICENSE-PROVENANCE.json`, records
+which upstream files are still missing.
 
 Sources were read locally from the Cargo registry cache
 `index.crates.io-1949cf8c6b5b557f`. No network fetch, package execution, test or
@@ -28,6 +28,14 @@ copyright statement.
   `error-code 3.4.0/LICENSE`, applicable to the exact clipboard-win version's
   explicit BSL-1.0 grant. Its binary-object-code exception is preserved. It is
   not represented as clipboard-win's missing original root file.
+- `rumqttc 0.25.1` declares Apache-2.0 in its published manifest. The bundle
+  includes the standard Apache terms described above. Its original root
+  LICENSE and any NOTICE remain unconfirmed.
+- `pharos 0.5.3` and `ws_stream_tungstenite 0.15.0` declare the Unlicense.
+  Their published manifests and README license sections are preserved.
+  `common/Unlicense.txt` supplies the standard text from the cached
+  `async_io_stream 0.3.3/LICENSE`. Separate original license files for these
+  two packages remain unavailable.
 - `common/MIT-terms.txt` is the verbatim grant/disclaimer fragment starting at
   `Permission is hereby granted` from the local rust-i18n license. It deliberately
   does not attach Longbridge's copyright to SeaHash or Taffy. It supplies standard

@@ -26,6 +26,13 @@ See the [local provenance notes](third-party/licenses/README.md) and
 [follow-up report](docs/stage4-license-session-followup.md). No missing year,
 copyright holder or project-specific license text has been invented.
 
+The MQTT and WebSocket dependencies add three exact versions to the catalog.
+`rumqttc 0.25.1` declares Apache-2.0. `pharos 0.5.3` and
+`ws_stream_tungstenite 0.15.0` declare the Unlicense. The bundle preserves the
+available package declarations and source notices alongside the standard terms.
+The original project license files and any applicable upstream NOTICE still
+need review before public distribution.
+
 Key libraries include GPUI (Apache-2.0), gpui-component (Apache-2.0), SQLite and its
 Rust bindings, Windows bindings, image codecs, OCR/QR libraries and the established
 Minisign verifier. Their licenses are independent of TieZ's license. GPUI asset
