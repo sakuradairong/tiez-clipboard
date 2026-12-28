@@ -302,14 +302,24 @@ impl Index {
         Some(reader)
     }
 
-    fn candidates(&self, term: &str, tag_only: bool) -> Option<Snapshot> {
+    fn candidates(&self, term: &str, tag_only: bool, cancel: &Arc<AtomicBool>) -> Option<Snapshot> {
         let cache = self.cache.try_lock().ok()?;
-        if self.broken.load(Ordering::Acquire) { return None; }
-        cache.as_ref()?.candidates(term, tag_only, self.serial.load(Ordering::Acquire))
-            .unwrap_or_else(|_| {
+        if self.broken.load(Ordering::Acquire) || cancel.load(Ordering::Acquire) { return None; }
+        let cache = cache.as_ref()?;
+        // The cache mutex excludes all index writes until we remove the
+        // callback. A cancelled lookup is not evidence of corruption.
+        let stop = cancel.clone();
+        cache.conn.progress_handler(2048, Some(move || stop.load(Ordering::Acquire)));
+        let result = cache.candidates(term, tag_only, self.serial.load(Ordering::Acquire));
+        cache.conn.progress_handler(0, None::<fn() -> bool>);
+        result.unwrap_or_else(|err| {
+            let interrupted = err.downcast_ref::<rusqlite::Error>()
+                .and_then(|e| e.sqlite_error_code()) == Some(rusqlite::ErrorCode::OperationInterrupted);
+            if !interrupted || !cancel.load(Ordering::Acquire) {
                 self.broken.store(true, Ordering::Release);
-                None
-            })
+            }
+            None
+        })
     }
 
     fn revision(&self, conn: &Connection, ids: &Snapshot) -> Option<i64> {
@@ -323,14 +333,15 @@ impl Index {
     /// DPAPI all run without the write lock. On a race keep the already
     /// consistent reader, discard acceleration and use the original SQL.
     pub(super) fn reader(
-        &self, writer: &Mutex<Connection>, term: &str, tag_only: bool,
+        &self, writer: &Mutex<Connection>, term: &str, tag_only: bool, cancel: &Arc<AtomicBool>,
     ) -> std::result::Result<Option<(Connection, Option<Candidates>)>, String> {
         if self.history.get().is_none() { return Ok(None); }
-        let before = self.candidates(term, tag_only).and_then(|ids| {
+        let before = self.candidates(term, tag_only, cancel).and_then(|ids| {
             let conn = writer.try_lock().ok()?;
             let revision = self.revision(&conn, &ids)?;
             Some((ids, revision))
         });
+        if cancel.load(Ordering::Acquire) { return Ok(None); }
         // A short WAL transition should not turn a large SQL fallback into
         // a scan (or a decrypt loop) under the capture mutex. Retry only
         // an independently validated reader, never a new database.

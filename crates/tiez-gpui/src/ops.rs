@@ -4,7 +4,8 @@
 //! settle sleeps).
 //!
 //! Every request posts exactly one reply to the UI channel; the UI never
-//! blocks on storage.
+//! blocks on storage. The panel allows one interruptible read-only search
+//! at a time. It is admitted here, but does not hold up later paste requests.
 
 use std::collections::HashMap;
 use std::sync::mpsc::{Receiver, Sender};
@@ -29,7 +30,10 @@ pub enum OpRequest {
         limit: i32, offset: i32, content_type: Option<String>,
         anchor: Option<(i32, i64, i64, i64)>, epoch: u64,
     },
-    Search { term: String, limit: i32, tag_only: bool, epoch: u64 },
+    Search {
+        term: String, limit: i32, tag_only: bool, epoch: u64,
+        cancel: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    },
     TagItems { tag: String, epoch: u64 },
     Content { id: i64, ticket: u64, rich: bool },
     CopyEntry { id: i64, epoch: u32 },
@@ -197,6 +201,30 @@ fn worker_loop(
     runtime: &'static tokio::runtime::Runtime,
 ) {
     while let Ok(req) = rx.recv() {
+        if let OpRequest::Search { term, limit, tag_only, epoch, cancel } = req {
+            use crate::extensions::shutdown::{self, WriteKind};
+            // Keep admission up to and including the last WAL reader drop.
+            // Always send the completion, even on cancellation: the panel
+            // coalesces any intervening events into one replacement load.
+            let guard = shutdown::try_enter(WriteKind::Other);
+            let ui = ui_tx.clone();
+            let source = core.clone();
+            runtime.spawn_blocking(move || {
+                let result = if guard.is_some() && !shutdown::requested() {
+                    source.search_interruptible(term.clone(), limit, tag_only, &cancel)
+                } else { Ok(None) };
+                let (entries, incomplete, error) = match result {
+                    Ok(Some((entries, incomplete))) => (entries, incomplete, None),
+                    Ok(None) => (Vec::new(), false, None),
+                    Err(e) => (Vec::new(), false, Some(e.to_string())),
+                };
+                let _ = ui.try_send(UiMsg::Op(OpReply::SearchDone {
+                    entries, term, tag_only, epoch, error, incomplete,
+                }));
+                drop(guard);
+            });
+            continue;
+        }
         if let OpRequest::OpenDefault { id, epoch, active, mode: OpenMode::Choose } = req {
             // The modal Windows picker must not monopolize the ops queue.
             // Hold admission through the shell call and its temp cleanup.
@@ -259,7 +287,8 @@ fn handle(
     requeue: &Sender<OpRequest>,
 ) -> OpReply {
     match req {
-        OpRequest::Assistant(_) | OpRequest::CheckModel(..) | OpRequest::Relay { .. } => unreachable!("handled in the worker loop"),
+        OpRequest::Assistant(_) | OpRequest::CheckModel(..) | OpRequest::Search { .. }
+        | OpRequest::Relay { .. } => unreachable!("handled in the worker loop"),
         OpRequest::CopyAnswer { output, epoch, sequence } => OpReply::Copied {
             epoch, result: runtime.block_on(core.copy_assistant_result(&output.origin, &output.text, sequence))
                 .map_err(|e| e.to_string()),
@@ -378,19 +407,6 @@ fn handle(
                     db_rows: 0,
                     epoch,
                     error: Some(e.to_string()),
-                },
-            }
-        }
-        OpRequest::Search { term, limit, tag_only, epoch } => {
-            match core.search_with_status(term.clone(), limit, tag_only) {
-                Ok((entries, incomplete)) => OpReply::SearchDone { entries, term, tag_only, epoch, error: None, incomplete },
-                Err(e) => OpReply::SearchDone {
-                    entries: Vec::new(),
-                    term,
-                    tag_only,
-                    epoch,
-                    error: Some(e.to_string()),
-                    incomplete: false,
                 },
             }
         }

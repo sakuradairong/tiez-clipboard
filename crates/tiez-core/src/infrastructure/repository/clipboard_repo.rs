@@ -217,34 +217,52 @@ impl SqliteClipboardRepository {
         limit: i32,
         tag_only: bool,
     ) -> Result<(Vec<ClipboardEntry>, bool), String> {
+        self.search_interruptible(query, limit, tag_only, &Arc::default())
+    }
+
+    pub(crate) fn search_interruptible(
+        &self, query: &str, limit: i32, tag_only: bool,
+        cancel: &Arc<std::sync::atomic::AtomicBool>,
+    ) -> Result<(Vec<ClipboardEntry>, bool), String> {
         let _interactive = super::search_index::InteractiveSearch::begin();
         let term = query.trim().to_lowercase();
-        if term.is_empty() {
+        let cancelled = || cancel.load(std::sync::atomic::Ordering::Acquire);
+        if term.is_empty() || cancelled() {
             return Ok((Vec::new(), false));
         }
 
-        if let Some((reader, candidates)) = self.index.reader(&self.conn, &term, tag_only)? {
+        if let Some((reader, candidates)) = self.index.reader(&self.conn, &term, tag_only, cancel)? {
+            if cancelled() { return Ok((Vec::new(), false)); }
+            // This connection belongs to just this search. Never interrupt
+            // main: that would also risk aborting an unrelated writer.
+            let stop = cancel.clone();
+            reader.progress_handler(2048, Some(move || stop.load(std::sync::atomic::Ordering::Acquire)));
             if let Some(ids) = candidates {
-                if let Ok(found) = self.search_snapshot(&reader, term.clone(), limit, tag_only, Some(ids)) {
+                if let Ok(found) = self.search_snapshot(&reader, term.clone(), limit, tag_only, Some(ids), cancelled) {
+                    if cancelled() { return Ok((Vec::new(), false)); }
                     if !tag_only { self.index.record_search(true); }
                     return Ok(found);
                 }
             }
-            let found = self.search_snapshot(&reader, term, limit, tag_only, None)
-                .map_err(|_| "读取历史搜索结果失败，请稍后重试。".to_string())?;
+            if cancelled() { return Ok((Vec::new(), false)); }
+            let found = self.search_snapshot(&reader, term, limit, tag_only, None, cancelled);
+            if cancelled() { return Ok((Vec::new(), false)); }
+            let found = found.map_err(|_| "读取历史搜索结果失败，请稍后重试。".to_string())?;
             if !tag_only { self.index.record_search(false); }
             return Ok(found);
         }
         // Hosts without an independently bound file retain the original SQL path.
+        if cancelled() { return Ok((Vec::new(), false)); }
         let conn = self.conn.lock().map_err(|e| e.to_string())?;
-        let result = self.search_snapshot(&conn, term, limit, tag_only, None);
+        if cancelled() { return Ok((Vec::new(), false)); }
+        let result = self.search_snapshot(&conn, term, limit, tag_only, None, cancelled);
         if !tag_only && result.is_ok() { self.index.record_search(false); }
         result
     }
 
     fn search_snapshot(
         &self, conn: &Connection, term: String, limit: i32, tag_only: bool,
-        candidates: Option<super::search_index::Candidates>,
+        candidates: Option<super::search_index::Candidates>, cancelled: impl Fn() -> bool,
     ) -> Result<(Vec<ClipboardEntry>, bool), String> {
         let mut results: Vec<ClipboardEntry> = Vec::new();
         let mut seen: HashSet<i64> = HashSet::new();
@@ -342,6 +360,7 @@ impl SqliteClipboardRepository {
             .map_err(|e| e.to_string())?;
 
         for row in rows {
+            if cancelled() { return Ok((Vec::new(), false)); }
             let entry = row.map_err(|err| err.to_string())?;
             if seen.insert(entry.id) { results.push(entry); }
         }
@@ -398,6 +417,7 @@ impl SqliteClipboardRepository {
 
                 let mut scanned = false;
                 for entry in rows {
+                    if cancelled() { return Ok((Vec::new(), false)); }
                     let (mut entry, known) = entry.map_err(|err| err.to_string())?;
                     cursor = Some((entry.timestamp, entry.id));
                     scanned = true;

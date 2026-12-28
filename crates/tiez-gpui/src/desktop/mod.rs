@@ -482,6 +482,7 @@ fn begin_shutdown(model: &mut PanelModel, install: bool, window: &mut Window, cx
     if model.desktop.quitting || model.desktop.recovering.is_some() { return; }
     let deadline = std::time::Instant::now() + crate::extensions::shutdown::EXIT_DRAIN_TIMEOUT;
     model.desktop.quitting = true;
+    model.stop_search();
     model.set_aux_quitting(true, cx);
     model.release_gallery(cx);
     model.desktop.open = true;

@@ -51,6 +51,13 @@ impl Core {
         history::search_clipboard_history_with_status(&self.db, &self.session, term, limit, Some(tag_only))
     }
 
+    pub fn search_interruptible(
+        &self, term: String, limit: i32, tag_only: bool, cancel: &std::sync::Arc<std::sync::atomic::AtomicBool>,
+    ) -> AppResult<Option<(Vec<ClipboardEntry>, bool)>> {
+        let result = history::search_interruptible(&self.db, &self.session, term, limit, tag_only, cancel);
+        if cancel.load(Ordering::Acquire) { Ok(None) } else { result.map(Some) }
+    }
+
     pub fn search_cache_status(&self) -> String {
         self.db.repo.index.status()
     }

@@ -298,6 +298,7 @@ pub struct PanelModel {
     pub loading: bool,
     /// A load was requested while one was in flight: re-request on reply.
     pending_reload: bool,
+    search_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     requested_list: Option<ListRevision>,
     displayed_list: Option<ListRevision>,
     /// Positive rows still represent the same database prefix. A capture or
@@ -465,6 +466,7 @@ impl PanelModel {
             has_more: false,
             loading: false,
             pending_reload: false,
+            search_cancel: None,
             requested_list: None,
             displayed_list: None,
             history_prefix_clean: false,
@@ -739,6 +741,7 @@ impl PanelModel {
                 }
             }
             WinEvent::PanelHidden => {
+                self.stop_search();
                 if matches!(&self.overlay, Overlay::Assistant(_)) { self.overlay = Overlay::None; }
                 self.invalidate_list_actions();
                 // Core-initiated hide (paste flow): mirror the state so the
@@ -788,7 +791,15 @@ impl PanelModel {
         std::mem::take(&mut self.pending_reload)
     }
 
+    pub(crate) fn stop_search(&self) {
+        if let Some(cancel) = &self.search_cancel {
+            cancel.store(true, std::sync::atomic::Ordering::Release);
+        }
+    }
+
     pub(crate) fn reset_interrupted_loads(&mut self) {
+        self.stop_search();
+        self.search_cancel = None;
         self.request_epoch = self.request_epoch.wrapping_add(1);
         self.loading = false;
         self.pending_reload = false;
@@ -807,12 +818,16 @@ impl PanelModel {
         self.history_prefix_clean = false;
         let displayed = self.displayed_list.take();
         if self.loading {
+            self.stop_search();
             if let Some(request) = &mut self.requested_list {
                 request.selected_id = None;
             }
             self.pending_reload = true;
             return;
         }
+        // A fresh summon clears the query. While hidden there is no need
+        // to re-run a search for each clipboard notification.
+        if !self.query.is_empty() && (!self.visible || self.desktop.quitting) { return; }
         self.loading = true;
         self.history_changed_during_load = false;
         self.history_anchor = None;
@@ -828,11 +843,14 @@ impl PanelModel {
                 .map(|&index| self.entries[index].id),
         });
         let req = if !self.query.is_empty() {
+            let cancel = Arc::default();
+            self.search_cancel = Some(Arc::clone(&cancel));
             OpRequest::Search {
                 term: self.query.clone(),
                 limit: 500,
                 tag_only: self.tag_only,
                 epoch,
+                cancel,
             }
         } else if let Category::Tag(tag) = &self.category {
             OpRequest::TagItems { tag: tag.clone(), epoch }
@@ -850,6 +868,7 @@ impl PanelModel {
         };
         if self.ops_tx.send(req).is_err() {
             self.loading = false;
+            self.search_cancel = None;
             self.requested_list = None;
             self.status_hint = Some("列表加载失败，操作线程已停止。".into());
         }
@@ -1176,6 +1195,7 @@ impl PanelModel {
     }
 
     fn remove_entry(&mut self, id: i64, cx: &mut Context<Self>) {
+        self.stop_search();
         self.thumbnails.invalidate(id, None, cx);
         if self.hover_entry_id == Some(id) {
             self.hover_preview_ended(cx);
@@ -1321,8 +1341,10 @@ impl PanelModel {
                 if epoch != self.request_epoch {
                     return; // stale
                 }
+                let cancelled = self.search_cancel.take().is_none_or(|c| c.load(std::sync::atomic::Ordering::Acquire));
                 let reload = self.finish_load();
-                if reload { self.request_list(); return; }
+                if reload || self.history_changed_during_load { self.request_list(); return; }
+                if cancelled { self.requested_list = None; return; }
                 if let Some(e) = error {
                     self.status_hint = Some(format!("搜索失败: {e}"));
                     cx.notify();
@@ -1341,7 +1363,7 @@ impl PanelModel {
                     return; // stale
                 }
                 let reload = self.finish_load();
-                if reload { self.request_list(); return; }
+                if reload || self.history_changed_during_load { self.request_list(); return; }
                 if let Some(e) = error {
                     self.status_hint = Some(format!("标签筛选失败: {e}"));
                     cx.notify();
@@ -2870,6 +2892,7 @@ impl PanelModel {
             cancelled.store(true, std::sync::atomic::Ordering::Release);
         }
         self.panel_epoch = win32::outside::watch(false, self.desktop.event_sender());
+        self.stop_search();
         self.tools_open = false;
         self.overlay = Overlay::None;
         self.extensions.editing = None;

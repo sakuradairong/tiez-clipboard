@@ -8,6 +8,7 @@ use crate::services::clipboard::{
     build_entry_preview, derive_rich_text_content, truncate_entry_for_ui,
 };
 use std::collections::HashSet;
+use std::sync::{atomic::{AtomicBool, Ordering}, Arc};
 
 pub(crate) fn prepare_panel_entry(mut item: ClipboardEntry) -> ClipboardEntry {
     if item.is_code_placeholder() {
@@ -170,17 +171,25 @@ pub fn search_clipboard_history_with_status(
     limit: i32,
     tag_only: Option<bool>,
 ) -> AppResult<(Vec<ClipboardEntry>, bool)> {
-    let is_tag_only = tag_only.unwrap_or(false);
-    let (mut history, incomplete) = state.repo.search_with_status(&search_term, limit, is_tag_only)?;
+    search_interruptible(state, session, search_term, limit, tag_only.unwrap_or(false), &Arc::default())
+}
 
+pub(crate) fn search_interruptible(
+    state: &DbState, session: &SessionHistory, search_term: String, limit: i32,
+    is_tag_only: bool, cancel: &Arc<AtomicBool>,
+) -> AppResult<(Vec<ClipboardEntry>, bool)> {
+    let (mut history, incomplete) = state.repo.search_interruptible(&search_term, limit, is_tag_only, cancel)?;
+
+    if cancel.load(Ordering::Acquire) { return Ok((Vec::new(), false)); }
     let term = search_term.trim().to_lowercase();
     if term.is_empty() || limit <= 0 { return Ok((Vec::new(), incomplete)); }
-    let session_items = session.0.lock().unwrap();
+    let session_items = session.0.lock()?;
     let mut seen = HashSet::new();
     if !session_items.is_empty() {
         seen.extend(history.iter().map(|item| item.id));
     }
     for item in session_items.iter().rev() {
+        if cancel.load(Ordering::Acquire) { return Ok((Vec::new(), false)); }
         if item.source_app == super::clipboard::CODE_SOURCE && session_items.is_privacy_pending(item.id) { continue; }
         let matches = if is_tag_only {
             item.tags.iter().any(|t| t.to_lowercase().contains(&term))
@@ -201,7 +210,12 @@ pub fn search_clipboard_history_with_status(
         history.truncate(limit as usize);
     }
 
-    Ok((history.into_iter().map(prepare_panel_entry).collect(), incomplete))
+    let mut cards = Vec::with_capacity(history.len());
+    for entry in history {
+        if cancel.load(Ordering::Acquire) { return Ok((Vec::new(), false)); }
+        cards.push(prepare_panel_entry(entry));
+    }
+    Ok((cards, incomplete))
 }
 
 pub fn delete_clipboard_entry(
