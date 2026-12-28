@@ -602,6 +602,15 @@ pub fn tr(source: &str) -> &str {
             "僅可手動下載已簽署的 GPUI 安裝程式，安裝前還需確認。",
             "Only signed GPUI packages can be downloaded manually. Installation requires confirmation.",
         ),
+        "从本机注册的应用中选择" => ("從本機註冊的應用程式中選取", "Choose a registered application"),
+        "按需读取程序名，不读取启动命令。也可以直接填写上面的输入框。" => ("按需讀取程式名稱，不讀取啟動指令。也可直接填寫上方欄位。", "Lists program names on request. Launch commands stay private. You can also use the fields above."),
+        "选择来源应用" => ("選擇來源應用程式", "Choose a source application"),
+        "选择后将替换草稿中的应用名并清空路径。这里仅列出已注册的程序名，找不到时可返回手动填写。" => ("選取後會替換草稿中的程式名稱並清空路徑。這裡只列出已註冊的程式名稱，找不到時可返回手動填寫。", "Choosing a name replaces the draft name and clears its path. Only registered names are listed. Go back to enter one manually."),
+        "取消选择" => ("取消選擇", "Cancel selection"),
+        "搜索程序名" => ("搜尋程式名稱", "Search program names"),
+        "筛选应用" => ("篩選應用程式", "Filter applications"),
+        "正在读取应用名…" => ("正在讀取程式名稱…", "Reading application names…"),
+        "未找到匹配的程序名，请调整筛选或手动填写。" => ("找不到符合的程式名稱，請調整篩選或手動填寫。", "No matching names. Adjust the filter or enter a name manually."),
         _ => return source,
     };
     if language == EN { en } else { tw }

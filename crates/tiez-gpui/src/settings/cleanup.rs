@@ -3,6 +3,7 @@
 use super::{advanced::{POLICIES, RULES}, *};
 use serde_json::{Value, json};
 use tiez_core::services::clipboard::AppCleanupPolicy;
+mod apps;
 
 const IGNORE: &str = "__IGNORE_CAPTURE__";
 const KINDS: [(&str, &str); 7] = [
@@ -74,6 +75,7 @@ pub(super) struct Editor {
     policies: Option<Vec<Value>>,
     page: usize,
     target: Option<Target>,
+    apps: Option<apps::Picker>,
     rules: Rules,
     discard: bool,
 }
@@ -162,7 +164,9 @@ impl SettingsModel {
         if self.form.busy { return; }
         self.hint = None;
         let Some(edit) = &mut self.form.cleanup else { return; };
-        if edit.rules.edit.take().is_some() {
+        if edit.apps.take().is_some() {
+            self.form.fields.remove("app-filter");
+        } else if edit.rules.edit.take().is_some() {
             for key in ["rule-label", "rule-pattern", "rule-replace"] { self.form.fields.remove(key); }
         } else if edit.target.take().is_some() {
             edit.rules = Rules::default();
@@ -327,6 +331,8 @@ impl SettingsModel {
         v_flex().flex_none().w_full().gap_2()
             .child(self.field("target-name", tr("来源应用名或 /正则/"), name, false, window, cx))
             .child(self.field("target-path", tr("应用路径或 /正则/（可选）"), path, false, window, cx))
+            .child(nav_card("choose-registered-app", tr("从本机注册的应用中选择"), tr("按需读取程序名，不读取启动命令。也可以直接填写上面的输入框。"),
+                cx.listener(|m, _, _, cx| m.show_apps(cx)), cx))
             .child(note(tr("仅用于匹配，名称、程序文件名或路径任一命中即可。只对文字内容执行替换，忽略可用于全部类型。"), cx))
             .child(h_flex().w_full().flex_wrap().gap_1()
                 .child(chip("policy-enabled", if enabled { tr("已启用 ✓") } else { tr("已停用") }, enabled,
@@ -412,6 +418,7 @@ impl SettingsModel {
 
     pub(super) fn render_cleanup(&mut self, window: &mut Window, cx: &mut Context<Self>) -> AnyElement {
         let Some(edit) = &self.form.cleanup else { return div().into_any_element(); };
+        if edit.apps.is_some() { return self.app_picker(window, cx); }
         let list = edit.list();
         let target = edit.target.is_some();
         let ignored = edit.target.as_ref().is_some_and(|t| t.policy.action == "ignore");
