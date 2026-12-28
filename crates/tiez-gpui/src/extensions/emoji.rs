@@ -49,10 +49,9 @@ fn supported(path: &Path) -> bool {
 // The setting is the enrollment list. Never discover arbitrary files on disk,
 // including abandoned staging files and failed unpublished writes.
 fn registered(core: &Core) -> Result<Vec<String>, String> {
-    let settings = tiez_core::services::settings::get_settings(&core.db)
-        .map_err(|_| "无法读取表情收藏设置。")?;
-    let mut paths = settings
-        .get(FAVORITES_KEY)
+    use tiez_core::infrastructure::repository::settings_repo::SettingsRepository;
+    let mut paths = core.db.settings_repo.get(FAVORITES_KEY)
+        .map_err(|_| "无法读取表情收藏设置。")?.as_deref()
         .map(|raw| serde_json::from_str::<Vec<String>>(raw))
         .transpose()
         .map_err(|_| "收藏记录格式异常，已保留原设置。")?

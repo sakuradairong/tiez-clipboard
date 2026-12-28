@@ -223,7 +223,14 @@ pub fn now_ms() -> i64 {
 }
 
 fn load_config(core: &Core) -> Result<Config, String> {
-    let map = tiez_core::services::settings::get_settings(&core.db).map_err(|e| e.to_string())?;
+    let map = core.db.settings_repo.connection_options(&[
+        "cloud_sync_enabled", "cloud_sync_auto", "cloud_sync_webdav_url", "cloud_sync_server",
+        "cloud_sync_provider", "cloud_sync_webdav_username", "cloud_sync_api_key",
+        "cloud_sync_webdav_password", "cloud_sync_webdav_base_path", "cloud_sync_interval_sec",
+        "cloud_sync_snapshot_interval_min", "cloud_sync_cursor", "cloud_sync_content_prefs", "app.anon_id",
+    ]).map_err(|_| tiez_core::error::AppError::Encryption(
+        "无法读取云同步配置或凭据，请核对 Windows 账户和连接设置。".into(),
+    ).to_string())?;
     let enabled = map.get("cloud_sync_enabled").map(|v| v == "true").unwrap_or(false);
     let auto_sync = map.get("cloud_sync_auto").map(|v| v != "false").unwrap_or(true);
     let webdav_url = map.get("cloud_sync_webdav_url").cloned().unwrap_or_default();

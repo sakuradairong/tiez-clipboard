@@ -45,7 +45,7 @@ pub enum Lane {
     Ocr,
 }
 
-/// The one text field shared by the extension forms.
+/// Each edit owns a fresh input, including its undo history.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Field {
     WebdavUrl,
@@ -82,7 +82,7 @@ impl Field {
         match self {
             Field::WebdavUrl => Some("cloud_sync_webdav_url"),
             Field::WebdavUser => Some("cloud_sync_webdav_username"),
-            Field::WebdavPassword => Some("cloud_sync_webdav_password"),
+            Field::WebdavPassword => None,
             Field::WebdavBase => Some("cloud_sync_webdav_base_path"),
             Field::Interval => Some("cloud_sync_interval_sec"),
             Field::Snapshot => Some("cloud_sync_snapshot_interval_min"),
@@ -93,19 +93,19 @@ impl Field {
     }
 }
 
-/// Explicit relay secret. Debug output never includes the value.
+/// Explicit credential. Debug output never includes the value.
 #[derive(Clone)]
-pub struct RelaySecret(String);
+pub struct Secret(String);
 
-impl From<String> for RelaySecret {
+impl From<String> for Secret {
     fn from(value: String) -> Self {
         Self(value)
     }
 }
 
-impl std::fmt::Debug for RelaySecret {
+impl std::fmt::Debug for Secret {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter.write_str("RelaySecret")
+        formatter.write_str("Secret")
     }
 }
 
@@ -115,6 +115,7 @@ pub enum Request {
     Boot,
     Pulse,
     Save { key: String, value: String },
+    WebdavPassword(Secret),
     CloudNow,
     TransferToggle { enabled: bool, port: u16 },
     TransferIp { ip: String },
@@ -129,7 +130,7 @@ pub enum Request {
     Copy { text: String },
     RelayStatus,
     RelayGenerate,
-    RelayStore { value: RelaySecret },
+    RelayStore { value: Secret },
     RelayClear,
     RelayMigrate,
 }
@@ -162,8 +163,7 @@ impl Reply {
 /// Panel-owned extension state. Background work goes through [`perform`].
 pub struct Hub {
     pub lane: Option<Lane>,
-    pub editing: Option<Field>,
-    pub draft: Entity<InputState>,
+    pub editing: Option<(Field, Entity<InputState>)>,
     pub booted: bool,
     pub cloud_enabled: bool,
     pub cloud_auto: bool,
@@ -171,7 +171,7 @@ pub struct Hub {
     pub snapshot_min: String,
     pub webdav_url: String,
     pub webdav_user: String,
-    pub webdav_password: String,
+    pub webdav_password_set: bool,
     pub webdav_base: String,
     pub sync_text: bool,
     pub sync_image: bool,
@@ -197,11 +197,10 @@ pub struct Hub {
 }
 
 impl Hub {
-    pub fn new(draft: Entity<InputState>) -> Self {
+    pub fn new() -> Self {
         Self {
             lane: None,
             editing: None,
-            draft,
             booted: false,
             cloud_enabled: false,
             cloud_auto: true,
@@ -209,7 +208,7 @@ impl Hub {
             snapshot_min: "720".into(),
             webdav_url: String::new(),
             webdav_user: String::new(),
-            webdav_password: String::new(),
+            webdav_password_set: false,
             webdav_base: "tiez-sync".into(),
             sync_text: true,
             sync_image: true,
@@ -251,6 +250,7 @@ impl Hub {
     }
 
     pub fn open(&mut self, lane: Lane) {
+        self.editing = None;
         self.lane = Some(lane);
     }
 
@@ -274,7 +274,7 @@ impl Hub {
         self.snapshot_min = map.get("cloud_sync_snapshot_interval_min").cloned().unwrap_or_else(|| "720".into());
         self.webdav_url = map.get("cloud_sync_webdav_url").cloned().unwrap_or_default();
         self.webdav_user = map.get("cloud_sync_webdav_username").cloned().unwrap_or_default();
-        self.webdav_password = map.get("cloud_sync_webdav_password").cloned().unwrap_or_default();
+        self.webdav_password_set = flag("runtime.webdav_password_set", false);
         self.webdav_base = map.get("cloud_sync_webdav_base_path").cloned().filter(|v| !v.is_empty()).unwrap_or_else(|| "tiez-sync".into());
         if let Some(raw) = map.get("cloud_sync_content_prefs") {
             if let Ok(prefs) = serde_json::from_str::<serde_json::Value>(raw) {
@@ -304,7 +304,7 @@ impl Hub {
         match field {
             Field::WebdavUrl => self.webdav_url.clone(),
             Field::WebdavUser => self.webdav_user.clone(),
-            Field::WebdavPassword => self.webdav_password.clone(),
+            Field::WebdavPassword => String::new(),
             Field::WebdavBase => self.webdav_base.clone(),
             Field::Interval => self.interval.clone(),
             Field::Snapshot => self.snapshot_min.clone(),
@@ -452,6 +452,20 @@ pub fn perform(
             };
             reply.reload_history = reply.cloud.as_ref().is_some_and(|s| s.received > 0);
         }
+        Request::WebdavPassword(Secret(value)) => {
+            use tiez_core::error::AppError;
+            reply.hint = Some(if value.len() > 4096 || value.chars().any(char::is_control)
+                || value.starts_with("plain:") || value.starts_with("dpapi:") {
+                AppError::Validation("请检查 WebDAV 密码格式，最长 4096 字节。".into()).to_string()
+            } else {
+                let clear = value.is_empty();
+                match core.save_setting("cloud_sync_webdav_password".into(), value) {
+                    Ok(()) if clear => "已清除 WebDAV 密码，保留原有同步 API 密钥。".into(),
+                    Ok(()) => "已保存 WebDAV 密码。".into(),
+                    Err(_) => AppError::Encryption("无法保护或保存 WebDAV 密码，原值已保留。".into()).to_string(),
+                }
+            });
+        }
         Request::Save { key, value } => {
             let saved = save_setting(core, &key, &value);
             reply.hint = Some(match saved {
@@ -580,6 +594,7 @@ fn write_kind(request: &Request) -> shutdown::WriteKind {
         | Request::TransferShare { .. } => shutdown::WriteKind::Transfer,
         Request::Save { key, .. } if key.starts_with("file_") => shutdown::WriteKind::Transfer,
         Request::Save { .. }
+        | Request::WebdavPassword(_)
         | Request::Copy { .. }
         | Request::RelayStatus
         | Request::RelayGenerate

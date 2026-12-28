@@ -801,9 +801,7 @@ pub(super) fn locate(core: &Core, id: Option<u64>) -> tiez_core::error::AppResul
 }
 
 fn transfer_dir(core: &Core) -> PathBuf {
-    let custom = tiez_core::services::settings::get_settings(&core.db)
-        .ok()
-        .and_then(|map| map.get("file_transfer_path").cloned())
+    let custom = core.db.settings_repo.get("file_transfer_path").ok().flatten()
         .unwrap_or_default();
     if !custom.trim().is_empty() {
         return PathBuf::from(custom.trim());
@@ -812,9 +810,7 @@ fn transfer_dir(core: &Core) -> PathBuf {
 }
 
 fn auto_open(core: &Core) -> bool {
-    tiez_core::services::settings::get_settings(&core.db)
-        .ok()
-        .and_then(|map| map.get("file_transfer_auto_open").cloned())
+    core.db.settings_repo.get("file_transfer_auto_open").ok().flatten()
         .map(|v| v == "true")
         .unwrap_or(false)
 }
@@ -966,9 +962,7 @@ fn mark_idle_stop(core: &Core) {
 }
 
 fn auto_close_setting(core: &Core) -> bool {
-    tiez_core::services::settings::get_settings(&core.db)
-        .ok()
-        .and_then(|map| map.get("file_transfer_auto_close").cloned())
+    core.db.settings_repo.get("file_transfer_auto_close").ok().flatten()
         .map(|value| value == "true")
         .unwrap_or(false)
 }

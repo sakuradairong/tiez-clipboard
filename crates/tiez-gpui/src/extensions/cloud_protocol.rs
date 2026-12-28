@@ -1944,9 +1944,8 @@ fn settings_value_allowed(key: &str, value: &str) -> bool {
 }
 
 fn setting_i64(core: &Core, key: &str, default: i64) -> i64 {
-    tiez_core::services::settings::get_settings(&core.db)
-        .ok()
-        .and_then(|map| map.get(key).cloned())
+    use tiez_core::infrastructure::repository::settings_repo::SettingsRepository;
+    core.db.settings_repo.get(key).ok().flatten()
         .and_then(|v| v.parse().ok())
         .unwrap_or(default)
 }
@@ -1956,7 +1955,8 @@ fn save_i64(core: &Core, key: &str, value: i64) -> Result<(), String> {
 }
 
 fn load_map(core: &Core, key: &str) -> HashMap<String, i64> {
-    let raw = tiez_core::services::settings::get_settings(&core.db).ok().and_then(|map| map.get(key).cloned()).unwrap_or_default();
+    use tiez_core::infrastructure::repository::settings_repo::SettingsRepository;
+    let raw = core.db.settings_repo.get(key).ok().flatten().unwrap_or_default();
     if raw.trim().is_empty() { HashMap::new() } else { serde_json::from_str(&raw).unwrap_or_default() }
 }
 

@@ -51,6 +51,17 @@ fn render_cloud(model: &mut PanelModel, window: &mut Window, cx: &mut Context<Pa
     body = body.child(field_row(model, Field::WebdavUrl, cx));
     body = body.child(field_row(model, Field::WebdavUser, cx));
     body = body.child(field_row(model, Field::WebdavPassword, cx));
+    if model.extensions.webdav_password_set
+        && matches!(&model.extensions.editing, Some((Field::WebdavPassword, _)))
+    {
+        body = body.child(div().id("clear-webdav-password").cursor_pointer().text_size(px(11.))
+            .text_color(theme_accent).p_1()
+            .child("清除已保存的 WebDAV 密码（保留旧版同步 API 密钥）")
+            .on_mouse_down(gpui::MouseButton::Left, cx.listener(|m, _, w, cx| {
+                m.cancel_extension_draft(w, cx);
+                m.post_ext(crate::extensions::Request::WebdavPassword(String::new().into()));
+            })));
+    }
     body = body.child(field_row(model, Field::WebdavBase, cx));
     body = body.child(field_row(model, Field::Interval, cx));
     body = body.child(field_row(model, Field::Snapshot, cx));
@@ -317,11 +328,10 @@ fn lane_shell(
 }
 
 fn draft_bar(model: &mut PanelModel, cx: &mut Context<PanelModel>) -> AnyElement {
-    let Some(field) = model.extensions.editing else {
+    let Some((field, draft)) = model.extensions.editing.clone() else {
         return div().into_any_element();
     };
     let label = crate::extensions::field_label(field);
-    let draft = model.extensions.draft.clone();
     let theme = cx.theme().clone();
     h_flex()
         .gap_1()
@@ -375,8 +385,8 @@ fn field_row(model: &mut PanelModel, field: Field, cx: &mut Context<PanelModel>)
     let value = model.extensions.field_value(field);
     let shown = if field == Field::RelayKey {
         "不回显".to_string()
-    } else if field == Field::WebdavPassword && !value.is_empty() {
-        "••••••".to_string()
+    } else if field == Field::WebdavPassword && model.extensions.webdav_password_set {
+        "已设置 · 点击重填".to_string()
     } else if value.is_empty() {
         "未设置".to_string()
     } else {

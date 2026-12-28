@@ -194,6 +194,31 @@ impl SqliteSettingsRepository {
         conn.query_row("SELECT value FROM settings WHERE key=?1", [key], |row| row.get(0)).optional()
     }
 
+    /// Keep durable per-deletion records out of UI and cloud settings.
+    /// Three disjoint primary-key ranges skip the two entire namespaces
+    /// without walking every receipt on each panel refresh. In BINARY order
+    /// ';' is the first byte above ':' and everything prefixed with it.
+    pub(crate) fn application_settings(&self) -> Result<HashMap<String, String>> {
+        self.read_map(
+            "SELECT key, value FROM settings WHERE key < 'cloud_sync_delete_applied:'
+             UNION ALL SELECT key, value FROM settings WHERE key >= 'cloud_sync_delete_applied;'
+               AND key < 'cloud_sync_pending_cleanup:'
+             UNION ALL SELECT key, value FROM settings WHERE key >= 'cloud_sync_pending_cleanup;'",
+        )
+    }
+
+    fn read_map(&self, sql: &str) -> Result<HashMap<String, String>> {
+        let raw = {
+            let conn = self.conn.lock().map_err(|_| rusqlite::Error::InvalidQuery)?;
+            let mut stmt = conn.prepare(sql)?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            rows.collect::<Result<Vec<_>>>()?
+        };
+        raw.into_iter().map(|(key, value)| self.decode(&key, value).map(|s| (key, s))).collect()
+    }
+
     fn decode(&self, key: &str, stored: String) -> Result<String> {
         let value = self.maybe_decrypt(key, &stored);
         // A concurrent save always wins against the migration.
@@ -244,16 +269,7 @@ impl SettingsRepository for SqliteSettingsRepository {
     }
 
     fn get_all(&self) -> Result<HashMap<String, String>> {
-        let conn = self.conn.lock().unwrap();
-        let mut stmt = conn.prepare("SELECT key, value FROM settings")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-
-        let raw = rows.collect::<Result<Vec<_>>>()?;
-        drop(stmt);
-        drop(conn);
-        raw.into_iter().map(|(key, value)| self.decode(&key, value).map(|s| (key, s))).collect()
+        self.read_map("SELECT key, value FROM settings")
     }
 
     fn clear(&self) -> Result<()> {

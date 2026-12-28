@@ -406,11 +406,7 @@ impl PanelModel {
                     this.on_query_changed(cx);
                 }
             });
-        // Separate from the search box: its Change event must not filter history.
-        let extension_draft = cx.new(|cx| {
-            InputState::new(window, cx).placeholder("扩展输入，Enter 保存")
-        });
-        let extensions = crate::extensions::Hub::new(extension_draft);
+        let extensions = crate::extensions::Hub::new();
 
         // Activation alone cannot distinguish an external click from a picker,
         // another TieZ window or a paste handoff. MousePress owns dismissal.
@@ -1796,7 +1792,10 @@ impl PanelModel {
         }
         let input = match &self.overlay {
             Overlay::TagEditor { input, .. } | Overlay::TagManager { input, .. } => input,
-            _ if self.extensions.lane.is_some() => &self.extensions.draft,
+            _ if self.extensions.lane.is_some() => {
+                let Some((_, input)) = &self.extensions.editing else { return false; };
+                input
+            }
             _ => &self.input,
         }.read(cx);
         input.focus_handle(cx).is_focused(window) && input.is_composing()
@@ -2625,30 +2624,34 @@ impl PanelModel {
             field,
             crate::extensions::Field::WebdavPassword | crate::extensions::Field::RelayKey
         );
-        self.extensions.editing = Some(field);
-        self.extensions.draft.update(cx, |input, cx| {
-            input.set_masked(masked, window, cx);
-            input.set_value(value, window, cx);
-        });
+        self.edit_extension(field, value, masked, window, cx);
+    }
+
+    fn edit_extension(&mut self, field: crate::extensions::Field, value: String, masked: bool,
+        window: &mut Window, cx: &mut Context<Self>) {
+        let input = cx.new(|cx| InputState::new(window, cx)
+            .placeholder(if masked { "输入新值，留空不更改" } else { "扩展输入，Enter 保存" })
+            .masked(masked).default_value(value));
+        let focus = input.focus_handle(cx);
+        self.extensions.editing = Some((field, input));
         self.activate_for_input(cx);
-        self.extensions.draft.focus_handle(cx).focus(window, cx);
+        focus.focus(window, cx);
         cx.notify();
     }
 
-    pub fn commit_extension_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Some(field) = self.extensions.editing else {
+    pub fn commit_extension_draft(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
+        let Some((field, input)) = &self.extensions.editing else {
             return;
         };
-        let value = self.extensions.draft.read(cx).value().to_string();
+        if input.read(cx).is_composing() { return; }
+        let field = *field;
+        let value = input.read(cx).value().to_string();
         self.extensions.editing = None;
-        self.extensions.draft.update(cx, |input, cx| {
-            input.set_masked(false, window, cx);
-            input.set_value("", window, cx);
-        });
         if matches!(
             field,
             crate::extensions::Field::TransferChat
                 | crate::extensions::Field::TransferFile
+                | crate::extensions::Field::WebdavPassword
                 | crate::extensions::Field::RelayKey
         ) && value.trim().is_empty()
         {
@@ -2657,6 +2660,9 @@ impl PanelModel {
             return;
         }
         match field {
+            crate::extensions::Field::WebdavPassword => {
+                self.post_ext(crate::extensions::Request::WebdavPassword(value.into()));
+            }
             crate::extensions::Field::TransferChat => {
                 self.post_ext(crate::extensions::Request::TransferSend { text: value });
             }
@@ -2686,23 +2692,13 @@ impl PanelModel {
             return;
         };
         let text = path.display().to_string();
-        self.extensions.editing = Some(field);
-        self.extensions.draft.update(cx, |input, cx| {
-            input.set_masked(false, window, cx);
-            input.set_value(text, window, cx);
-        });
-        self.activate_for_input(cx);
-        self.extensions.draft.focus_handle(cx).focus(window, cx);
+        self.edit_extension(field, text, false, window, cx);
         self.status_hint = Some("已填入路径，按 Enter 才会读取或发送".into());
         cx.notify();
     }
 
-    pub fn cancel_extension_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    pub fn cancel_extension_draft(&mut self, _window: &mut Window, cx: &mut Context<Self>) {
         self.extensions.editing = None;
-        self.extensions.draft.update(cx, |input, cx| {
-            input.set_masked(false, window, cx);
-            input.set_value("", window, cx);
-        });
         cx.notify();
     }
 

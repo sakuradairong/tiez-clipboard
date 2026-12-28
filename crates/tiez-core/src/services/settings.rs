@@ -326,7 +326,7 @@ pub fn save_appearance_settings(
 }
 
 pub fn get_settings(state: &DbState) -> AppResult<HashMap<String, String>> {
-    let mut settings = state.settings_repo.get_all().map_err(AppError::from)?;
+    let mut settings = state.settings_repo.application_settings().map_err(AppError::from)?;
     settings.remove("clipboard_relay_shared_key");
     settings.remove("runtime.custom_background_error");
 

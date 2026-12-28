@@ -79,8 +79,12 @@ fn library(core: &Core) -> AppResult<Vec<Value>> {
 pub fn ui_settings(core: &Core) -> AppResult<HashMap<String, String>> {
     let mut values = tiez_core::services::settings::get_settings(&core.db)?;
     let raw = values.remove(PROFILES).unwrap_or_default();
-    values.retain(|key, _| !matches!(key.to_ascii_lowercase().as_str(),
-        "mqtt_password" | "mqtt_username" | "ai_profiles" | "ai_api_key" | "ai_key"));
+    let password_set = values.get("cloud_sync_webdav_password").is_some_and(|s| !s.is_empty());
+    values.retain(|key, _| !tiez_core::database::is_sensitive_key(key)
+        && !matches!(key.to_ascii_lowercase().as_str(),
+            "ai_api_key" | "ai_key" | "clipboard_relay_shared_key"
+            | "cloud_sync_webdav_blob_cache" | "cloud_sync_webdav_op_cursor_map"));
+    values.insert("runtime.webdav_password_set".into(), password_set.to_string());
     let profiles = if raw.len() <= 256 * 1024 {
         serde_json::from_str::<Vec<Value>>(&raw).unwrap_or_default().into_iter().take(64)
             .filter_map(|value| serde_json::from_value::<Profile>(value).ok())
