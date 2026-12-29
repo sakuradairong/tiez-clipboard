@@ -1,5 +1,7 @@
 pub mod encryption;
 pub mod repository;
+#[cfg(target_os = "macos")]
+pub mod macos_api;
 #[cfg(target_os = "windows")]
 pub mod windows_api;
 #[cfg(not(target_os = "windows"))]
@@ -18,14 +20,37 @@ pub mod windows_api {
             pub data: Vec<u8>,
         }
 
-        static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
         pub fn get_clipboard_sequence_number() -> u32 {
-            SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            #[cfg(target_os = "macos")]
+            {
+                return crate::infrastructure::macos_api::change_count();
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                static SEQ: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(1);
+                SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+            }
         }
         pub unsafe fn get_clipboard_image() -> Option<ImageData> {
+            #[cfg(target_os = "macos")]
+            {
+                let bytes = crate::infrastructure::macos_api::read_png_or_tiff()?;
+                let image = image::load_from_memory(&bytes).ok()?.into_rgba8();
+                return Some(ImageData {
+                    width: image.width() as usize,
+                    height: image.height() as usize,
+                    bytes: image.into_raw(),
+                });
+            }
+            #[cfg(not(target_os = "macos"))]
             None
         }
         pub unsafe fn get_clipboard_files() -> Option<Vec<String>> {
+            #[cfg(target_os = "macos")]
+            {
+                return crate::infrastructure::macos_api::read_files();
+            }
+            #[cfg(not(target_os = "macos"))]
             None
         }
         pub unsafe fn get_clipboard_raw_format(_name: &str) -> Option<Vec<u8>> {
@@ -38,11 +63,27 @@ pub mod windows_api {
         ) -> Vec<NamedClipboardFormat> {
             Vec::new()
         }
-        pub unsafe fn set_clipboard_files(_paths: Vec<String>) -> Result<(), String> {
-            Err("当前平台尚未实现文件列表剪贴板写入。".into())
+        pub unsafe fn set_clipboard_files(paths: Vec<String>) -> Result<(), String> {
+            #[cfg(target_os = "macos")]
+            {
+                return crate::infrastructure::macos_api::write_files(&paths);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = paths;
+                Err("当前平台尚未实现文件列表剪贴板写入。".into())
+            }
         }
-        pub unsafe fn set_clipboard_text_and_html(_text: &str, _: &str) -> Result<(), String> {
-            Err("当前平台尚未实现受保护的文本/HTML 剪贴板写入。".into())
+        pub unsafe fn set_clipboard_text_and_html(text: &str, html: &str) -> Result<(), String> {
+            #[cfg(target_os = "macos")]
+            {
+                return crate::infrastructure::macos_api::write_html(text, html);
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let _ = (text, html);
+                Err("当前平台尚未实现受保护的文本/HTML 剪贴板写入。".into())
+            }
         }
         pub unsafe fn append_clipboard_text_and_html(
             _text: &str,
@@ -69,11 +110,18 @@ pub mod windows_api {
         }
 
         pub fn read_bounded_text() -> Result<Option<DecodedText>, String> {
-            let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
-            match clipboard.get_text() {
-                Ok(text) if !text.is_empty() => Ok(Some(DecodedText::Unicode(text))),
-                Ok(_) => Ok(None),
-                Err(_) => Ok(Some(DecodedText::Unavailable)),
+            #[cfg(target_os = "macos")]
+            {
+                return Ok(crate::infrastructure::macos_api::read_text().map(DecodedText::Unicode));
+            }
+            #[cfg(not(target_os = "macos"))]
+            {
+                let mut clipboard = arboard::Clipboard::new().map_err(|e| e.to_string())?;
+                match clipboard.get_text() {
+                    Ok(text) if !text.is_empty() => Ok(Some(DecodedText::Unicode(text))),
+                    Ok(_) => Ok(None),
+                    Err(_) => Ok(Some(DecodedText::Unavailable)),
+                }
             }
         }
     }
@@ -145,12 +193,14 @@ pub mod windows_api {
             read: impl FnOnce(&std::ffi::OsStr) -> Option<T>,
         ) -> Option<T> {
             let path = std::path::Path::new(raw);
+            let name_ok = path.file_name().and_then(|n| n.to_str()).is_some_and(|file| file.eq_ignore_ascii_case(name))
+                || path.file_stem().and_then(|n| n.to_str()).is_some_and(|stem| stem.eq_ignore_ascii_case(name));
             if raw.len() > 4096
                 || name.is_empty()
                 || raw.chars().any(char::is_control)
                 || !path.is_absolute()
                 || crate::managed_file::ambiguous_component(path)
-                || !path.file_name()?.to_str()?.eq_ignore_ascii_case(name)
+                || !name_ok
             {
                 return None;
             }

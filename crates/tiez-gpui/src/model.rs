@@ -2947,11 +2947,8 @@ impl PanelModel {
         self.editing_panel = false;
         self.shared.focused.store(false, std::sync::atomic::Ordering::SeqCst);
         self.visible = false;
-        #[cfg(windows)]
-        {
-            if let Some(target) = editing_target { target.restore_from_owned_window(hwnd); }
-            win32::hide_panel_window(win32::HWND(hwnd as *mut _));
-        }
+        if let Some(target) = editing_target { target.restore_from_owned_window(hwnd); }
+        win32::hide_panel_window(win32::HWND(hwnd as *mut _));
         self.thumbnails.cancel_outside(|_| false);
         self.release_gallery(cx);
         self.hover_preview_ended(cx);

@@ -28,7 +28,11 @@ struct Position {
 }
 
 fn monitor(point: POINT) -> Option<(HMONITOR, Rect)> {
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        return crate::win32::monitor_at(point.x, point.y);
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = point;
         return None;
@@ -57,7 +61,14 @@ fn cursor_pos(point: &mut POINT) -> Result<(), ()> {
     {
         unsafe { GetCursorPos(point) }.map_err(|_| ())
     }
-    #[cfg(not(windows))]
+    #[cfg(target_os = "macos")]
+    {
+        let (x, y) = crate::win32::cursor_point().ok_or(())?;
+        point.x = x;
+        point.y = y;
+        Ok(())
+    }
+    #[cfg(all(not(windows), not(target_os = "macos")))]
     {
         let _ = point;
         Err(())

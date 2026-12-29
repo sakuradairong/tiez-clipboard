@@ -11,7 +11,7 @@ This repository is currently maintained as a community fork. The short-term goal
 - bug fixes
 - maintenance-oriented improvements
 
-**Platform focus:** active development and release validation currently target **Windows only**. Linux and macOS code may compile, but fixes and releases are validated on Windows in this maintenance phase. Please note cross-platform impact when a change cannot stay Windows-local.
+**Platform focus:** Windows x64 remains the validated release target. macOS Apple Silicon now has a local compile and unsigned packaging path; desktop runtime acceptance is still outstanding. Please note cross-platform impact when a change cannot stay Windows-local.
 
 Large feature work is welcome, but please discuss it in an issue first so it does not conflict with ongoing stabilization work.
 
@@ -28,6 +28,12 @@ Large feature work is welcome, but please discuss it in an issue first so it doe
 
 ```powershell
 ./scripts/build-windows.ps1
+```
+
+macOS Apple Silicon:
+
+```sh
+./scripts/build-macos.sh
 ```
 
 The GPUI host and shared core are separate Cargo projects under `crates/`, with

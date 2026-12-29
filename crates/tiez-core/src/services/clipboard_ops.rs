@@ -435,8 +435,17 @@ pub async fn paste_shortcut(
     #[cfg(not(windows))]
     {
         destination.validate_target().map_err(AppError::Validation)?;
-        let _ = (sequential, rich, parked);
-        return Err(AppError::Validation("macOS 快捷粘贴尚未完成辅助功能授权与焦点恢复闭环。".into()));
+        #[cfg(target_os = "macos")]
+        if !crate::infrastructure::macos_api::accessibility_trusted() {
+            return Err(AppError::Validation(crate::infrastructure::macos_api::accessibility_error()));
+        }
+        let _ = (sequential, parked);
+        return core.paste_panel_entry(
+            super::history::get_clipboard_history(&core.db, &core.session, 1, 0, None, None)?
+                .first().map(|entry| entry.id).ok_or_else(|| AppError::Validation("暂无可粘贴的历史。".into()))?,
+            rich,
+            destination,
+        ).await;
     }
     #[cfg(windows)]
     {
@@ -2024,25 +2033,23 @@ fn send_paste_keystroke_guarded(
 
     #[cfg(target_os = "macos")]
     {
-        let output = std::process::Command::new("osascript")
-            .args([
-                "-e",
-                "tell application \"System Events\" to keystroke \"v\" using command down",
-            ])
-            .output()
-            .map_err(|error| {
-                AppError::Internal(format!("Failed to run macOS paste command: {error}"))
-            })?;
-        if !output.status.success() {
-            let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
-            return Err(AppError::Validation(if stderr.is_empty() {
-                "macOS paste permission was denied; enable Accessibility access for TieZ"
-                    .to_string()
-            } else {
-                format!(
-                    "macOS paste permission was denied; enable Accessibility access for TieZ: {stderr}"
-                )
-            }));
+        if let Some(InputGuard::Clipboard(paste)) = destination {
+            paste.validate_target().map_err(AppError::Validation)?;
+            let _ = paste.target.restore_from_owned_window(paste.panel);
+        } else if let Some(target) = PasteTarget::capture() {
+            let _ = target.restore_from_owned_window(0);
+        }
+        if let Err(error) = crate::infrastructure::macos_api::send_cmd_v() {
+            let output = std::process::Command::new("osascript")
+                .args([
+                    "-e",
+                    "tell application \"System Events\" to keystroke \"v\" using command down",
+                ])
+                .output()
+                .map_err(|err| AppError::Internal(format!("无法发送 macOS 粘贴按键: {err}")))?;
+            if !output.status.success() {
+                return Err(AppError::Validation(error));
+            }
         }
     }
 

@@ -173,7 +173,12 @@ fn recognize_text(path: &Path) -> Result<(String, Option<String>), String> {
     Ok((text.trim().to_string(), language))
 }
 
-#[cfg(not(target_os = "windows"))]
+#[cfg(target_os = "macos")]
+fn recognize_text(path: &Path) -> Result<(String, Option<String>), String> {
+    crate::infrastructure::macos_api::recognize_text(path)
+}
+
+#[cfg(all(not(target_os = "windows"), not(target_os = "macos")))]
 fn recognize_text(_path: &Path) -> Result<(String, Option<String>), String> {
     Err("当前平台暂不支持系统 OCR".to_string())
 }
@@ -200,7 +205,7 @@ fn read_cached_analysis(
                     analyzed_at: row.get(3)?,
                     cached: true,
                     persisted: true,
-                    ocr_available: cfg!(target_os = "windows"),
+                    ocr_available: cfg!(any(target_os = "windows", target_os = "macos")),
                     ocr_error: None,
                 })
             },
@@ -282,7 +287,7 @@ pub async fn analyze_image_entry(
         analyzed_at,
         cached: false,
         persisted: false,
-        ocr_available: cfg!(target_os = "windows"),
+        ocr_available: cfg!(any(target_os = "windows", target_os = "macos")),
         ocr_error,
     };
     if !sensitive {
