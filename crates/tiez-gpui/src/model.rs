@@ -3195,6 +3195,7 @@ pub(crate) fn hwnd_of(window: &Window) -> Option<isize> {
     let handle = raw_window_handle::HasWindowHandle::window_handle(window).ok()?;
     match handle.as_raw() {
         raw_window_handle::RawWindowHandle::Win32(h) => Some(h.hwnd.get()),
+        raw_window_handle::RawWindowHandle::AppKit(h) => Some(h.ns_view.as_ptr() as isize),
         _ => None,
     }
 }

@@ -48,6 +48,31 @@ pub(crate) fn local_volume(path: &Path) -> io::Result<()> {
     Ok(())
 }
 
+/// Reject network and synthetic mounts. Local APFS/HFS and removable disks stay allowed.
+#[cfg(unix)]
+pub(crate) fn local_volume(path: &Path) -> io::Result<()> {
+    use std::ffi::CString;
+    use std::os::unix::ffi::OsStrExt;
+    if !path.is_absolute() { return Err(invalid_path()); }
+    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| invalid_path())?;
+    let mut info = std::mem::MaybeUninit::<libc::statfs>::uninit();
+    if unsafe { libc::statfs(c_path.as_ptr(), info.as_mut_ptr()) } != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    let info = unsafe { info.assume_init() };
+    #[cfg(target_os = "macos")]
+    if info.f_flags & (libc::MNT_LOCAL as u32) == 0 {
+        return Err(invalid_path());
+    }
+    let fstype = unsafe { std::ffi::CStr::from_ptr(info.f_fstypename.as_ptr()) }
+        .to_string_lossy()
+        .to_ascii_lowercase();
+    if matches!(fstype.as_str(), "nfs" | "smbfs" | "afpfs" | "webdav" | "cifs" | "ftp" | "osxfuse" | "macfuse") {
+        return Err(invalid_path());
+    }
+    Ok(())
+}
+
 pub(crate) fn directory(path: &Path) -> io::Result<PathBuf> {
     if ambiguous_component(path) || !path.is_absolute() || path.components().any(|part| part == Component::ParentDir) {
         return Err(invalid_path());
@@ -99,6 +124,36 @@ pub(crate) fn opened_path(file: &File) -> io::Result<PathBuf> {
     Ok(PathBuf::from(std::ffi::OsString::from_wide(&buffer[..len])))
 }
 
+#[cfg(unix)]
+pub(crate) fn lease_directory(path: &Path) -> io::Result<File> {
+    let verified = directory(path)?;
+    let file = File::open(&verified)?;
+    let metadata = file.metadata()?;
+    if !metadata.is_dir() || is_reparse(&metadata) || opened_path(&file)? != verified {
+        return Err(invalid_path());
+    }
+    Ok(file)
+}
+
+#[cfg(target_os = "macos")]
+pub(crate) fn opened_path(file: &File) -> io::Result<PathBuf> {
+    use std::os::unix::ffi::OsStringExt;
+    use std::os::unix::io::AsRawFd;
+    let mut buf = vec![0u8; libc::PATH_MAX as usize];
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETPATH, buf.as_mut_ptr()) } == -1 {
+        return Err(io::Error::last_os_error());
+    }
+    let end = buf.iter().position(|b| *b == 0).unwrap_or(buf.len());
+    if end == 0 { return Err(invalid_path()); }
+    Ok(PathBuf::from(std::ffi::OsString::from_vec(buf[..end].to_vec())))
+}
+
+#[cfg(all(unix, not(target_os = "macos")))]
+pub(crate) fn opened_path(file: &File) -> io::Result<PathBuf> {
+    use std::os::unix::io::AsRawFd;
+    fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+}
+
 pub(crate) fn open(root: &Path, path: &Path, options: &mut OpenOptions) -> io::Result<File> {
     let root = directory(root)?;
     let parent = directory(path.parent().ok_or_else(invalid_path)?)?;
@@ -116,7 +171,6 @@ pub(crate) fn open(root: &Path, path: &Path, options: &mut OpenOptions) -> io::R
     let file = options.open(&expected)?;
     let metadata = file.metadata()?;
     if !metadata.is_file() || is_reparse(&metadata) { return Err(invalid_path()); }
-    #[cfg(windows)]
     if opened_path(&file)?.parent() != Some(root.as_path()) { return Err(invalid_path()); }
     Ok(file)
 }
@@ -156,7 +210,6 @@ fn create(root: &Path, path: &Path, _mode: Creation) -> io::Result<File> {
     let checked = (|| {
         let metadata = file.metadata()?;
         if !metadata.is_file() || is_reparse(&metadata) { return Err(invalid_path()); }
-        #[cfg(windows)]
         if opened_path(&file)?.parent() != Some(root.as_path()) { return Err(invalid_path()); }
         Ok(())
     })();
@@ -353,6 +406,73 @@ fn set_deletion(file: &File, delete: bool) -> io::Result<()> {
     let info = FILE_DISPOSITION_INFO { DeleteFile: delete };
     unsafe { SetFileInformationByHandle(HANDLE(file.as_raw_handle()), FileDispositionInfo,
         std::ptr::from_ref(&info).cast(), std::mem::size_of_val(&info) as u32) }.map_err(io::Error::other)
+}
+
+#[cfg(unix)]
+pub(crate) struct OwnedFile {
+    pub file: File,
+    root: PathBuf,
+    path: PathBuf,
+}
+
+#[cfg(unix)]
+impl OwnedFile {
+    pub fn create_private(root: &Path, path: &Path) -> io::Result<Self> {
+        Self::create(root, path)
+    }
+
+    pub fn create(root: &Path, path: &Path) -> io::Result<Self> {
+        let root = directory(root)?;
+        let file = create(&root, path, Creation::New)?;
+        Ok(Self { path: root.join(path.file_name().ok_or_else(invalid_path)?), file, root })
+    }
+
+    pub fn existing(root: &Path, path: &Path) -> io::Result<Self> {
+        let root = directory(root)?;
+        let file = open(&root, path, OpenOptions::new().read(true).write(true))?;
+        if opened_path(&file)?.file_name() != path.file_name() { return Err(invalid_path()); }
+        Ok(Self { path: opened_path(&file)?, file, root })
+    }
+
+    pub fn rename(&mut self, name: &std::ffi::OsStr) -> io::Result<()> {
+        if Path::new(name).file_name() != Some(name) { return Err(invalid_path()); }
+        if opened_path(&self.file)?.parent() != Some(self.root.as_path()) { return Err(invalid_path()); }
+        let target = self.root.join(name);
+        fs::rename(&self.path, &target)?;
+        self.path = target;
+        Ok(())
+    }
+
+    pub fn delete(self) -> io::Result<()> {
+        if opened_path(&self.file)? != self.path { return Err(invalid_path()); }
+        fs::remove_file(&self.path)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) struct PrivateStage(OwnedFile);
+
+#[cfg(unix)]
+impl PrivateStage {
+    pub fn create(root: &Path, path: &Path) -> io::Result<Self> {
+        let owned = OwnedFile::create_private(root, path)?;
+        require_single_link(&owned.file)?;
+        Ok(Self(owned))
+    }
+
+    pub fn file(&mut self) -> &mut File { &mut self.0.file }
+
+    pub fn publish(mut self, name: &std::ffi::OsStr) -> io::Result<()> {
+        require_single_link(&self.0.file)?;
+        self.0.rename(name)
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn remove_identical(root: &Path, path: &Path, expected: u128) -> io::Result<()> {
+    let owned = OwnedFile::existing(root, path)?;
+    if identity(&owned.file)? != expected { return Err(invalid_path()); }
+    owned.delete()
 }
 
 /// One handle opened for the verified removal of a managed image attachment.

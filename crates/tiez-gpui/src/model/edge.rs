@@ -3,11 +3,17 @@
 use super::*;
 use std::time::{Duration, Instant};
 use tiez_core::services::clipboard_ops::ParkedText;
+#[cfg(windows)]
 use windows::Win32::{
     Foundation::POINT,
     Graphics::Gdi::{GetMonitorInfoW, MonitorFromPoint, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONULL},
     UI::WindowsAndMessaging::GetCursorPos,
 };
+#[cfg(not(windows))]
+#[derive(Clone, Copy, Default)]
+struct POINT { x: i32, y: i32 }
+#[cfg(not(windows))]
+type HMONITOR = usize;
 
 type Rect = (i32, i32, i32, i32);
 
@@ -22,6 +28,13 @@ struct Position {
 }
 
 fn monitor(point: POINT) -> Option<(HMONITOR, Rect)> {
+    #[cfg(not(windows))]
+    {
+        let _ = point;
+        return None;
+    }
+    #[cfg(windows)]
+    {
     let handle = unsafe { MonitorFromPoint(point, MONITOR_DEFAULTTONULL) };
     let mut info = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
@@ -32,10 +45,23 @@ fn monitor(point: POINT) -> Option<(HMONITOR, Rect)> {
     }
     let r = info.rcWork;
     (r.right > r.left && r.bottom > r.top).then_some((handle, (r.left, r.top, r.right, r.bottom)))
+    }
 }
 
 fn center((l, t, r, b): Rect) -> POINT {
     POINT { x: l.midpoint(r), y: t.midpoint(b) }
+}
+
+fn cursor_pos(point: &mut POINT) -> Result<(), ()> {
+    #[cfg(windows)]
+    {
+        unsafe { GetCursorPos(point) }.map_err(|_| ())
+    }
+    #[cfg(not(windows))]
+    {
+        let _ = point;
+        Err(())
+    }
 }
 
 impl Position {
@@ -166,7 +192,7 @@ impl PanelModel {
             || self.pin_drag_source.is_some() || self.file_picker_active || !self.list_shortcuts_enabled()
             || cx.has_active_drag() || win32::drag_input_held() || self.input_is_composing(window, cx)
             || self.input.read(cx).is_composing() || win32::panel_is_foreground(hwnd)
-            || unsafe { GetCursorPos(&mut p) }.is_err()
+            || cursor_pos(&mut p).is_err()
         {
             self.edge.since = None;
             self.edge.disarm();

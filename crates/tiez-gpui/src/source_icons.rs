@@ -3,6 +3,7 @@
 use crate::model::PanelModel;
 use gpui::{AppContext, Context, RenderImage};
 use std::{collections::{HashMap, HashSet, VecDeque}, sync::Arc};
+#[cfg(windows)]
 use windows::Win32::{
     Graphics::Gdi::{
         CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject, GdiFlush, SelectObject,
@@ -73,12 +74,14 @@ impl PanelModel {
     }
 }
 
+#[cfg(windows)]
 struct Drawing {
     icon: HICON,
     dc: HDC,
     bitmap: HBITMAP,
 }
 
+#[cfg(windows)]
 impl Drop for Drawing {
     fn drop(&mut self) {
         unsafe {
@@ -89,6 +92,12 @@ impl Drop for Drawing {
     }
 }
 
+#[cfg(not(windows))]
+fn extract(_path: &std::ffi::OsStr) -> Option<Icon> {
+    None
+}
+
+#[cfg(windows)]
 fn extract(path: &std::ffi::OsStr) -> Option<Icon> {
     use std::os::windows::ffi::OsStrExt;
     let path = path.encode_wide().chain([0]).collect::<Vec<_>>();

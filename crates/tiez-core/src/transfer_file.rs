@@ -14,8 +14,15 @@ fn invalid() -> AppError {
 fn check_disk(path: &Path) -> AppResult<()> {
     let raw = path.to_str().ok_or_else(invalid)?;
     let plain = raw.strip_prefix(r"\\?\").unwrap_or(raw);
-    if plain.chars().any(char::is_control) || managed_file::ambiguous_component(path)
-        || plain.get(2..).is_none_or(|s| s.contains(':')) {
+    if plain.chars().any(char::is_control) || managed_file::ambiguous_component(path) {
+        return Err(invalid());
+    }
+    #[cfg(windows)]
+    if plain.get(2..).is_none_or(|s| s.contains(':')) {
+        return Err(invalid());
+    }
+    #[cfg(not(windows))]
+    if !path.is_absolute() {
         return Err(invalid());
     }
     managed_file::local_volume(path).map_err(|_| invalid())

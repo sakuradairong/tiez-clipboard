@@ -71,7 +71,6 @@ impl tiez_core::Host for PanelHost {
 
     fn disable_panel_focus(&self) {
         // Only the UI can hand focus back to an explicitly captured target.
-        #[cfg(windows)]
         if let Some(hwnd) = self.panel_hwnd() {
             crate::win32::set_noactivate(crate::win32::HWND(hwnd as *mut _), true);
         }
@@ -82,7 +81,6 @@ impl tiez_core::Host for PanelHost {
         if hwnd == 0 {
             return false;
         }
-        #[cfg(windows)]
         crate::win32::hide_panel_window(crate::win32::HWND(hwnd as *mut _));
         self.shared.focused.store(false, Ordering::SeqCst);
         // Keep the model's `visible` in sync with core-initiated hides

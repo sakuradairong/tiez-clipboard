@@ -38,15 +38,20 @@ impl std::fmt::Debug for AssistantText {
 /// Match the drive-qualified process paths recorded by the Windows tracker.
 /// This is provenance from the capture, never an instruction to open the path.
 fn local_process(entry: &ClipboardEntry) -> bool {
-    use std::path::{Component, Prefix};
+    use std::path::Component;
     let Some(raw) = entry.source_app_path.as_deref() else { return false; };
     let path = Path::new(raw);
     let name = entry.source_app.as_str();
+    #[cfg(windows)]
+    let local = matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), std::path::Prefix::Disk(_)))
+        && !raw[2..].contains([':', '/', '*', '?', '"', '<', '>', '|']);
+    #[cfg(not(windows))]
+    let local = path.is_absolute();
     raw.len() <= 4096 && name.len() <= 1024 && name.trim() == name
         && !name.eq_ignore_ascii_case("unknown.exe")
         && !managed_file::ambiguous_component(path)
-        && matches!(path.components().next(), Some(Component::Prefix(p)) if matches!(p.kind(), Prefix::Disk(_)))
-        && path.is_absolute() && !raw[2..].contains([':', '/', '*', '?', '"', '<', '>', '|'])
+        && local
+        && path.is_absolute()
         && !path.components().any(|c| matches!(c, Component::ParentDir | Component::CurDir))
         && path.extension().is_some_and(|ext| ext.eq_ignore_ascii_case("exe"))
         && database::is_text_type(&entry.content_type)

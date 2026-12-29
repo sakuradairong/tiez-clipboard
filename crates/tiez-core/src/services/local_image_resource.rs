@@ -135,7 +135,6 @@ fn favorite_path(root: &Path, path: &Path) -> bool {
 
 /// Only normalize a registered direct child. Never follow an outside path to
 /// turn it into a managed registration. Use the handle spelling for aliases.
-#[cfg(windows)]
 pub fn favorite_reference(root: &Path, path: &Path) -> Option<(PathBuf, u128)> {
     if !favorite_path(root, path) || crate::managed_file::ambiguous_component(path) {
         return None;
@@ -223,13 +222,11 @@ impl FavoriteSource {
     }
 }
 
-#[cfg(windows)]
 #[derive(Default)]
 pub struct FavoriteBatch {
     created: Vec<(PathBuf, crate::managed_file::OwnedFile)>,
 }
 
-#[cfg(windows)]
 impl FavoriteBatch {
     pub fn add(&mut self, root: &Path, image: &LocalImageResource) -> Result<PathBuf, String> {
         use std::io::Write;
@@ -292,7 +289,6 @@ impl FavoriteBatch {
     }
 }
 
-#[cfg(windows)]
 impl Drop for FavoriteBatch {
     fn drop(&mut self) {
         for (_, file) in self.created.drain(..) {
@@ -303,13 +299,11 @@ impl Drop for FavoriteBatch {
     }
 }
 
-#[cfg(windows)]
 pub struct PendingRemoval {
     file: crate::managed_file::OwnedFile,
     original: std::ffi::OsString,
 }
 
-#[cfg(windows)]
 impl PendingRemoval {
     pub fn stage(root: &Path, path: &Path, remaining: &[String]) -> Result<Option<Self>, String> {
         if !favorite_path(root, path) || !favorite_name(path) {
@@ -324,7 +318,7 @@ impl PendingRemoval {
         }) {
             return Ok(None);
         }
-        let file = match crate::managed_file::OwnedFile::existing(root, path) {
+        let mut file = match crate::managed_file::OwnedFile::existing(root, path) {
             Ok(file) => file,
             Err(err)
                 if matches!(
@@ -346,7 +340,7 @@ impl PendingRemoval {
             .map_err(|_| "收藏图片暂存失败，未修改设置。")?;
         Ok(Some(Self { file, original }))
     }
-    pub fn restore(self) -> bool {
+    pub fn restore(mut self) -> bool {
         self.file.rename(&self.original).is_ok()
     }
     pub fn finish(self) -> bool {

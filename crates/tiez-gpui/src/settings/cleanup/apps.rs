@@ -11,6 +11,12 @@ pub(super) struct Picker {
 }
 
 fn registered_names() -> Vec<String> {
+    #[cfg(not(windows))]
+    {
+        return Vec::new();
+    }
+    #[cfg(windows)]
+    {
     use winreg::{RegKey, enums::*};
     const PATHS: &str = r"Software\Microsoft\Windows\CurrentVersion\App Paths";
     let mut names = std::collections::BTreeMap::new();
@@ -34,6 +40,7 @@ fn registered_names() -> Vec<String> {
         if names.len() >= 2048 { break; }
     }
     names.into_values().collect()
+    }
 }
 
 impl SettingsModel {

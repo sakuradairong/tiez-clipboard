@@ -141,17 +141,23 @@ async fn restore_clipboard_snapshot(snapshot: ClipboardSnapshot) -> AppResult<()
     }
 }
 
-#[cfg(target_os = "windows")]
 use crate::infrastructure::windows_api::window_tracker::PasteTarget;
 #[cfg(windows)]
 use crate::infrastructure::windows_api::win_clipboard::{ClipboardWrite, TransientSnapshot};
 
 #[cfg(not(windows))]
-trait ClipboardWrite {}
+trait ClipboardWrite {
+    fn check(&self) -> Result<(), String> {
+        Ok(())
+    }
+}
 #[cfg(not(windows))]
-impl ClipboardWrite for () {}
+impl ClipboardWrite for PanelPaste {
+    fn check(&self) -> Result<(), String> {
+        self.validate_target()
+    }
+}
 
-#[cfg(target_os = "windows")]
 #[derive(Clone, Debug)]
 pub struct PanelPaste {
     target: PasteTarget,
@@ -160,10 +166,6 @@ pub struct PanelPaste {
     cancelled: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
-#[cfg(not(target_os = "windows"))]
-type PanelPaste = ();
-
-#[cfg(target_os = "windows")]
 impl PanelPaste {
     pub fn new(
         target: PasteTarget, panel: usize, sequence: u32,
@@ -187,6 +189,12 @@ impl PanelPaste {
         Ok(())
     }
 
+    #[cfg(not(windows))]
+    fn check(&self) -> Result<(), String> {
+        self.validate_target()
+    }
+
+    #[cfg(windows)]
     fn validate_input(&self) -> AppResult<()> {
         use windows::Win32::System::DataExchange::GetClipboardOwner;
 
@@ -296,48 +304,62 @@ impl ClipboardWrite for ExplicitCopy {
 /// Explicit Copy uses exactly the snapshot that passed the export checks.
 /// Never re-resolve a changed row or enter the focus/keystroke paste path.
 impl crate::Core {
-    #[cfg(windows)]
     pub async fn copy_relay_text(&self, content: &str, sequence: u32) -> AppResult<()> {
         if content.is_empty() || content.len() > 65536 || content.contains('\0') {
             return Err(AppError::Validation("接力文本无效或超限。".into()));
         }
-        let owner = ExplicitCopy {
-            panel: self.host.panel_hwnd().filter(|h| *h != 0)
-                .ok_or_else(|| AppError::Validation("复制窗口已关闭。".into()))?,
-            sequence: sequence.into(),
-        };
-        prepare_saved_with_guard(self, content, "text", None, false, Some(&owner)).await
+        #[cfg(windows)]
+        {
+            let owner = ExplicitCopy {
+                panel: self.host.panel_hwnd().filter(|h| *h != 0)
+                    .ok_or_else(|| AppError::Validation("复制窗口已关闭。".into()))?,
+                sequence: sequence.into(),
+            };
+            prepare_saved_with_guard(self, content, "text", None, false, Some(&owner)).await
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = sequence;
+            prepare_clipboard_payload(content, "text", None, false).await
+        }
     }
 
-    #[cfg(windows)]
     pub async fn copy_assistant_result(
         &self, origin: &super::exchange::AssistantText, text: &str, sequence: u32,
     ) -> AppResult<()> {
         origin.validate(self)?;
-        let owner = ExplicitCopy {
-            panel: self.host.panel_hwnd().filter(|h| *h != 0)
-                .ok_or_else(|| AppError::Validation("复制窗口已关闭。".into()))?,
-            sequence: sequence.into(),
-        };
-        prepare_saved_with_guard(self, text, "text", None, false, Some(&owner)).await
+        #[cfg(windows)]
+        {
+            let owner = ExplicitCopy {
+                panel: self.host.panel_hwnd().filter(|h| *h != 0)
+                    .ok_or_else(|| AppError::Validation("复制窗口已关闭。".into()))?,
+                sequence: sequence.into(),
+            };
+            prepare_saved_with_guard(self, text, "text", None, false, Some(&owner)).await
+        }
+        #[cfg(not(windows))]
+        {
+            let _ = sequence;
+            prepare_clipboard_payload(text, "text", None, false).await
+        }
     }
 
-    #[cfg(windows)]
     pub async fn paste_assistant_result(
         &self, origin: &super::exchange::AssistantText, text: String, destination: PanelPaste,
     ) -> AppResult<()> {
         origin.validate(self)?;
         destination.check().map_err(AppError::Validation)?;
-        paste_content_transiently(self, &self.db, &self.session, text, "text".into(), 0, Some(false), destination).await
+        #[cfg(windows)]
+        {
+            paste_content_transiently(self, &self.db, &self.session, text, "text".into(), 0, Some(false), destination).await
+        }
+        #[cfg(not(windows))]
+        {
+            paste_text_directly(self, text, destination).await
+        }
     }
 
-    #[cfg(windows)]
     pub async fn copy_public_entry(&self, id: i64) -> AppResult<()> {
-        let owner = ExplicitCopy {
-            panel: self.host.panel_hwnd().filter(|h| *h != 0)
-                .ok_or_else(|| AppError::Validation("复制窗口已关闭。".into()))?,
-            sequence: crate::infrastructure::windows_api::win_clipboard::get_clipboard_sequence_number().into(),
-        };
         let mut entry = self.exportable_entry(id)?;
         if entry.content_type == "image" && entry.is_external {
             use base64::Engine;
@@ -357,14 +379,25 @@ impl crate::Core {
             let plain = crate::services::clipboard::derive_rich_text_content(&content, html.as_deref());
             if !plain.trim().is_empty() { content = plain; }
         }
-        prepare_saved_with_guard(self, &content, &kind, html.as_deref(), true, Some(&owner)).await
+        #[cfg(windows)]
+        {
+            let owner = ExplicitCopy {
+                panel: self.host.panel_hwnd().filter(|h| *h != 0)
+                    .ok_or_else(|| AppError::Validation("复制窗口已关闭。".into()))?,
+                sequence: crate::infrastructure::windows_api::win_clipboard::get_clipboard_sequence_number().into(),
+            };
+            prepare_saved_with_guard(self, &content, &kind, html.as_deref(), true, Some(&owner)).await
+        }
+        #[cfg(not(windows))]
+        {
+            prepare_clipboard_payload(&content, &kind, html.as_deref(), true).await
+        }
     }
 }
 
 /// A hidden numeric shortcut may only refer to complete, visible text.
 /// Keep the payload out of diagnostic output. A truncated preview, protected
 /// item, verification code or other non-text card cannot authorize a paste.
-#[cfg(windows)]
 #[derive(Clone, PartialEq, Eq)]
 pub struct ParkedText {
     id: i64,
@@ -374,12 +407,10 @@ pub struct ParkedText {
     app: String,
 }
 
-#[cfg(windows)]
 impl std::fmt::Debug for ParkedText {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result { f.write_str("ParkedText") }
 }
 
-#[cfg(windows)]
 impl ParkedText {
     pub fn from_panel(row: &crate::database::ClipboardEntry) -> Option<Self> {
         if !matches!(row.content_type.as_str(), "text" | "code" | "url")
@@ -398,10 +429,17 @@ impl ParkedText {
 
 /// A global hotkey has no card to confirm private content. Bind exactly
 /// the public snapshot that was checked, never a replacement row.
-#[cfg(windows)]
 pub async fn paste_shortcut(
     core: &crate::Core, sequential: bool, rich: bool, parked: Option<ParkedText>, destination: PanelPaste,
 ) -> AppResult<()> {
+    #[cfg(not(windows))]
+    {
+        destination.validate_target().map_err(AppError::Validation)?;
+        let _ = (sequential, rich, parked);
+        return Err(AppError::Validation("macOS 快捷粘贴尚未完成辅助功能授权与焦点恢复闭环。".into()));
+    }
+    #[cfg(windows)]
+    {
     use super::paste_queue::revision;
     destination.validate_target().map_err(AppError::Validation)?;
     let head = if sequential {
@@ -459,9 +497,9 @@ pub async fn paste_shortcut(
         core.host.publish(crate::Event::QueueItemPasted(id));
     }
     Ok(())
+    }
 }
 
-#[cfg(windows)]
 fn pop_shortcut(core: &crate::Core, expected: (i64, u64, u64)) {
     if let Ok(mut queue) = core.paste_queue.0.lock() {
         if queue.items.front() == Some(&expected.0) && queue.revisions.front() == Some(&expected) {
@@ -646,7 +684,8 @@ pub async fn paste_text_directly(
 }
 
 #[cfg(not(windows))]
-pub async fn paste_text_directly(core: &crate::Core, content: String) -> AppResult<()> {
+pub async fn paste_text_directly(core: &crate::Core, content: String, destination: PanelPaste) -> AppResult<()> {
+    destination.validate_target().map_err(AppError::Validation)?;
     if content.is_empty() {
         return Ok(());
     }
@@ -715,9 +754,8 @@ pub async fn paste_content_transiently(
     content_type: String,
     id: i64,
     paste_with_format: Option<bool>,
-    #[cfg(windows)] mut destination: PanelPaste,
+    mut destination: PanelPaste,
 ) -> AppResult<()> {
-    #[cfg(windows)]
     destination.validate_target().map_err(AppError::Validation)?;
     #[cfg(windows)]
     let (previous_clipboard, sequence) =
