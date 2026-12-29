@@ -2,9 +2,10 @@
 
 [English](README.md) · [更新记录](CHANGELOG.md) · [贡献说明](CONTRIBUTING.md)
 
-这是 TieZ 的 Windows x64 原生 GPUI 分支。剪贴板、SQLite、设置和备份由共享的
+这是 TieZ 的原生 GPUI 分支。剪贴板、SQLite、设置和备份由共享的
 `crates/tiez-core` 提供；本分支已移除旧 React/Tauri 前端和 Node/Vite/WebView2 构建链。
-其他来源分支与 master 不因此改变。本分支不提供 Linux、macOS 安装包。
+其他来源分支与 master 不因此改变。Windows x64 仍是已验证发布目标。macOS Apple
+Silicon 可本地编译和未签名打包，尚未做真机桌面验收。本分支不提供 Linux 安装包。
 
 现有 GPUI 源码涵盖历史、搜索、标签、置顶、粘贴、设置、预览、托盘、主题、云同步、
 局域网会话与文件传输、表情和 OCR。默认版和便携版都能在正常退出后复用本地 FTS5 缓存。
@@ -29,6 +30,16 @@ Rust 1.100.1 MSVC、PowerShell 7。打包还需 Unicode NSIS 3，包含标准头
 
 脚本只编译、整理授权文本和生成安装包，不执行测试、烟测、SHA 校验、签名或应用。
 产物位于 `artifacts/windows/`；版本以 GPUI 的 Cargo.toml 和 Cargo.lock 为准。
+
+macOS Apple Silicon 本地编译与未签名打包，不启动应用：
+
+```sh
+./scripts/build-macos.sh
+./scripts/build-macos.sh --dmg
+```
+
+产物位于 `artifacts/macos/`。状态栏、跨 Space 浮窗、辅助功能粘贴、钥匙串、Vision
+OCR 和登录项仍需在真实桌面会话中人工验收。
 安装包产品名为 **TieZ GPUI**，使用独立的当前用户安装目录和卸载项，无需管理员权限。
 依赖授权补充及缺项见[版本清单](third-party/licenses/catalog.json)和[阶段4后续报告](docs/stage4-license-session-followup.md)。通用条款不能替代缺失的项目原始版权声明。
 

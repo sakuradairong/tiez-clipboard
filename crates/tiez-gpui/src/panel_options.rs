@@ -145,10 +145,6 @@ pub fn tick(paste: bool, volume: f32) {
 }
 
 fn play(paste: bool, volume: f32) {
-    #[link(name = "winmm")]
-    extern "system" {
-        fn PlaySoundW(wave: *const u8, module: *mut std::ffi::c_void, flags: u32) -> i32;
-    }
     let mut wave = Vec::with_capacity(1644);
     wave.extend_from_slice(b"RIFF");
     wave.extend_from_slice(&1636u32.to_le_bytes());
@@ -166,6 +162,21 @@ fn play(paste: bool, volume: f32) {
         let amplitude = 4800. * volume * (time / 32.).min(1.) * (1. - time / 800.).powi(3);
         wave.extend_from_slice(&((amplitude * (time * step).sin()) as i16).to_le_bytes());
     }
-    // SND_MEMORY | SND_NODEFAULT, synchronous on the dedicated worker.
-    unsafe { PlaySoundW(wave.as_ptr(), std::ptr::null_mut(), 0x0006); }
+    #[cfg(windows)]
+    {
+        #[link(name = "winmm")]
+        extern "system" {
+            fn PlaySoundW(wave: *const u8, module: *mut std::ffi::c_void, flags: u32) -> i32;
+        }
+        // SND_MEMORY | SND_NODEFAULT, synchronous on the dedicated worker.
+        unsafe { PlaySoundW(wave.as_ptr(), std::ptr::null_mut(), 0x0006); }
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let path = std::env::temp_dir().join(format!("tiez-sound-{}.wav", std::process::id()));
+        if std::fs::write(&path, &wave).is_ok() {
+            let _ = std::process::Command::new("/usr/bin/afplay").arg(&path).status();
+            let _ = std::fs::remove_file(&path);
+        }
+    }
 }

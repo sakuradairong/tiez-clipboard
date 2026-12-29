@@ -45,7 +45,7 @@ impl PanelModel {
         let entry = self.entries.get(index)?;
         let path = entry.source_app_path.as_ref()?;
         let name = &entry.source_app;
-        if path.len() > 4096 || name.len() > 1024 || !path.ends_with(name)
+        if path.len() > 4096 || name.len() > 1024 || !source_path_matches(path, name)
             || tiez_core::database::has_sensitive_tag(&entry.tags)
             || tiez_core::domain::models::is_sync_source(name) { return None; }
         if let Some(icon) = self.icons.loaded.get(path) { return icon.clone(); }
@@ -92,7 +92,32 @@ impl Drop for Drawing {
     }
 }
 
-#[cfg(not(windows))]
+fn source_path_matches(path: &str, name: &str) -> bool {
+    if path.ends_with(name) { return true; }
+    #[cfg(target_os = "macos")]
+    {
+        let file = std::path::Path::new(path);
+        return file.file_stem().and_then(|s| s.to_str()).is_some_and(|stem| {
+            stem.eq_ignore_ascii_case(name) || name.eq_ignore_ascii_case(stem)
+        }) || file.file_name().and_then(|s| s.to_str()).is_some_and(|file| file.eq_ignore_ascii_case(name));
+    }
+    #[cfg(not(target_os = "macos"))]
+    false
+}
+
+#[cfg(target_os = "macos")]
+fn extract(path: &std::ffi::OsStr) -> Option<Icon> {
+    use objc2_app_kit::NSWorkspace;
+    use objc2_foundation::NSString;
+    let path = path.to_str()?;
+    let image = NSWorkspace::sharedWorkspace().iconForFile(&NSString::from_str(path));
+    let tiff = image.TIFFRepresentation()?;
+    let decoded = image::load_from_memory(&tiff.to_vec()).ok()?.into_rgba8();
+    let resized = image::imageops::resize(&decoded, 32, 32, image::imageops::FilterType::Triangle);
+    Some(Arc::new(RenderImage::new(smallvec::smallvec![image::Frame::new(resized)])))
+}
+
+#[cfg(all(not(windows), not(target_os = "macos")))]
 fn extract(_path: &std::ffi::OsStr) -> Option<Icon> {
     None
 }

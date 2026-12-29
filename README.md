@@ -3,9 +3,10 @@
 [简体中文](README.zh-CN.md) · [Changelog](CHANGELOG.md) · [Contributing](CONTRIBUTING.md)
 
 TieZ is a community-maintained, local-first clipboard manager. This branch uses
-GPUI and the shared Rust `tiez-core` on **Windows x64**. The former React/Tauri
+GPUI and the shared Rust `tiez-core`. Windows x64 remains the validated release
+target. macOS Apple Silicon can be compiled and packaged locally; desktop GUI
+behavior has not been accepted on a real Mac session. The former React/Tauri
 host and its Node/Vite/WebView2 build chain have been removed on this branch.
-Linux and macOS application packages are not supported here.
 
 The native host includes clipboard history, search, tags, pinning, paste actions,
 settings and previews, tray controls, themes, WebDAV/HTTP sync, LAN chat and file
@@ -37,6 +38,18 @@ Windows 10/11 versions and GPU behavior require separate runtime acceptance.
 
 These commands compile and optionally package; they do not run the application,
 installer, tests, hashes or signing tools. Outputs are in `artifacts/windows/`.
+
+macOS Apple Silicon local build, without launching the app or signing:
+
+```sh
+./scripts/build-macos.sh
+./scripts/build-macos.sh --dmg
+```
+
+The script writes `artifacts/macos/TieZ GPUI.app` and optionally an unsigned
+`.dmg`. `--target x86_64-apple-darwin` and `--universal` are reserved for hosts
+that already have those toolchains. Tray, Spaces, Accessibility paste, Keychain,
+Vision OCR and login items still need real desktop acceptance.
 Version comes from `crates/tiez-gpui/Cargo.toml` and its lockfile. The installed
 application is `tiez-gpui.exe`; the NSIS product and uninstall entry are **TieZ GPUI**.
 The generated dependency license bundle accompanies the installer.

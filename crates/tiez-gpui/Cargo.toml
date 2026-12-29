@@ -46,8 +46,15 @@ keyring = { version = "=4.1.5", default-features = false, features = ["v1"] }
 [target.'cfg(target_os = "macos")'.dependencies]
 libc = "0.2"
 objc2 = "0.6.5"
-objc2-app-kit = { version = "0.3.2", features = ["NSWorkspace", "NSRunningApplication", "NSWindow"] }
-objc2-foundation = { version = "0.3.2", features = ["NSString", "NSURL"] }
+objc2-app-kit = { version = "0.3.2", features = [
+    "NSWorkspace", "NSRunningApplication", "NSWindow", "NSPanel", "NSView", "NSResponder",
+    "NSScreen", "NSEvent", "NSApplication", "NSAppearance", "NSStatusBar", "NSStatusItem",
+    "NSStatusBarButton", "NSButton", "NSControl", "NSMenu", "NSMenuItem", "NSImage",
+    "NSGraphics",
+] }
+objc2-foundation = { version = "0.3.2", features = ["NSString", "NSURL", "NSData", "NSArray", "NSGeometry", "NSObject", "NSNotification", "NSDictionary"] }
+block2 = "0.6"
+dispatch2 = "0.3"
 
 [target.'cfg(target_os = "windows")'.dependencies]
 winreg = "0.55"
