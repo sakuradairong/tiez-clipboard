@@ -31,16 +31,15 @@ mod panel_options;
 mod preview;
 mod settings;
 mod i18n;
+#[cfg(windows)]
 mod smoke;
 mod source_icons;
 mod theme;
 mod thumbnails;
 mod ui;
 
-#[cfg(windows)]
 mod desktop;
-
-#[cfg(windows)]
+mod platform;
 mod win32;
 
 use crate::i18n::tr;
@@ -52,7 +51,6 @@ use gpui::{
     size,
 };
 
-#[cfg(windows)]
 use crate::host::{HostShared, PanelHost};
 use tiez_core::Core;
 
@@ -103,18 +101,9 @@ fn main() {
         std::process::exit(win32::run_paste_target());
     }
 
-    #[cfg(not(windows))]
-    {
-        let _ = (data_dir_arg, hotkey_arg, no_monitor, smoke);
-        eprintln!("tiez-gpui: this panel targets Windows; on this platform only the storage layer (tiez-core) is supported.");
-        std::process::exit(2);
-    }
-
-    #[cfg(windows)]
     windows_main(data_dir_arg, hotkey_arg, no_monitor, smoke, minimized);
 }
 
-#[cfg(windows)]
 fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_monitor: bool, smoke: bool, minimized: bool) {
     // Refuse to run the smoke suite against anything but an isolated dir.
     if smoke && data_dir_arg.is_none() {
@@ -159,10 +148,7 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
         (Some(dir), _) => PathBuf::from(dir),
         (None, Some(location)) => location.path().to_owned(),
         (None, None) => {
-            let base = std::env::var_os("APPDATA")
-                .map(PathBuf::from)
-                .unwrap_or_else(|| PathBuf::from("."))
-                .join("com.tiez");
+            let base = default_data_dir();
             // Legacy-directory confirmation without a GUI dialog: never
             // block startup; keep the legacy dir untouched and use the
             // default one. An explicit --data-dir selects the other database.
@@ -253,7 +239,7 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
 
     // Hotkey: CLI > app.hotkey setting > Alt+Shift+V fallback. Smoke forces
     // the fallback so the injected chord always matches the registered one.
-    let fallback = win32::parse_hotkey("Alt+Shift+V").expect("fallback hotkey");
+    let fallback = win32::parse_hotkey(if cfg!(windows) { "Alt+Shift+V" } else { "Cmd+Shift+V" }).expect("fallback hotkey");
     let combo = if smoke {
         fallback
     } else {
@@ -384,11 +370,34 @@ fn windows_main(data_dir_arg: Option<String>, hotkey_arg: Option<String>, no_mon
 // Re-export for the handoff docs: the startup helper comes from tiez-core.
 use tiez_core::startup;
 
-#[cfg(windows)]
+fn default_data_dir() -> PathBuf {
+    #[cfg(windows)]
+    {
+        std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("com.tiez")
+    }
+    #[cfg(not(windows))]
+    {
+        std::env::var_os("HOME")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."))
+            .join("Library")
+            .join("Application Support")
+            .join("com.tiez")
+    }
+}
+
 fn startup_error(message: &str) {
-    use windows::core::{w, PCWSTR};
-    use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_OK, MB_ICONERROR};
+    #[cfg(windows)]
+    {
+        use windows::core::{w, PCWSTR};
+        use windows::Win32::UI::WindowsAndMessaging::{MessageBoxW, MB_OK, MB_ICONERROR};
+        eprintln!("[startup] {message}");
+        let wide: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
+        unsafe { MessageBoxW(None, PCWSTR(wide.as_ptr()), w!("TieZ GPUI"), MB_OK | MB_ICONERROR); }
+    }
+    #[cfg(not(windows))]
     eprintln!("[startup] {message}");
-    let wide: Vec<u16> = message.encode_utf16().chain(Some(0)).collect();
-    unsafe { MessageBoxW(None, PCWSTR(wide.as_ptr()), w!("TieZ GPUI"), MB_OK | MB_ICONERROR); }
 }

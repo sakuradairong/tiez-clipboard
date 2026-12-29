@@ -2,9 +2,25 @@
 //! owns presentation/controller state, and settings writes use the ops queue.
 //! Never call Core or Windows APIs from the GPUI render path.
 
+#[cfg(windows)]
 mod autostart;
+#[cfg(windows)]
 mod instance;
+#[cfg(windows)]
 mod session;
+#[cfg(windows)]
+mod native;
+#[cfg(target_os = "macos")]
+#[path = "macos/autostart.rs"]
+mod autostart;
+#[cfg(target_os = "macos")]
+#[path = "macos/instance.rs"]
+mod instance;
+#[cfg(target_os = "macos")]
+#[path = "macos/session.rs"]
+mod session;
+#[cfg(target_os = "macos")]
+#[path = "macos/native.rs"]
 mod native;
 pub(crate) mod updater;
 

@@ -334,7 +334,6 @@ impl Core {
         .await
     }
 
-    #[cfg(target_os = "windows")]
     pub async fn paste_panel_entry(
         &self,
         entry_id: i64,
@@ -348,13 +347,32 @@ impl Core {
                 session.code.as_ref().is_some_and(|c| c.id == entry_id)
             };
             if code {
-                return clipboard_ops::paste_verification_code(self, entry_id, destination);
+                #[cfg(windows)]
+                {
+                    return clipboard_ops::paste_verification_code(self, entry_id, destination);
+                }
+                #[cfg(not(windows))]
+                {
+                    let _ = destination;
+                    return Err(AppError::Validation("macOS 验证码粘贴尚未完成辅助功能授权闭环。".into()));
+                }
             }
         }
-        clipboard_ops::copy_to_clipboard_for_panel(
-            self, &self.db, &self.session, String::new(), String::new(), true, entry_id,
-            self.settings.delete_after_paste.load(Ordering::Relaxed), Some(rich), None,
-            Some(destination),
-        ).await
+        #[cfg(windows)]
+        {
+            clipboard_ops::copy_to_clipboard_for_panel(
+                self, &self.db, &self.session, String::new(), String::new(), true, entry_id,
+                self.settings.delete_after_paste.load(Ordering::Relaxed), Some(rich), None,
+                Some(destination),
+            ).await
+        }
+        #[cfg(not(windows))]
+        {
+            destination.validate_target().map_err(AppError::Validation)?;
+            clipboard_ops::copy_to_clipboard(
+                self, &self.db, &self.session, String::new(), String::new(), true, entry_id,
+                self.settings.delete_after_paste.load(Ordering::Relaxed), Some(rich), None,
+            ).await
+        }
     }
 }

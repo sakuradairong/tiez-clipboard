@@ -9,7 +9,11 @@ use crate::{
 };
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
-use std::path::{Component, Path, PathBuf, Prefix};
+use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::path::Component;
+#[cfg(windows)]
+use std::path::Prefix;
 
 const PLAN: &str = "storage-v1.dat";
 const PREFIX: &str = "tiez-gpui-storage-v1:";
@@ -33,8 +37,20 @@ fn portable() -> AppResult<bool> {
     }
 }
 
+fn config_parent() -> AppResult<PathBuf> {
+    #[cfg(windows)]
+    {
+        std::env::var_os("LOCALAPPDATA").map(PathBuf::from).ok_or_else(unavailable)
+    }
+    #[cfg(not(windows))]
+    {
+        let home = std::env::var_os("HOME").map(PathBuf::from).ok_or_else(unavailable)?;
+        Ok(home.join("Library").join("Application Support"))
+    }
+}
+
 fn config_root(create: bool) -> AppResult<Option<PathBuf>> {
-    let parent = std::env::var_os("LOCALAPPDATA").map(PathBuf::from).ok_or_else(unavailable)?;
+    let parent = config_parent()?;
     let root = parent.join("com.tiez.gpui");
     if !create && !root.try_exists().map_err(|_| unavailable())? { return Ok(None); }
     let parent = managed_file::directory(&parent).map_err(|_| unavailable())?;
@@ -91,17 +107,25 @@ impl Selected {
     pub fn path(&self) -> &Path { &self.path }
 
     fn check(raw: &str) -> AppResult<Self> {
-        use windows::Win32::Storage::FileSystem::GetDriveTypeW;
         let path = Path::new(raw);
-        let Some(Component::Prefix(prefix)) = path.components().next() else { return Err(invalid()); };
-        let Prefix::Disk(drive) = prefix.kind() else { return Err(invalid()); };
         if !path.is_absolute() || path.file_name().is_none() || raw.len() > 1024
-            || raw.chars().any(char::is_control) || raw[2..].contains([':', '*', '?', '"', '|', '<', '>'])
+            || raw.chars().any(char::is_control)
             || managed_file::ambiguous_component(path)
         { return Err(invalid()); }
-        let volume = [u16::from(drive), 58, 92, 0];
-        // Reject mapped network drives as well as UNC/device spellings.
-        if unsafe { GetDriveTypeW(windows::core::PCWSTR(volume.as_ptr())) } != 3 { return Err(invalid()); }
+        #[cfg(windows)]
+        {
+            use windows::Win32::Storage::FileSystem::GetDriveTypeW;
+            let Some(Component::Prefix(prefix)) = path.components().next() else { return Err(invalid()); };
+            let Prefix::Disk(drive) = prefix.kind() else { return Err(invalid()); };
+            if raw[2..].contains([':', '*', '?', '"', '|', '<', '>']) { return Err(invalid()); }
+            let volume = [u16::from(drive), 58, 92, 0];
+            // Reject mapped network drives as well as UNC/device spellings.
+            if unsafe { GetDriveTypeW(windows::core::PCWSTR(volume.as_ptr())) } != 3 { return Err(invalid()); }
+        }
+        #[cfg(not(windows))]
+        {
+            managed_file::local_volume(path).map_err(|_| invalid())?;
+        }
         let root = managed_file::directory(path).map_err(|_| invalid())?;
         let lease = managed_file::lease_directory(&root).map_err(|_| invalid())?;
         for name in ["clipboard.db", "clipboard.db-wal", "clipboard.db-shm", "clipboard.db-journal",

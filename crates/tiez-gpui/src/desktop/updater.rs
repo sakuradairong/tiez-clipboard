@@ -8,9 +8,11 @@ use std::sync::mpsc;
 use crate::{UiMsg, extensions::shutdown};
 use super::UiEvent;
 use tiez_core::error::{AppError, AppResult};
+#[cfg(windows)]
 use tiez_core::services::installer::Package;
 use tiez_core::infrastructure::repository::settings_repo::SettingsRepository;
 use tokio::runtime::Runtime;
+#[cfg(windows)]
 use std::os::windows::process::CommandExt;
 use std::sync::{Arc, atomic::{AtomicBool, Ordering}};
 use std::time::{Duration, Instant};
@@ -298,13 +300,24 @@ pub fn start_check(runtime: &'static Runtime, ui: Ui, config: UpdateConfig, epoc
     true
 }
 
+#[cfg(windows)]
 struct VerifiedPackage {
     file: Package,
     manifest: VerifiedManifest,
 }
 
+#[cfg(not(windows))]
+struct VerifiedPackage;
+
 impl AvailableUpdate {
     async fn download(&self, stop: &AtomicBool, mut progress: impl FnMut(u64, u64)) -> AppResult<VerifiedPackage> {
+        #[cfg(not(windows))]
+        {
+            let _ = (stop, &mut progress);
+            return Err(invalid("macOS 仅支持查看更新与打开发布页，不下载或安装 Windows 安装包。"));
+        }
+        #[cfg(windows)]
+        {
         install_policy()?;
         let manifest = self.artifact.as_ref().ok_or_else(bad_signature)?.clone();
         let mut response = client(120, true)?.get(checked_url(&manifest.url)?).send().await.map_err(network)?;
@@ -333,9 +346,11 @@ impl AvailableUpdate {
         staged.file.seal().map_err(io)?;
         staged.verify(|| stop.load(Ordering::SeqCst))?;
         Ok(staged)
+        }
     }
 }
 
+#[cfg(windows)]
 impl VerifiedPackage {
     fn verify(&self, interrupted: impl Fn() -> bool) -> AppResult<()> {
         install_policy()?;
@@ -380,6 +395,16 @@ impl VerifiedPackage {
         // The installer now owns the file. See GPUI-UPGRADE for retention.
         self.file.retain_after_launch();
         Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+impl VerifiedPackage {
+    fn verify(&self, _interrupted: impl Fn() -> bool) -> AppResult<()> {
+        Err(invalid("macOS 不安装 Windows 更新包。"))
+    }
+    fn launch(self, _data_dir: String, _attempt: u64, _deadline: Instant) -> AppResult<()> {
+        Err(invalid("macOS 不启动 NSIS 安装器。"))
     }
 }
 

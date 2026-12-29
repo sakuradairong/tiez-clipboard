@@ -186,15 +186,19 @@ fn network_url(raw: &str) -> AppResult<String> {
 }
 
 fn local_path(content: &str, image: bool) -> AppResult<PathBuf> {
-    use std::path::{Component, Prefix};
+    use std::path::Component;
     let raw = content.lines().next().unwrap_or_default();
     // Canonical local attachment paths can carry the extended drive prefix.
     let raw = raw.strip_prefix(r"\\?\").unwrap_or(raw);
     let path = Path::new(raw);
+    #[cfg(windows)]
+    let drive_ok = matches!(path.components().next(),
+        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), std::path::Prefix::Disk(_)))
+        && !raw[2..].contains(':');
+    #[cfg(not(windows))]
+    let drive_ok = path.is_absolute() && !raw.contains('\0');
     if !path.is_absolute()
-        || !matches!(path.components().next(),
-        Some(Component::Prefix(prefix)) if matches!(prefix.kind(), Prefix::Disk(_)))
-        || raw[2..].contains(':')
+        || !drive_ok
         || raw.chars().any(char::is_control)
         || managed_file::ambiguous_component(path)
         || path.components().any(|part| part == Component::ParentDir)
